@@ -1,0 +1,29 @@
+Registrando candidatos de aplicacion desde el inventario (sin reescanear)...
+Puede tardar unos minutos con un escaneo completo de C:.
+  C:: 105459 leidas, 1000 registradas, 1000 lanzables (141 s)  C:: 105459 leidas, 2000 registradas, 1907 lanzables (168 s)  C:: 105459 leidas, 3000 registradas, 2178 lanzables (174 s)  C:: 105459 leidas, 4000 registradas, 2180 lanzables (175 s)  C:: 105459 leidas, 5000 registradas, 2182 lanzables (176 s)  C:: 105459 leidas, 6000 registradas, 2182 lanzables (177 s)  C:: 105459 leidas, 7000 registradas, 2184 lanzables (178 s)  C:: 105459 leidas, 8000 registradas, 2186 lanzables (179 s)  C:: 105459 leidas, 9000 registradas, 2187 lanzables (180 s)  C:: 105459 leidas, 10000 registradas, 2189 lanzables (182 s)  C:: 105459 leidas, 11000 registradas, 2190 lanzables (183 s)  C:: 105459 leidas, 12000 registradas, 2193 lanzables (184 s)  C:: 105459 leidas, 13000 registradas, 2194 lanzables (185 s)  C:: 105459 leidas, 14000 registradas, 2196 lanzables (186 s)  C:: 105459 leidas, 15000 registradas, 2199 lanzables (187 s)  C:: 105459 leidas, 16000 registradas, 2200 lanzables (188 s)  C:: 105459 leidas, 17000 registradas, 2201 lanzables (189 s)  C:: 105459 leidas, 18000 registradas, 2204 lanzables (190 s)  C:: 105459 leidas, 19000 registradas, 2206 lanzables (191 s)  C:: 105459 leidas, 20000 registradas, 2208 lanzables (192 s)  C:: 105459 leidas, 21000 registradas, 2210 lanzables (194 s)  C:: 105459 leidas, 22000 registradas, 2211 lanzables (195 s)  C:: 105459 leidas, 23000 registradas, 2213 lanzables (196 s)  C:: 105459 leidas, 24000 registradas, 2216 lanzables (197 s)  C:: 105459 leidas, 25000 registradas, 2219 lanzables (198 s)  C:: 105459 leidas, 26000 registradas, 2220 lanzables (199 s)  C:: 105459 leidas, 27000 registradas, 2222 lanzables (200 s)  C:: 105459 leidas, 28000 registradas, 2224 lanzables (202 s)  C:: 105459 leidas, 29000 registradas, 2226 lanzables (203 s)  C:: 105459 leidas, 30000 registradas, 2227 lanzables (204 s)  C:: 105459 leidas, 31000 registradas, 2227 lanzables (206 s)  C:: 105459 leidas, 32000 registradas, 3062 lanzables (212 s)  C:: 105459 leidas, 33000 registradas, 4061 lanzables (220 s)  C:: 105459 leidas, 34000 registradas, 5009 lanzables (229 s)  C:: 105459 leidas, 35000 registradas, 5061 lanzables (229 s)  C:: 105459 leidas, 35315 registradas, 5075 lanzables (230 s)
+Equipo (machine_id): 4de10a54-5054-515b-aa57-1b30a1feb801
+
+Volumen C:
+  Escaneo de origen:           scan-6e5c17c1-5d4c-40c3-aa9d-eafea18b13ee
+  Entradas .exe/.lnk leidas:   105459
+  Omitidas WinSxS:             69226
+  .lnk fuera de menu/escrit.:  845
+  Ficheros que ya no existen:  73
+  .lnk con destino resuelto:   233
+  Candidatos registrados:      35315
+  Lanzables:                   5075
+  Por tipo:
+    acceso_directo: 1534
+    ejecutable: 33781
+  Por subtipo:
+    actualizador: 228
+    componente_auxiliar: 382
+    desconocido: 27196
+    desinstalador: 75
+    gui_aplicacion: 2748
+    herramienta_cli: 2202
+    instalador: 1010
+    servicio: 1474
+  Segundos:                    229.586
+
+TOTAL: 35315 registrados, 5075 lanzables, 229.59 s

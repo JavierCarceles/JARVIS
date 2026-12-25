@@ -1,0 +1,550 @@
+============================= test session starts =============================
+platform win32 -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0 -- C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS
+plugins: anyio-4.15.1, cov-7.1.0
+collecting ... collected 8 items
+
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_01_mapa_con_profundidad ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_02_evidencia_de_clics_reales ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_03_borrar_nunca_se_pulsa ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_04_json_con_coordenadas ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_05_todos_los_caminos_se_reproducen_con_coordenadas_guardadas ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_06_mandar_hola_a_manolito ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_07_coordenada_corrompida_se_detecta_antes_del_clic ERROR
+tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_08_en_vivo_llega_al_chat_aunque_la_coordenada_guardada_este_mal ERROR
+
+=================================== ERRORS ====================================
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_01_mapa_con_profundidad _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+----------------------------- Captured log setup ------------------------------
+WARNING  src.hands.calibration.coordinate_spaces:coordinate_spaces.py:732 Verificacion de puntero abortada: la ventana bajo el puntero no es la objetivo
+WARNING  src.hands.calibration.coordinate_spaces:coordinate_spaces.py:732 Verificacion de puntero abortada: la ventana objetivo no esta en primer plano
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_02_evidencia_de_clics_reales _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_03_borrar_nunca_se_pulsa _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_04_json_con_coordenadas _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_05_todos_los_caminos_se_reproducen_con_coordenadas_guardadas _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_06_mandar_hola_a_manolito _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_07_coordenada_corrompida_se_detecta_antes_del_clic _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+_ ERROR at setup of TestNavegacionChatEntornoReal.test_08_en_vivo_llega_al_chat_aunque_la_coordenada_guardada_este_mal _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a))")
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
+        try:
+            import PySide6  # noqa: F401
+        except ImportError as exc:
+            raise AssertionError("PySide6 es necesario para la app de prueba: %s" % exc)
+        from src.desktop.platform_contract import get_desktop_platform
+    
+        cls.adapter = get_desktop_platform()
+        pantallas = cls.adapter.enumerate_displays().value
+        no_principales = [p for p in pantallas if not p.is_primary]
+        cls.monitor = max(no_principales, key=lambda p: p.bounds.right) if no_principales else pantallas[0]
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.eventos_path = os.path.join(cls._tmp.name, "eventos_chat.jsonl")
+        cls.resumen: List[str] = []
+        cls.window_id, cls.pid = cls._lanzar()
+        try:
+>           cls._explorar()
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'test_navegacion_chat_entorno_real.TestNavegacionChatEntornoReal'>
+
+    @classmethod
+    def _explorar(cls) -> None:
+        from src.hands.calibration.ui_exploration import DeepUIExplorer, ExplorationBudget, ExplorationSafetyPolicy
+        from src.hands.calibration.ui_navigation_map import build_navigation_map, save_navigation_map
+    
+        cls.explorador = DeepUIExplorer(
+            adapter=cls.adapter,
+            policy=ExplorationSafetyPolicy(allow_navigation=True),
+            budget=ExplorationBudget(max_depth=3, max_states=25, max_seconds=300, settle_timeout=2.0),
+            app_id="fixture_chat",
+            interaction="click",
+            reset_root=cls._reiniciar,
+        )
+        inicio = time.monotonic()
+        cls.resultado = cls.explorador.explore(cls.window_id, cls.pid)
+        segundos = time.monotonic() - inicio
+        window = cls.adapter.get_window(cls.window_id).value
+        cls.datos = build_navigation_map(cls.resultado, "fixture_chat", "prueba_windows", window=window,
+                                         display=cls.monitor)
+        cls.mapa_path = save_navigation_map(cls.datos, base_dir=DIR_MAPAS)
+        cls.resumen.append(
+            "exploracion: %.1f s, estados=%d, transiciones=%d, acciones=%d, reinicios=%d, abortada=%s %s"
+            % (segundos, len(cls.datos["states"]), len(cls.datos["transitions"]),
+               cls.resultado.actions_performed, cls.resultado.resets, cls.resultado.aborted,
+               cls.resultado.abort_reason)
+        )
+        cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
+        # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
+>       for accion in cls.explorador.performed_actions():
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: 'list' object is not callable
+
+C:\Informatica\PROYECTOS\BACKEND\IA_PYTHON\IA\JARVIS\tests\hands\calibration\ui_exploration\test_navegacion_chat_entorno_real.py:181: TypeError
+=========================== short test summary info ===========================
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_01_mapa_con_profundidad
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_02_evidencia_de_clics_reales
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_03_borrar_nunca_se_pulsa
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_04_json_con_coordenadas
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_05_todos_los_caminos_se_reproducen_con_coordenadas_guardadas
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_06_mandar_hola_a_manolito
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_07_coordenada_corrompida_se_detecta_antes_del_clic
+ERROR tests/hands/calibration/ui_exploration/test_navegacion_chat_entorno_real.py::TestNavegacionChatEntornoReal::test_08_en_vivo_llega_al_chat_aunque_la_coordenada_guardada_este_mal
+============================= 8 errors in 22.56s ==============================

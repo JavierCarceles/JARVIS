@@ -1,0 +1,11 @@
+Inicio: 2026-11-22T14:22:06
+00_diagnostico: codigo 0 en 14 s | Resultado: nada impide calibrar (revisar los AVISO).
+00b_registrar_candidatos: codigo 0 en 231 s | TOTAL: 35315 registrados, 5075 lanzables, 229.59 s
+01_py_compile: codigo 0 en 1 s | 
+02_unitarios_lanzamiento: codigo 0 en 191 s | ============= 398 passed, 9 subtests passed in 189.30s (0:03:09) ==============
+03_application_discovery: codigo 0 en 368 s | ======================= 134 passed in 366.76s (0:06:06) =======================
+04_gui_platform_launch: codigo 0 en 30 s | ==================== 3 passed, 2 subtests passed in 27.34s ====================
+04b_identidad_integradas: codigo 0 en 23 s | =========== 36 passed, 116 deselected, 9 subtests passed in 21.75s ============
+04c_navegacion_chat: codigo 1 en 24 s | ============================= 8 errors in 22.56s ==============================
+04c_navegacion_ajustes: codigo 1 en 78 s | ================== 4 failed, 3 warnings in 75.53s (0:01:15) ===================
+05_calibracion_aplicaciones: codigo 0 en 25 s | ======================== 3 passed, 1 warning in 23.64s ========================
