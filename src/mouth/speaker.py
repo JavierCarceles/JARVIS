@@ -472,28 +472,9 @@ class Mouth:
                 0,
             )
 
-            words = spanish_sounds(text).split()
-
-            phoneme_words = []
-
-            for word in words:
-                match = re.search(
-                    r"[a-z\u0261\u0272\u0279\u02a7]",
-                    word,
-                )
-
-                if match:
-                    idx = match.start()
-
-                    word = word[:idx] + "\u02c8" + word[idx:]
-
-                phoneme_words.append(word)
-
-            text_phonemes = " ".join(phoneme_words)
-
             token_ids = [pad_id]
 
-            for char in text_phonemes:
+            for char in spanish_sounds(text):
                 if char in vocab:
                     token_ids.append(vocab[char])
 

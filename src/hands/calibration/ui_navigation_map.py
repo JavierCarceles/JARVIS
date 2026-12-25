@@ -410,6 +410,8 @@ class UINavigator:
 
     def reset_to_root(self) -> Any:
         """Reinicia la aplicacion propia y comprueba que esta en la raiz."""
+        from src.hands.calibration.ui_exploration import LOADING_PATIENCE
+
         explorer = self.explorer
         if explorer.reset_root is None:
             raise RuntimeError("sin reset_root no se puede volver a la raiz de forma verificable")
@@ -419,10 +421,13 @@ class UINavigator:
         window_id, pid = outcome
         explorer._main_window_id = int(window_id)
         explorer._pid = int(pid) if pid else None
+        # Recien abierta puede estar cargando todavia.
+        deadline = time.monotonic() + LOADING_PATIENCE * float(explorer.budget.settle_timeout)
         observed = self.observe()
-        ok, _ = self.matches_state(observed, self.data["root_state_id"])
-        if not ok:
-            raise RootStateMismatch("tras reiniciar, la aplicacion no esta en el estado raiz del mapa")
+        while not self.matches_state(observed, self.data["root_state_id"])[0]:
+            if time.monotonic() >= deadline:
+                raise RootStateMismatch("tras reiniciar, la aplicacion no esta en el estado raiz del mapa")
+            observed = self.observe()
         return observed
 
     # ---------------------------------------------------------------- clic

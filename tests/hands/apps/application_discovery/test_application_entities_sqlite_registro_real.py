@@ -33,6 +33,7 @@ from src.hands.apps.application_discovery import (
     ApplicationDiscovery,
     DiscoveredCandidate,
     FUENTE_INVENTARIO,
+    calcular_identidad_estable,
 )
 from src.hands.apps.application_preflight import ApplicationPreflight
 from src.hands.apps.application_launch_classifier import (
@@ -312,32 +313,24 @@ class TestAutoRegistroDesdeSqliteReal:
         }
         entidades_app = mm.get_entities_by_type("application")
         ids_entidades = {e.id for e in entidades_app}
-        nombres_registrados = {
-            d["name"] for d in resultado["detalle_registrados"]
-        }
+        omitidos = {d["candidato"]: d["razon"] for d in resultado["detalle_omitidos"]}
 
         # Cada candidato leido y registrable debe tener una entidad en el catalogo aislado.
-        nombres_registrados_lower = {n.lower() for n in nombres_registrados}
         for c in candidatos:
             if c.es_lanzable:
-                # La entidad debe existir con ID estable (sin fragmentos de ruta absoluta).
-                entity_id_calculado = None
-                for d in resultado["detalle_registrados"]:
-                    if d.get("name", "").lower() == c.name.lower():
-                        entity_id_calculado = d["id"]
-                        break
-                assert entity_id_calculado is not None, (
-                    f"Candidato {c.candidate_id} ({c.name}) no tuvo entidad registrada"
+                # Por su ID estable (sin fragmentos de ruta absoluta) y no por el nombre: la entidad lleva el
+                # comercial, y dos ficheros del mismo programa son una sola.
+                entity_id_calculado = calcular_identidad_estable(c).entity_id
+                assert entity_id_calculado in ids_registrados, (
+                    f"Candidato {c.candidate_id} ({c.name}) no tuvo entidad registrada: {omitidos.get(c.name)}"
                 )
                 assert entity_id_calculado in ids_entidades, (
                     f"Entidad {entity_id_calculado} no presente en entidades de aplicacion"
                 )
-                assert c.name.lower() in nombres_registrados_lower, (
-                    f"Nombre {c.name} no aparece entre registros (case-insensitive)"
-                )
-                # El entity_id nunca debe incluir fragmentos de ruta absoluta.
+                # El entity_id nunca debe incluir la ruta. El nombre del fichero si: distingue los programas de
+                # un mismo fabricante.
                 ruta = c.absolute_path or ""
-                for fragmento in (ruta, os.path.dirname(ruta), os.path.basename(ruta)):
+                for fragmento in (ruta, os.path.dirname(ruta)):
                     if fragmento:
                         assert fragmento not in entity_id_calculado, (
                             f"entity_id {entity_id_calculado} incluye fragmento de ruta {fragmento}"

@@ -175,7 +175,6 @@ def sola(monkeypatch, tmp_path) -> Any:
         return estado.codigos.pop(0)
 
     monkeypatch.setattr(pg, "TRABAJO", estado.trabajo)
-    monkeypatch.setattr(pg, "_rescatar", lambda: False)
     monkeypatch.setattr(pg, "_este_programa", lambda: "el mismo")
     monkeypatch.setattr(pg, "_version", lambda: estado.mirado // 3)
     monkeypatch.setattr(pg, "_traer_lo_nuevo", mirar)
@@ -202,17 +201,6 @@ def test_si_no_se_puede_subir_insiste_antes_de_seguir(sola, monkeypatch):
     pg._hasta_que_salga_todo()
 
     assert next(intentos, "ninguno") == "ninguno"
-
-
-def test_un_resultado_rescatado_se_entrega_sin_repetir_la_pasada(sola, monkeypatch):
-    sola.trabajo.mkdir()
-    (sola.trabajo / pg._Partes.nombre(1)).write_text("rescatado", encoding="utf-8")
-    monkeypatch.setattr(pg, "_rescatar", lambda: True)
-    sola.codigos = [0]
-
-    pg._hasta_que_salga_todo()
-
-    assert (sola.entregas, sola.pasadas) == ([1, 1], [3])
 
 
 @pytest.mark.parametrize("acaba, pasadas", [(0, [0]), (1, [0, 3])])
@@ -911,22 +899,6 @@ def test_el_resultado_llega_aunque_git_avise_de_los_finales_de_linea(clon, capsy
     assert "Empezada: 2026-12-26 10:00" in _en_github(clon)
     assert "SUBIDO A GITHUB" in capsys.readouterr().out
     assert [f.name for f in pg.CARPETA.iterdir()] == ["resultado_%s_01.txt" % pg.SISTEMA]
-
-
-def test_el_resultado_que_se_perdio_se_rescata_del_almacen_de_git(clon, monkeypatch):
-    monkeypatch.setattr(pg, "ES_WINDOWS", True)
-    monkeypatch.setattr(pg, "_atar_en_windows", lambda _proceso: None)
-    assert pg._rescatar() is False  # con un resultado en su carpeta no hay nada que rescatar
-    for vez, empezada in enumerate(("2026-12-25 16:45", "2026-12-25 18:40")):
-        suelto = clon.parent / ("%d.txt" % vez)
-        suelto.write_text("%s\nEmpezada: %s\n" % (pg.CABECERA, empezada), encoding="utf-8")
-        subprocess.run(["git", "hash-object", "-w", str(suelto)], cwd=clon, check=True, capture_output=True)
-    next(pg.CARPETA.iterdir()).unlink()
-
-    assert pg._rescatar() is True
-
-    assert pg._entregar(sorted(pg.TRABAJO.iterdir()), pg.TRABAJO) is True
-    assert _en_github(clon) == pg.CABECERA + "\nEmpezada: 2026-12-25 18:40\n"
 
 
 def test_lo_que_estorba_para_actualizar_se_guarda_aparte(git):

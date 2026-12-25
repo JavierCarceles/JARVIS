@@ -2194,6 +2194,8 @@ class UICalibrationPipeline:
             ctx.window = window
             prepared = self._stage_prepare_window(adapter, window, display, topology)
             ctx.window = prepared
+            # Como al abrirla la primera vez: una empaquetada ensena antes una pantalla de carga.
+            self._wait_hosted_content(adapter, prepared, CalibrationReport(app_info["app_key"], app_info["name"]))
             return int(prepared.window_id), int(prepared.pid)
 
         return _reset

@@ -1158,35 +1158,6 @@ def _entregar(partes: Sequence[Path], trabajo: Path) -> bool:
     return True
 
 
-def _rescatar() -> bool:
-    """Deja en ``TRABAJO`` el resultado del 25-12-2026, que se dio por subido sin estarlo y se borro. Dice si estaba.
-
-    git lo tenia ya guardado en su almacen, aunque ningun commit lo lleve.
-    shortcut: solo hace falta una vez, en el PC de Windows; quitarlo cuando ese resultado este en GitHub.
-    """
-    if not ES_WINDOWS or (TRABAJO / "estado.json").exists() or any(CARPETA.glob(RESULTADOS)):
-        return False
-    decir(" El resultado de la ultima prueba no llego a GitHub: lo busco en este equipo...")
-    almacen = Path(_git("rev-parse", "--absolute-git-dir")[1]) / "lost-found"
-    ya_estaba = almacen.exists()
-    _git("fsck", "--connectivity-only", "--no-progress", "--lost-found")
-    encontrados = []
-    for suelto in (almacen / "other").glob("*"):
-        with open(suelto, "rb") as fichero:
-            if fichero.read(len(CABECERA)) == CABECERA.encode():
-                encontrados.append(CABECERA.encode() + fichero.read())
-    if not ya_estaba:
-        shutil.rmtree(almacen, ignore_errors=True)
-    if not encontrados:
-        decir(" No lo encuentro: paso la prueba otra vez.")
-        return False
-    TRABAJO.mkdir(parents=True, exist_ok=True)
-    parte = TRABAJO / _Partes.nombre(1)
-    # La segunda linea dice cuando empezo: el ultimo.
-    parte.write_bytes(max(encontrados, key=lambda texto: texto.split(b"\n", 2)[1]))
-    return True
-
-
 # ============================================================================
 # LA PRUEBA
 # ============================================================================
@@ -1303,11 +1274,10 @@ def _este_programa() -> str:
 
 def _hasta_que_salga_todo() -> None:
     """Pasa la prueba, sube el resultado y espera correcciones para pasarla otra vez, hasta que no falle nada."""
-    este, ya_hecha = _este_programa(), _rescatar()
+    este = _este_programa()
     while True:
         version = _version()
-        codigo = CON_FALLOS if ya_hecha else _lanzar_pasada()
-        ya_hecha = False
+        codigo = _lanzar_pasada()
         while any(TRABAJO.glob(RESULTADOS)) and not _entregar(sorted(TRABAJO.glob(RESULTADOS)), TRABAJO):
             time.sleep(MINUTO)
         if codigo == 0:

@@ -34,7 +34,8 @@ LO QUE CAMBIA PARA TI AL USARLO
  - En el Mac, "control c" o "control s" son Cmd+C y Cmd+S, y "en la pantalla 2" ya funciona con dos monitores.
  - Lo que dictas ("escribe...") no se guarda en el historial ni en los registros.
  - "Abre Chrome en la otra pantalla" y "en la segunda" valen: es la pantalla 2.
- - La voz dice los numeros (antes se los saltaba), la enie y la jota. Suena distinto: eso no lo he podido escuchar.
+ - La voz dice los numeros (antes se los saltaba), la enie y la jota, con la zeta y las erres del espanol, y pone el acento donde va: lo
+   ponia al principio de cada palabra. Suena distinto: eso no lo he podido escuchar, solo se mide si JARVIS se entiende a si mismo.
  - Tienes 60 segundos para contestar una pregunta desde que termina de decirla. Si en vez de contestar das otra orden ("abre Chrome",
    "no, mejor abre Chrome"), olvida la pregunta y hace la orden.
  - A "que hora es" y "que dia es hoy" contesta con la hora del ordenador: antes se la inventaba. "Busca gatos" abre la busqueda en

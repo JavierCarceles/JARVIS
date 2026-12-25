@@ -161,6 +161,9 @@ VALUE_ACTIONS = frozenset({"toggle", "select", "set_value"})
 TITLE_BAR_ROLES = frozenset({"TitleBar"})
 TITLE_BAR_SUBROLES = frozenset({"AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"})
 
+# Cuantas veces ``settle_timeout`` se espera a que acabe de cargar un estado al que se vuelve.
+LOADING_PATIENCE = 5
+
 # Boton atras de la aplicacion, por su etiqueta o su identificador normalizados.
 BACK_LABELS = frozenset({"atras", "volver", "volver atras", "ir atras", "regresar", "back", "go back"})
 BACK_IDENTIFIERS = frozenset({"back", "backbutton", "navigationviewbackbutton"})
@@ -933,6 +936,15 @@ def _similarity(a: FrozenSet[Any], b: FrozenSet[Any]) -> float:
     return float(len(a & b)) / float(union) if union else 1.0
 
 
+def _difference(expected: FrozenSet[Any], current: FrozenSet[Any]) -> str:
+    """En que se distinguen dos estados: tipos e identificadores, nunca los textos, que pueden ser personales."""
+    def kinds(items: FrozenSet[Any]) -> str:
+        return ", ".join(sorted("%s/%s" % (item[1], item[3]) for item in items)[:12]) or "nada"
+
+    return "parecido %.2f; falta: %s; sobra: %s" % (
+        _similarity(expected, current), kinds(expected - current), kinds(current - expected))
+
+
 class ExplorationAbort(Exception):
     """Parada segura de la exploracion con motivo."""
 
@@ -1114,6 +1126,17 @@ class DeepUIExplorer:
                 return current
             previous = current
         return previous
+
+    def _observe_back(self, expected: _ObservedState) -> _ObservedState:
+        """Observa si se ha vuelto a ``expected``. Si lo que se ve es suyo pero falta algo, es que aun esta cargando: espera."""
+        deadline = time.monotonic() + LOADING_PATIENCE * max(0.0, float(self.budget.settle_timeout))
+        while True:
+            current = self._observe()
+            if self._returned(expected, current) or time.monotonic() >= deadline:
+                return current
+            strange = len(current.signature - expected.signature)
+            if strange > (1.0 - float(self.budget.return_similarity)) * len(expected.signature):
+                return current  # hay cosas que no son de ese estado: es otro
 
     def _observe_after(self, before: _ObservedState) -> _ObservedState:
         """Observa tras una accion y anota las ventanas que ha abierto."""
@@ -1384,7 +1407,7 @@ class DeepUIExplorer:
                 ok = self._press_back(current)
             if not ok:
                 continue
-            current = self._observe()
+            current = self._observe_back(expected)
             if self._returned(expected, current):
                 return True, method, current
         return False, "+".join(attempts) or "none", current
@@ -1441,7 +1464,7 @@ class DeepUIExplorer:
                 continue
             ref = element_reference(sibling, tree)
             self._perform(sibling, action)
-            observed = self._observe()
+            observed = self._observe_back(expected)
             if self._returned(expected, observed):
                 return True
             relocated = self._locate(observed, ref)
@@ -1661,9 +1684,10 @@ class DeepUIExplorer:
         window_id, pid = outcome
         self._main_window_id = int(window_id)
         self._pid = int(pid) if pid else None
-        observed = self._observe()
+        observed = self._observe_back(root)
         if observed.state_id != root.state_id and not self._returned(root, observed):
-            raise ExplorationAbort("tras reiniciar, la aplicacion no esta en el estado raiz")
+            raise ExplorationAbort(
+                "tras reiniciar, la aplicacion no esta en el estado raiz (%s)" % _difference(root.signature, observed.signature))
         self._baseline_windows = observed.window_ids
         return observed
 

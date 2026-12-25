@@ -45,6 +45,7 @@ from src.hands.calibration.ui_exploration import (
     UIStateMap,
     UIStateNode,
     UITransition,
+    _difference,
     element_reference,
     persist_state_map_logically,
 )
@@ -952,6 +953,31 @@ class TestDeepUIExplorer:
 
         assert explorador._locate(observado, ref) is pestana
         assert explorador._locate(observado, {**ref, "native_role": "Button"}) is None
+
+    @staticmethod
+    def _estado(*elementos):
+        firma = frozenset((0, "Button", "Texto %s" % e, e, 1, True, True, False) for e in elementos)
+        return SimpleNamespace(window_ids=frozenset({1}), main_present=True, signature=firma, state_id=str(sorted(elementos)))
+
+    @pytest.mark.parametrize("vistos, lecturas", [
+        ([("marco",), ("marco", "menu"), ("marco", "menu", "avisos")], 3),  # Configuracion, recien abierta: sigue cargando
+        ([("marco", "otra", "cosa", "distinta"), ("marco", "menu", "avisos")], 1),  # es otra pantalla: no se espera
+    ])
+    def test_al_volver_espera_a_que_acabe_de_cargar(self, vistos, lecturas):
+        """Se daba por perdido el estado inicial cuando solo se veia la pantalla de carga."""
+        explorador = DeepUIExplorer(adapter=MagicMock())
+        pendientes = [self._estado(*elementos) for elementos in vistos]
+        explorador._observe = MagicMock(side_effect=pendientes)
+
+        observado = explorador._observe_back(self._estado("marco", "menu", "avisos"))
+
+        assert observado is pendientes[lecturas - 1]
+        assert explorador._observe.call_count == lecturas
+
+    def test_el_motivo_de_no_haber_vuelto_no_lleva_textos(self):
+        """En la portada de Configuracion salen el nombre y el correo de la cuenta."""
+        dicho = _difference(self._estado("marco", "cuenta").signature, self._estado("marco", "aviso").signature)
+        assert dicho == "parecido 0.33; falta: Button/cuenta; sobra: Button/aviso"
 
     def test_accion_prohibida_se_salta_y_no_se_ejecuta(self):
         adapter = _AdapterFalso()

@@ -192,7 +192,7 @@ def test_sin_git_lfs_se_avisa_de_que_no_habra_voz(instalador, monkeypatch, tmp_p
     (b"version https://git-lfs.github.com/spec/v1\n", 0, ["-c", "-C"]),  # la baja y git no la ve como un cambio
     (b"version https://git-lfs.github.com/spec/v1\n", 1, ["-c"]),  # sin red: sigue el puntero, y se avisa despues
     (b"x" * 2_000_000, 0, []),  # ya estaba
-])
+], ids=["se descarga", "sin red", "ya estaba"])
 def test_sin_git_lfs_el_modelo_de_voz_se_descarga(instalador, monkeypatch, tmp_path, contenido, descarga, lanzados):
     modelo = tmp_path / "model_fp16.onnx"
     modelo.write_bytes(contenido)
