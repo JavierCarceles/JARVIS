@@ -605,6 +605,7 @@ La calibracion, el aislamiento entre equipos y los rechazos al lanzar en un equi
 | `tests/tools/test_api_publica_legacy.py` | Los nombres y firmas que otros usan desde fuera. |
 | `tests/tools/test_contexto_del_sistema.py` | Los programas abiertos en el contexto del modelo, y que sus titulos no llegan a el. |
 | `tests/scripts/test_probar_voz.py` | Cuando se da por entendido lo que JARVIS dice. |
+| `tests/scripts/test_probar_microfono.py` | La orden que se dice en voz alta: cuando es justo la pedida y que pasa si no hay nadie. |
 | `tests/scripts/test_prueba_global.py` | La prueba global: no pregunta nada, comprueba cada orden por lo que ha pasado, no se para con un fallo, se puede continuar, no ensena datos personales, reparte un resultado enorme en ficheros que caben en GitHub y solo sube el resultado. |
 | `tests/scripts/test_inventario_proyecto.py`, `tests/scripts/test_datos_portables.py` | Los guiones de `scripts/`: no escriben en el proyecto, no ensenan nombres de datos y encuentran lo que no debe viajar. |
 
@@ -627,25 +628,27 @@ La calibracion, el aislamiento entre equipos y los rechazos al lanzar en un equi
 
 ## 16. La prueba global
 
-Doble clic en `prueba_global.bat` (Windows) o `prueba_global.command` (macOS) y nada mas. Lanza `scripts/prueba_global.py`, que no pregunta nada: baja la ultima version de JARVIS, instala lo que falte, hace todos los pasos y sube el resultado a GitHub. Tarda de una a dos horas; mientras tanto no hay que usar el ordenador, porque abre y cierra ventanas.
+Doble clic en `prueba_global.bat` (Windows) o `prueba_global.command` (macOS) y nada mas. Lanza `scripts/prueba_global.py`: baja la ultima version de JARVIS, instala lo que falte, hace todos los pasos y sube el resultado a GitHub. Solo pide una cosa, una vez y al principio: que se diga una orden en voz alta. Si no hay nadie, sigue sin ella. Tarda de una a dos horas; mientras tanto no hay que usar el ordenador, porque abre y cierra ventanas.
 
 | Orden | Paso | Como se comprueba |
 |---|---|---|
 | 1 | Este ordenador | Apunta el sistema y la version |
 | 2 | Lo que JARVIS necesita: paquetes, Ollama y modelos | Lo que falte lo instala (`install_jarvis.py --si`). Si Ollama esta cerrado lo abre, y lo cierra al acabar el paso: despues tiene que abrirlo JARVIS |
 | 3 | Permisos (solo macOS) | Dice cuales faltan y sigue |
-| 4 | Todas las pruebas que no abren nada, carpeta a carpeta | pytest |
-| 5 | Las que abren ventanas de verdad, fichero a fichero | pytest |
-| 6 | Ordenes escritas: arranca JARVIS y le escribe trece | Mira que ventanas hay antes y despues de cada una, y lo que contesta (`_ordenes`) |
-| 7 | La voz y el oido | JARVIS dice unas frases y las transcribe el mismo (`scripts/probar_voz.py`) |
-| 8 | Medidas y diagnostico | Su salida va entera al resultado |
-| 9 | Si la automejora esta configurada (no envia nada) | Lee la configuracion |
+| 4 | Tu voz: pide que se diga una orden por el microfono | La oye por el mismo camino que JARVIS y apunta que ha oido y que ha entendido (`scripts/probar_microfono.py`). No la ejecuta ni guarda el sonido |
+| 5 | Todas las pruebas que no abren nada, carpeta a carpeta | pytest |
+| 6 | Las que abren ventanas de verdad, fichero a fichero | pytest |
+| 7 | Ordenes escritas: arranca JARVIS y le escribe trece | Mira que ventanas hay antes y despues de cada una, y lo que contesta (`_ordenes`) |
+| 8 | La voz y el oido | JARVIS dice unas frases y las transcribe el mismo (`scripts/probar_voz.py`) |
+| 9 | Medidas y diagnostico | Su salida va entera al resultado |
+| 10 | Si la automejora esta configurada (no envia nada) | Lee la configuracion |
 
-- **Nada la para.** Un paso que falla o se cuelga se corta, se anota y se sigue. Si una carpeta de pruebas no se acaba de pasar, se repite fichero a fichero: solo se pierde el que se cuelga. Si se cierra la ventana se cierra tambien lo que estuviera lanzado, y al volver a abrirla sigue por donde iba; si mientras tanto ha cambiado el codigo, empieza de cero.
-- **Lo que ya estuviera abierto no se toca:** con el Bloc de notas, la calculadora o Chrome abiertos al empezar, lo que los necesita cerrados se salta y se dice.
-- **No comprueba** el microfono de verdad ni como suena la voz: para eso hace falta alguien.
-- **Cada prueba se pasa una vez:** los ficheros que tocan el equipo de verdad van en el paso 5, enteros, y no en el 4.
+- **Nada la para.** Un paso que falla o se cuelga se corta, se anota y se sigue. La pantalla dice que prueba esta en marcha y desde cuando. Una prueba que pasa de 5 minutos (10 si abre ventanas) falla ella sola y las demas de su carpeta siguen (`pytest_runtest_protocol` en `tests/conftest.py`); si no se deja cortar, un minuto despues se cierra pytest y la carpeta se repite fichero a fichero. Tambien se corta el programa que no escribe nada en ese tiempo y el pytest que ha acabado y no se cierra. Con Ctrl+C se salta solo lo que este en marcha. Si se cierra la ventana se cierra tambien lo que estuviera lanzado, y al volver a abrirla sigue por donde iba; si mientras tanto ha cambiado el codigo, empieza de cero.
+- **Lo que ya estuviera abierto no se toca:** con el Bloc de notas, la calculadora o Chrome abiertos al empezar, lo que los necesita cerrados se salta y se dice. Si no se pueden mirar las ventanas, se da por abierto.
+- **No comprueba** como suena la voz: para eso hace falta alguien que la escuche.
+- **Cada prueba se pasa una vez:** los ficheros que tocan el equipo de verdad van en el paso 6, enteros, y no en el 5.
 - **Resultado:** `resultado_prueba_global/resultado_windows_01.txt` (o `resultado_macos_01.txt`), con el resumen, los fallos juntos y despues la salida completa de cada paso. Ningun fichero pasa de 20 MB (GitHub admite 100 MB con git y 25 MB desde la web): si no cabe, sigue en `..._02.txt`, `..._03.txt`... El de un sistema no toca el del otro.
-- **Privacidad:** se quitan la carpeta y el nombre del usuario, el nombre del equipo, los correos, los titulos de las ventanas (salvo los de las ventanas de prueba) y que programas usa mas. `--tapar CARPETA` hace lo mismo con los `.txt` de otra carpeta; lo usa `cerrar_unidad.bat`. El repositorio es publico, y solo se suben esos ficheros.
-- **Subirlo:** al acabar hace un commit solo con el resultado de ese sistema y `git push`, sin forzar nada. Si GitHub va por delante, junta los cambios y lo intenta otra vez; los cambios sin guardar que estorben los aparta con `git stash`. Si no lo consigue, al volver a abrirla solo intenta subirlo.
+- **Privacidad:** se quitan la carpeta y el nombre del usuario, el nombre del equipo, los correos, los titulos de las ventanas (salvo los de las ventanas de prueba), los ficheros de sus carpetas (Documentos, Escritorio, Descargas...), las claves y contrasenas y que programas usa mas. La carpeta del proyecto sale como `<JARVIS>`. `--tapar CARPETA` hace lo mismo con los `.txt` de otra carpeta; lo usa `cerrar_unidad.bat`. El repositorio es publico, y solo se suben esos ficheros.
+- **Subirlo:** al acabar prepara aparte un commit que solo lleva el resultado de ese sistema, comprueba que no toca nada mas y lo sube sin forzar nada. Ni los cambios sin guardar ni los commits sin subir de ese equipo van con el. Si no lo consigue, al volver a abrirla solo intenta subirlo.
+- **Actualizarse:** al abrirse baja lo ultimo de la rama. Si estorban cambios sin guardar, los aparta con `git stash`; una mezcla a medias no la toca.
 - **Nunca** escanea el disco entero, cierra programas que no haya abierto ni envia nada a OpenAI.

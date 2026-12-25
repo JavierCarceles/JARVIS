@@ -191,6 +191,15 @@ class TestAdaptiveCaptureGuiReal(unittest.TestCase):
             cls.pid = None
         _liberar_gui_lock_adaptive()
 
+    def _siguiente_entrega(self, cap, limite=10.0):
+        """La proxima entrega, o None si no llega ninguna en ``limite`` segundos."""
+        fin = time.monotonic() + limite
+        entrega = None
+        while entrega is None and time.monotonic() < fin:
+            entrega = cap.grab_adaptive()
+            time.sleep(0.05)
+        return entrega
+
     def test_transicion_notepad_detecta_rafaga(self):
         sm = get_screen_manager()
         secundario = None
@@ -230,20 +239,14 @@ class TestAdaptiveCaptureGuiReal(unittest.TestCase):
         assert cap.start() is True
         try:
             # Entrega base con Notepad visible en el secundario.
-            r0 = None
-            while r0 is None:
-                r0 = cap.grab_adaptive()
-                time.sleep(0.05)
+            r0 = self._siguiente_entrega(cap)
             self.assertIsNotNone(r0)
             self.assertIsNotNone(r0.frame)
             # Ocultar Notepad: la ventana desaparece -> transicion real.
             user32 = ctypes.windll.user32
             user32.ShowWindow(self.hwnd, 0)  # SW_HIDE
             time.sleep(0.5)
-            r1 = None
-            while r1 is None:
-                r1 = cap.grab_adaptive()
-                time.sleep(0.05)
+            r1 = self._siguiente_entrega(cap)
             self.assertIsNotNone(r1)
             self.assertTrue(
                 r1.transition_detected,
@@ -254,10 +257,7 @@ class TestAdaptiveCaptureGuiReal(unittest.TestCase):
             # Restaurar Notepad: la ventana reaparece -> otra transicion real.
             user32.ShowWindow(self.hwnd, 3)  # SW_MAXIMIZE
             time.sleep(0.5)
-            r2 = None
-            while r2 is None:
-                r2 = cap.grab_adaptive()
-                time.sleep(0.05)
+            r2 = self._siguiente_entrega(cap)
             self.assertIsNotNone(r2)
             self.assertTrue(
                 r2.transition_detected,

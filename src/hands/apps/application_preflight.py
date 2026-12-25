@@ -1100,6 +1100,8 @@ class ApplicationPreflight:
             if app_id and os.path.isfile(app_id) and app_id.casefold().endswith(".exe"):
                 resultados = storage.search(
                     machine_id=machine_id,
+                    # El nombre acota por su indice; solo por la ruta se recorren millones de filas.
+                    name=os.path.basename(app_id),
                     ruta=app_id,
                     tipo="file",
                     disponible=True,

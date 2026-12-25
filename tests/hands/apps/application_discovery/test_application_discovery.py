@@ -111,6 +111,11 @@ def _cmd() -> Optional[str]:
     return ruta if _existe(ruta) else None
 
 
+# Los que caben en estas pruebas. El resto lo rellena el PATH real y cada uno abre un PowerShell
+# (1-2 s): con 10 por fuente, este fichero tardaba seis minutos en Windows.
+POCOS = 2
+
+
 def _discovery_con_mocks(
     calib_apps: Optional[list] = None,
     storage_entries: Optional[list] = None,
@@ -400,7 +405,7 @@ class TestPrioridadFallback:
         descub, _, storage = _discovery_con_mocks(
             calib_apps=[_app("Notepad", _notepad() or r"C:\Windows\System32\notepad.exe", FUENTE_START_MENU)]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         assert storage.search.call_count == 0
         assert storage.connect.call_count == 0
         assert len(resultado) >= 1
@@ -470,7 +475,7 @@ class TestClasificacionValidacion:
         descub, _, _ = _discovery_con_mocks(
             calib_apps=[_app("Notepad", ruta, FUENTE_START_MENU)]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         c = next((x for x in resultado if x.name.casefold() == "notepad"), None)
         assert c is not None
         assert c.launch_type == "ejecutable"
@@ -485,7 +490,7 @@ class TestClasificacionValidacion:
         descub, _, _ = _discovery_con_mocks(
             calib_apps=[_app("python", ruta, FUENTE_START_MENU)]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         c = next((x for x in resultado if x.name.casefold() == "python"), None)
         assert c is not None
         assert c.launch_type == "ejecutable"
@@ -496,7 +501,7 @@ class TestClasificacionValidacion:
             calib_apps=[{"name": "Configuracion", "app_id": "", "path": "ms-settings:",
                          "arguments": "", "source": "start_menu"}]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         c = next((x for x in resultado if x.name.casefold() == "configuracion"), None)
         assert c is not None
         assert c.launch_type == "uri_aplicacion"
@@ -510,7 +515,7 @@ class TestClasificacionValidacion:
             descub, _, _ = _discovery_con_mocks(
                 calib_apps=[_app("falso", ruta, FUENTE_START_MENU)]
             )
-            resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+            resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
             c = next((x for x in resultado if x.name.casefold() == "falso"), None)
             assert c is not None
             assert c.launch_type == "ejecutable"
@@ -526,7 +531,7 @@ class TestClasificacionValidacion:
         descub, _, _ = _discovery_con_mocks(
             calib_apps=[_app("Notepad", ruta, FUENTE_START_MENU)]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         for c in resultado:
             if c.destination:
                 assert c.preflight_decision is not None
@@ -549,7 +554,7 @@ class TestDeduplicacion:
                 _app("Notepad", ruta, FUENTE_START_MENU),      # mayor prioridad
             ]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         notepads = [c for c in resultado if c.name.casefold() == "notepad"]
         assert len(notepads) == 1
         assert notepads[0].fuente == FUENTE_START_MENU
@@ -563,7 +568,7 @@ class TestDeduplicacion:
             calib_apps=[_app("Notepad", ruta1, FUENTE_START_MENU),
                       _app("Python", ruta2, FUENTE_START_MENU)]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         destinos = {c.destination for c in resultado if c.destination}
         assert ruta1 in destinos
         assert ruta2 in destinos
@@ -587,7 +592,7 @@ class TestCandidatosLanzables:
                     _app("Falso", ruta_no_lanzable, FUENTE_START_MENU),
                 ]
             )
-            lanzables = descub.candidatos_lanzables(limite_por_fuente=10, incluir_inventario=False)
+            lanzables = descub.candidatos_lanzables(limite_por_fuente=POCOS, incluir_inventario=False)
             nombres = {c.name for c in lanzables}
             assert "Notepad" in nombres
             assert "Falso" not in nombres
@@ -1098,7 +1103,7 @@ class TestSeparacionCatalogoDinamicoEntitiesJson:
         ids_antes = _leer_ids_entidades()
 
         descubiertos = discovery.descubrir_todos(
-            limite_por_fuente=10, incluir_inventario=False
+            limite_por_fuente=POCOS, incluir_inventario=False
         )
         assert len(descubiertos) >= 1
         insertados = discovery.registrar_candidatos(descubiertos, volume="C:")
@@ -2125,7 +2130,7 @@ class TestPreflightPoliticaCompleta:
                 _app("Configuracion", "ms-settings:", FUENTE_START_MENU),
             ]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         c = next((x for x in resultado if x.name.casefold() == "configuracion"), None)
         assert c is not None
         assert c.preflight_policy is not None
@@ -2143,7 +2148,7 @@ class TestPreflightPoliticaCompleta:
                      FUENTE_START_MENU),
             ]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         bloqueados_por_nombre = [
             c for c in resultado
             if c.preflight_policy is not None
@@ -2184,7 +2189,7 @@ class TestPreflightPoliticaCompleta:
                      FUENTE_START_MENU),
             ]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         autorizados = descub.filtrar_por_preflight_policy(resultado)
         nombres_autorizados = {c.name for c in autorizados}
         assert "Configuracion" in nombres_autorizados
@@ -2215,7 +2220,7 @@ class TestPreflightPoliticaCompleta:
                 _app("SinDestino", "", FUENTE_START_MENU),
             ]
         )
-        resultado = descub.descubrir_todos(limite_por_fuente=10, incluir_inventario=False)
+        resultado = descub.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         sin_destino = [c for c in resultado if c.name.casefold() == "sindestino"]
         assert len(sin_destino) >= 1, "Esperaba el candidato SinDestino"
         for c in sin_destino:

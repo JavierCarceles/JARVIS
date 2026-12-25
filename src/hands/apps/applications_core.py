@@ -1202,7 +1202,7 @@ class ApplicationManager:
 
         Cada item debe ser un dict con al menos ``name`` y ``type``. Lo que
         no lo es se omite y queda un aviso en el log (otro formato, como el
-        diccionario por nombre de ``applications.json``, se convierte con
+        diccionario por nombre de ``data/knowledge/``, se convierte con
         ``ui_elements_from_any``). El ``required_capability`` se resuelve a
         ``ApplicationCapability``; si el valor no es valido se deja a ``None``.
         """
@@ -3173,13 +3173,9 @@ def move_application_to_monitor(app_name: str, monitor_num: int) -> Dict[str, An
         }
 
     if window is None:
-        return {
-            "moved": False,
-            "verified": False,
-            "monitor": monitor_check.get("monitor"),
-            "window_identified": False,
-            "error": f"No se encontro ventana identificable para {target}",
-        }
+        # La ventana de una aplicacion empaquetada (la Calculadora) es de ApplicationFrameHost:
+        # por el nombre del proceso no aparece, y el servicio de lanzamiento si sabe cual es.
+        return _move_by_contract(target, monitor_num)
 
     move_window = getattr(calibration_manager, "move_window_to_monitor", None)
     if not callable(move_window):
@@ -3318,14 +3314,7 @@ def maximize_or_restore_application(app_name: str, maximize: bool = True) -> Dic
         }
 
     if window is None:
-        return {
-            "maximized": False,
-            "restored": False,
-            "verified": False,
-            "window_identified": False,
-            "already_in_target_state": False,
-            "error": f"No se encontro ventana identificable para {target}",
-        }
+        return _maximize_by_contract(target, maximize)  # como al moverla: puede ser empaquetada
 
     get_hwnd = getattr(calibration_manager, "_get_window_handle", None)
     if not callable(get_hwnd):

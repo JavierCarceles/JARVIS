@@ -21,8 +21,8 @@ test_02 (otra familia de GUI): Bloc de notas (Win32/WinUI, instancia propia
   abierta por el lanzador de produccion: descubrimiento + preflight +
   apertura) calibrado en el monitor de pruebas.
 test_03 (metricas): al menos dos familias calibradas, al menos un control
-  validado SIN accesibilidad (solo fuentes visuales; en la fixture,
-  ``canvas_mano`` se dibuja a mano y no expone UIA) y metricas por tecnologia,
+  validado SIN accesibilidad (en la fixture, ``canvas_mano`` se dibuja a mano y
+  UI Automation no dice como se llama ni que hace) y metricas por tecnologia,
   monitor y escala escritas en ``informe_aceptacion_calibracion.json`` junto a
   este fichero.
 
@@ -60,6 +60,7 @@ from src.hands.calibration.calibration_pipeline import (
 )
 from src.hands.calibration.calibration_profile_storage import CalibrationProfileStore
 from src.hands.calibration.ui_exploration import ExplorationBudget
+from tests.fixtures.gui_calibration_app.controls import CONTROLES_SIN_ACCESIBILIDAD
 
 RAIZ = Path(__file__).resolve().parents[4]
 FIXTURE_RUN = str(RAIZ / "tests" / "fixtures" / "gui_calibration_app" / "run.py")
@@ -224,9 +225,11 @@ def _recuperar_en_proceso_nuevo(app_key: str, window_id: int) -> Dict[str, Any]:
     )
 
 
-def _es_visual(elemento: Any) -> bool:
+def _sin_accesibilidad(elemento: Any) -> bool:
+    """Solo lo ve la captura o es el dibujado a mano, del que UI Automation da la caja y nada mas."""
     fuentes = {str(s) for s in (elemento.sources or [])}
-    return bool(fuentes) and SOURCE_UIA not in fuentes
+    return bool(fuentes) and (
+        SOURCE_UIA not in fuentes or str(elemento.name).rpartition(".")[2] in CONTROLES_SIN_ACCESIBILIDAD)
 
 
 class TestAceptacionCalibracionEntornoReal(unittest.TestCase):
@@ -380,10 +383,10 @@ class TestAceptacionCalibracionEntornoReal(unittest.TestCase):
         reports = _ESTADO["reports"]
         self.assertEqual(set(reports), {"qt_fixture", "win32_notepad"}, "Deben calibrarse dos familias de GUI")
         fixture = reports["qt_fixture"]
-        visuales = [e for e in fixture.validated_elements() if _es_visual(e)]
+        visuales = [e for e in fixture.validated_elements() if _sin_accesibilidad(e)]
         self.assertTrue(
             visuales,
-            "Debe validarse al menos un control sin accesibilidad (solo fuentes visuales): %s"
+            "Debe validarse al menos un control sin accesibilidad: %s"
             % [(e.name, e.sources, e.validity) for e in fixture.elements],
         )
 
@@ -400,7 +403,7 @@ class TestAceptacionCalibracionEntornoReal(unittest.TestCase):
                 "dpi": report.display.get("dpi"),
                 "elementos": len(report.elements),
                 "validados": len(validados),
-                "validados_sin_accesibilidad": sum(1 for e in validados if _es_visual(e)),
+                "validados_sin_accesibilidad": sum(1 for e in validados if _sin_accesibilidad(e)),
                 "validados_por_fuente": por_fuente,
                 "punteros_verificados": report.metrics.get("pointer_verified"),
                 "candidatos_por_fuente": report.metrics.get("candidates_by_source"),

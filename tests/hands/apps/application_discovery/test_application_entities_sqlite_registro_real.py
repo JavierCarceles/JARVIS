@@ -64,6 +64,9 @@ def _ruta_catalogo_global() -> Path:
 # Umbral de confianza para considerar un candidato valido (desde el clasificador real).
 CONFIANZA_ESPERADA = CONFIANZA_ALTA
 
+# Un escaneo completo deja decenas de miles y cada registro reescribe el catalogo entero: con todos no acaba.
+MAX_CANDIDATOS = 50
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -77,6 +80,15 @@ def _sha256_archivo(ruta: Path) -> str:
         for bloque in iter(lambda: f.read(65536), b""):
             h.update(bloque)
     return h.hexdigest()
+
+
+def _huella(db: Path) -> list[tuple[int, int]]:
+    """Tamano y fecha de la base y de su diario (``-wal``), que es donde se escribe primero.
+
+    La del inventario ocupa 14 GB: leerla entera antes y despues de cada prueba son minutos.
+    """
+    datos = [f.stat() for f in (db, Path(str(db) + "-wal")) if f.exists()]
+    return [(d.st_size, d.st_mtime_ns) for d in datos if d.st_size]
 
 
 def _informe_aislamiento_coincide(machine_id: str) -> dict:
@@ -99,8 +111,8 @@ def _leer_candidatos_exe_sqlite_real(
     db_path: Path, machine_id: str
 ) -> list[dict]:
     """Lee candidatos `.exe` de `application_candidates` en la SQLite real
-    mediante una conexion read-only (URI mode=ro). Nunca modifica la base de
-    datos."""
+    mediante una conexion read-only (URI mode=ro), como mucho MAX_CANDIDATOS.
+    Nunca modifica la base de datos."""
     uri = "file:" + str(db_path) + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
@@ -113,8 +125,9 @@ def _leer_candidatos_exe_sqlite_real(
             WHERE machine_id = ?
               AND lower(absolute_path) LIKE '%.exe'
             ORDER BY confidence DESC, last_checked_at DESC
+            LIMIT ?
             """,
-            (machine_id,),
+            (machine_id, MAX_CANDIDATOS),
         )
         filas = [dict(r) for r in cur.fetchall()]
         for fila in filas:
@@ -211,15 +224,15 @@ class TestSqliteRealSoloLecturaYAislamiento:
     machine_id coincide y que se obtienen candidatos .exe reales."""
 
     def test_sqlite_real_no_se_modifica(self):
-        """El hash SHA-256 de data/system_inventory.sqlite3 es identico
+        """El tamano y la fecha de data/system_inventory.sqlite3 son los mismos
         antes y despues de la lectura read-only: comprobacion de que nunca
         se modifica la base de datos real."""
         if not SQLITE_REAL.exists():
             pytest.skip("data/system_inventory.sqlite3 no disponible")
-        antes = _sha256_archivo(SQLITE_REAL)
+        antes = _huella(SQLITE_REAL)
         # Lectura real (misma conexion read-only que usan los tests siguientes).
         _ = _leer_candidatos_exe_sqlite_real(SQLITE_REAL, generate_machine_id())
-        despues = _sha256_archivo(SQLITE_REAL)
+        despues = _huella(SQLITE_REAL)
         assert antes == despues, "La SQLite real fue modificada durante la lectura"
 
     def test_machine_id_coincide_con_sqlite_real(self):
@@ -357,11 +370,11 @@ class TestAutoRegistroDesdeSqliteReal:
 
     def test_sqlite_real_sin_modificaciones_despues_de_registro(self, tmp_path):
         """La SQLite real no se modifica ni se repite el escaneo completo:
-        su hash es identico antes y despues de ejecutar el pipeline."""
+        su tamano y su fecha son los mismos antes y despues de ejecutar el pipeline."""
         if not SQLITE_REAL.exists():
             pytest.skip("data/system_inventory.sqlite3 no disponible")
 
-        antes = _sha256_archivo(SQLITE_REAL)
+        antes = _huella(SQLITE_REAL)
 
         machine_id = generate_machine_id()
         filas = _leer_candidatos_exe_sqlite_real(SQLITE_REAL, machine_id)
@@ -371,7 +384,7 @@ class TestAutoRegistroDesdeSqliteReal:
         discovery, mm = _discovery_con_catalogo_isolado(tmp_path, machine_id, informe)
         discovery.auto_registrar_candidatos_inventario(candidatos)
 
-        despues = _sha256_archivo(SQLITE_REAL)
+        despues = _huella(SQLITE_REAL)
         assert antes == despues, "La SQLite real fue modificada por el pipeline de auto-registro"
 
 

@@ -1184,11 +1184,11 @@ class UICalibrationPipeline:
             return False
         limite = time.monotonic() + max(0.0, float(self.hosted_content_timeout))
         inicio = time.monotonic()
-        accionables = 0
+        accionables, nodos = 0, []
         while True:
             res = adapter.get_accessibility_tree(int(window.window_id), pid=window.pid)
             if res.ok and res.value is not None:
-                accionables = _actionable_controls(res.value)
+                accionables, nodos = _actionable_controls(res.value), res.value.nodes
             if accionables >= self.min_accessible_controls or time.monotonic() >= limite:
                 break
             self._wait_event.wait(0.25)
@@ -1199,6 +1199,9 @@ class UICalibrationPipeline:
             "ready": listo,
         }
         if not listo:
+            # Que se vio en vez del contenido: tipos y clases, nunca textos.
+            report.metrics["hosted_content"]["seen"] = [
+                "%s/%s/%s" % (n.native_role, n.identifier, (n.raw or {}).get("class_name", "")) for n in nodos[:20]]
             report.warnings.append(
                 "la aplicacion empaquetada no mostro contenido accesible en %.0f s (%d controles accionables)"
                 % (float(self.hosted_content_timeout), accionables)

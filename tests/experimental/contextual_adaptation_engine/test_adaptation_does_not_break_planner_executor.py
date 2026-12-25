@@ -50,6 +50,7 @@ class TestAdaptationDoesNotBreakPlannerExecutor(unittest.TestCase):
         self.current_state = {
             "current_url": "https://startpage.com",
             "active_applications": ["browser"],
+            "browser_available": True,
             "system_resources": {"cpu": 0.5, "memory": 0.7}
         }
         
@@ -86,12 +87,11 @@ class TestAdaptationDoesNotBreakPlannerExecutor(unittest.TestCase):
                        "La adaptaci\u00f3n no preserva la intenci\u00f3n original")
         self.assertNotIn("La adaptaci\u00f3n no preserva la intenci\u00f3n original", result["errors"])
     
-    @patch('src.hands.planner.planner.Planner')
-    def test_adapted_goal_planner_can_solve(self, mock_planner_class):
+    def test_adapted_goal_planner_can_solve(self):
         """Test: El Planner puede generar un plan valido para el Goal adaptado"""
-        with patch('src.hands.planner.planner.Planner') as mock_planner:
+        with patch('src.experimental.contextual_adaptation_engine.Planner') as mock_planner_class:
             mock_planner = Mock()
-            mock_planner.plan_with_htn_integration.return_value = Mock(
+            mock_planner.plan.return_value = Mock(
                 status=PlannerStatus.COMPLETED,
                 plan_id="test_plan_for_adapted_goal",
                 execution_time=1.5,
@@ -111,7 +111,7 @@ class TestAdaptationDoesNotBreakPlannerExecutor(unittest.TestCase):
             self.assertIsNotNone(result["plan_id"])
             self.assertEqual(result["quality"], PlanQuality.OPTIMAL)
     
-    @patch('src.hands.planner.planner.Planner')
+    @patch('src.experimental.contextual_adaptation_engine.Planner')
     def test_adapted_goal_executor_can_execute(self, mock_planner_class):
         """Test: El Executor puede ejecutar el plan generado para el Goal adaptado"""
         # Configurar mock del Planner
@@ -123,7 +123,7 @@ class TestAdaptationDoesNotBreakPlannerExecutor(unittest.TestCase):
         mock_plan.quality = PlanQuality.OPTIMAL
         mock_plan.warnings = []
         mock_plan.metadata = {"adapted": True}
-        mock_planner.plan_with_htn_integration.return_value = mock_plan
+        mock_planner.plan.return_value = mock_plan
         mock_planner_class.return_value = mock_planner
         
         # Validar el goal adaptado

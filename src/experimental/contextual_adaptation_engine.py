@@ -2612,7 +2612,7 @@ class ContextualAdaptationEngine:
         result = {"status": None, "plan_id": None, "execution_time": 0., "quality": None, "warnings": [], "metadata": {}}
         if Planner is None: result["error"] = "Planner no disponible"; return result
         try:
-            plan = Planner().plan_with_htn_integration(goal, current_state); status = getattr(plan, "status", None)
+            plan = Planner().plan(goal, current_state); status = getattr(plan, "status", None)
             normalized_status = getattr(status, "value", status)
             result.update({"status": status if (PlannerStatus is not None and isinstance(status, PlannerStatus)) else normalized_status,
                 "plan_id": getattr(plan, "plan_id", None),

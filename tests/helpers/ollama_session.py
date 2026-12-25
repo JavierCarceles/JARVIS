@@ -27,6 +27,8 @@ from src.core.ollama_server import OllamaServer, ensure_ollama_server
 
 # Primer arranque: incluye iniciar el servidor (cargar un modelo es aparte).
 TIEMPO_ARRANQUE_S = 60.0
+# Lo que se espera cada respuesta del modelo de vision; JARVIS espera hasta 10 minutos.
+TIEMPO_RESPUESTA_S = 180.0
 
 _CERROJO = threading.Lock()
 _SERVIDOR: Optional[OllamaServer] = None
@@ -35,6 +37,9 @@ _SERVIDOR: Optional[OllamaServer] = None
 def servidor_ollama_de_sesion() -> OllamaServer:
     """Servidor Ollama de la sesion: lo arranca la primera vez y despues lo reutiliza."""
     global _SERVIDOR
+    from src.eyes.vision import vision
+
+    vision.DEFAULT_CHAT_SECONDS = TIEMPO_RESPUESTA_S
     with _CERROJO:
         if _SERVIDOR is not None and not _SERVIDOR.is_running():
             # Se cayo durante la sesion: se limpia lo que quede y se vuelve a arrancar.

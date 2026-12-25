@@ -940,6 +940,19 @@ class TestDeepUIExplorer:
         assert transicion.verified_return is True
         assert resultado.state_map.root_state_id == transicion.from_state
 
+    def test_una_pestana_se_encuentra_aunque_su_barra_cambie_de_nombre(self):
+        """En Qt la barra se llama como la pestana elegida: tras pulsar otra no se sabia volver."""
+        barra = AccessibilityNode(node_id="barra", control_type="tab", native_role="Tab", name="Pestana 2")
+        pestana = AccessibilityNode(
+            node_id="p1", control_type="tab_item", native_role="TabItem", name="Pestana 1", parent_id="barra", depth=2)
+        arbol = AccessibilityTree(window_id=1, pid=1, source="uia", nodes=[barra, pestana])
+        observado = SimpleNamespace(trees={1: arbol})
+        ref = {"name": "Pestana 1", "native_role": "TabItem", "parent_name": "Pestana 1", "depth": 2}
+        explorador = DeepUIExplorer(adapter=MagicMock())
+
+        assert explorador._locate(observado, ref) is pestana
+        assert explorador._locate(observado, {**ref, "native_role": "Button"}) is None
+
     def test_accion_prohibida_se_salta_y_no_se_ejecuta(self):
         adapter = _AdapterFalso()
         explorador = self._explorador(adapter)

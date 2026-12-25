@@ -40,6 +40,9 @@ from src.hands.inventory.system_inventory_storage import (
     SystemInventoryStorage,
 )
 
+# Cada candidato abre un PowerShell (1-2 s) y se descubren varias veces: con 50, este fichero tardaba mas de diez minutos.
+POCOS = 5
+
 
 def _ahora_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -110,7 +113,7 @@ def _insertar_entrada_inventario(
 class TestDescubrimientoEntornoRealFuentesPrimarias:
     def test_descubrir_todos_retorna_candidatos_reales(self):
         d = ApplicationDiscovery(machine_id=generate_machine_id())
-        resultado = d.descubrir_todos(limite_por_fuente=50, incluir_inventario=False)
+        resultado = d.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         assert isinstance(resultado, list)
         assert len(resultado) >= 1, (
             "Esperaba al menos un candidato real de las fuentes primarias del SO"
@@ -127,7 +130,7 @@ class TestDescubrimientoEntornoRealFuentesPrimarias:
 
     def test_no_duplica_destino_real(self):
         d = ApplicationDiscovery(machine_id=generate_machine_id())
-        resultado = d.descubrir_todos(limite_por_fuente=50, incluir_inventario=False)
+        resultado = d.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         destinos_reales = [
             c.destination.casefold()
             for c in resultado
@@ -139,7 +142,7 @@ class TestDescubrimientoEntornoRealFuentesPrimarias:
 
     def test_buscar_por_nombre_devuelve_candidato_primario_real(self):
         d = ApplicationDiscovery(machine_id=generate_machine_id())
-        todos = d.descubrir_todos(limite_por_fuente=50, incluir_inventario=False)
+        todos = d.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         assert len(todos) >= 1
         nombre = todos[0].name
         resultado = d.buscar_por_nombre(nombre, incluir_inventario=True)
@@ -154,7 +157,7 @@ class TestDescubrimientoEntornoRealFuentesPrimarias:
 
     def test_candidatos_lanzables_solo_lanzables(self):
         d = ApplicationDiscovery(machine_id=generate_machine_id())
-        lanzables = d.candidatos_lanzables(limite_por_fuente=50, incluir_inventario=False)
+        lanzables = d.candidatos_lanzables(limite_por_fuente=POCOS, incluir_inventario=False)
         for c in lanzables:
             assert c.es_lanzable is True
             if c.destination:
@@ -222,7 +225,7 @@ class TestInventarioComplementarioEntornoReal:
                 storage=storage,
                 machine_id=machine_id,
             )
-            todos = d.descubrir_todos(limite_por_fuente=50, incluir_inventario=False)
+            todos = d.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
             assert len(todos) >= 1
             nombre = todos[0].name
             resultado = d.buscar_por_nombre(nombre, incluir_inventario=True)

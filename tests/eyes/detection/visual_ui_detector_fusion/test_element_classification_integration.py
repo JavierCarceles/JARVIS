@@ -256,10 +256,8 @@ class TestClasificacionIntegracionNotepad(unittest.TestCase):
         # Ningun elemento sin patron de accion UIA debe ser UIA_ACTIONABLE.
         for c in resultado.candidates:
             if c.classification == "uia_actionable":
-                uia_ev = next(
-                    (s for s in c.sources if s.source == SOURCE_UIA), None
-                )
-                patrones = uia_ev.raw.get("patterns", []) if (uia_ev and uia_ev.raw) else []
+                # Un control y el contenedor que ocupa su mismo sitio van juntos: el patron es de uno de los dos.
+                patrones = [p for s in c.sources if s.source == SOURCE_UIA for p in (s.raw or {}).get("patterns", [])]
                 tiene_patron = not CLASSIFICATION_ACTIONABLE_PATTERNS.isdisjoint(patrones)
                 self.assertTrue(tiene_patron, "UIA_ACTIONABLE sin patron de accion UIA")
 

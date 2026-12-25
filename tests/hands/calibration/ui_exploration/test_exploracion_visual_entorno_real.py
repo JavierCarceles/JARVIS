@@ -8,7 +8,7 @@ PaddleOCR y el efecto de cada clic se comprueba en la captura; el registro de
 eventos de la aplicacion es la verdad independiente. Vale en Windows y en macOS
 (alli, con permisos de Accesibilidad y de Grabacion de pantalla).
 
-Requiere Ollama con qwen3-vl activo:
+Requiere Ollama con qwen3-vl (si no esta en marcha lo arranca): es quien pone nombre a los botones.
     $env:JARVIS_TEST_GUI_REAL = "1"
     python -m pytest tests/hands/calibration/ui_exploration/test_exploracion_visual_entorno_real.py -v -s
 """
@@ -22,12 +22,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.helpers.app_propia_real import AppPropiaReal, exigir_gui_real
+from tests.helpers.ollama_session import servidor_ollama_de_sesion
 
 
 class TestExploracionVisualEntornoReal(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         exigir_gui_real()
+        servidor_ollama_de_sesion()
         from src.hands.apps.platform_launch import LaunchOutcome
         from src.hands.calibration.calibration_pipeline import DEPTH_DEEP, POLICY_TEST, UICalibrationPipeline
         from src.hands.calibration.calibration_profile_storage import CalibrationProfileStore
@@ -50,7 +52,7 @@ class TestExploracionVisualEntornoReal(unittest.TestCase):
         almacen.initialize()
         pipeline = UICalibrationPipeline(
             launcher=SimpleNamespace(open=abrir), store=almacen,
-            explorer_budget=ExplorationBudget(max_depth=1, max_states=6, max_seconds=900),
+            explorer_budget=ExplorationBudget(max_depth=1, max_states=6, max_seconds=300),
         )
         with patch("src.hands.calibration.ui_navigation_map.default_maps_dir", return_value=Path(temporal.name)):
             cls.informe = pipeline.calibrate(
@@ -65,7 +67,8 @@ class TestExploracionVisualEntornoReal(unittest.TestCase):
                 transicion["return_action"], transicion["evidence"].get("visual_change")))
 
     def test_encuentra_los_botones_dibujados_y_ve_su_efecto(self):
-        self.assertTrue(self.informe.success, "%s: %s" % (self.informe.stage_failed, self.informe.error))
+        self.assertTrue(self.informe.success, "%s: %s | avisos: %s | pulsado: %s" % (
+            self.informe.stage_failed, self.informe.error, self.informe.warnings, self.app.eventos("boton")))
         self.assertTrue(self.exploracion["visual"])
         pulsados = {e["control"] for e in self.app.eventos("boton")}
         self.assertTrue(pulsados & {"Detalles", "Perfil"}, pulsados)

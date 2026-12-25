@@ -47,6 +47,9 @@ from src.hands.apps.application_launch_classifier import (
     LaunchSubtype,
 )
 
+# Cada candidato abre un PowerShell (1-2 s) y se descubren varias veces: con 30, este fichero tardaba cinco minutos.
+POCOS = 5
+
 
 def _existe(ruta: str) -> bool:
     return bool(ruta) and os.path.exists(ruta)
@@ -404,7 +407,7 @@ class TestPipelineCompletoDescubrimiento:
     def test_descubrir_todos_retorna_candidatos_con_preflight(self, discovery):
         """descubrir_todos() devuelve candidatos con decision de preflight
         incluida (no None) para cada destino."""
-        resultado = discovery.descubrir_todos(limite_por_fuente=30, incluir_inventario=False)
+        resultado = discovery.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         assert isinstance(resultado, list)
         assert len(resultado) >= 1, (
             "Se esperaba al menos un candidato real de las fuentes primarias del SO"
@@ -424,14 +427,14 @@ class TestPipelineCompletoDescubrimiento:
 
     def test_candidatos_lanzables_son_solo_lanzables(self, discovery):
         """candidatos_lanzables() retorna solo candidatos con es_lanzable=True."""
-        lanzables = discovery.candidatos_lanzables(limite_por_fuente=30, incluir_inventario=False)
+        lanzables = discovery.candidatos_lanzables(limite_por_fuente=POCOS, incluir_inventario=False)
         assert isinstance(lanzables, list)
         for c in lanzables:
             assert c.es_lanzable is True
 
     def test_no_duplica_destinos_reales_en_pipeline(self, discovery):
         """El pipeline completo no duplica destinos reales en disco."""
-        resultado = discovery.descubrir_todos(limite_por_fuente=30, incluir_inventario=False)
+        resultado = discovery.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         destinos_reales = [
             c.destination.casefold()
             for c in resultado
@@ -443,7 +446,7 @@ class TestPipelineCompletoDescubrimiento:
 
     def test_buscar_por_nombre_devuelve_candidato_con_preflight(self, discovery):
         """buscar_por_nombre devuelve candidatos con decision de preflight."""
-        todos = discovery.descubrir_todos(limite_por_fuente=30, incluir_inventario=False)
+        todos = discovery.descubrir_todos(limite_por_fuente=POCOS, incluir_inventario=False)
         assert len(todos) >= 1
         nombre = todos[0].name
         resultados = discovery.buscar_por_nombre(nombre, incluir_inventario=True)

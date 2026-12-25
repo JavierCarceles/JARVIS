@@ -130,7 +130,7 @@ frase = escuchar()              (microfono, o teclado con --texto)
 - **Python 3.14 o superior.** Con otro, el instalador y `main.py` lo dicen y no siguen.
 - **Windows 10/11 o macOS** (ver seccion 12 para lo que esta comprobado en cada uno).
 - **Ollama** con `llama3`, `qwen3-vl:8b` y `qwen3-vl:8b-instruct`. Si el servidor no esta en marcha, JARVIS (y la sesion de tests que lo necesite) arranca `ollama serve` y lo cierra al terminar.
-- **Git LFS** para descargar el modelo de voz de `models/onnx/` (`git lfs install` y `git lfs pull`). Sin el hay un puntero de 134 bytes en su lugar: el instalador y el arranque lo avisan y JARVIS habla con la voz del sistema.
+- **El modelo de voz** de `models/onnx/` va con Git LFS. Si el clon se hizo sin el, hay un puntero de 134 bytes en su lugar y el instalador descarga el modelo de Hugging Face, que es el mismo fichero. Mientras no este, el arranque lo avisa y JARVIS habla con la voz del sistema.
 - No hace falta GPU. No hay una cifra medida de RAM ni de disco.
 
 ### Instalar dependencias
@@ -230,6 +230,7 @@ Herramientas de `scripts/`:
 | `medir_corpus_voz.py`, `registrar_candidatos_inventario.py`, `diagnostico_calibracion_windows.py`, `bbdd_github.py` | Precision de la voz, aplicaciones del ultimo escaneo, estado de la calibracion y copia de la base de inventario (README_DATA y README_TESTS). |
 | `prueba_global.py` | La prueba global, que no pregunta nada (README_TESTS, seccion 16). Se abre con `prueba_global.bat` o `prueba_global.command`. |
 | `probar_voz.py` | JARVIS dice unas frases y las transcribe el mismo, sin altavoces ni microfono: dice si se entiende lo que habla y si entiende las ordenes. |
+| `probar_microfono.py` | Pide que digas una orden por el microfono y ensena que ha oido y que ha entendido, sin ejecutarla ni guardar el sonido. |
 | `cerrar_unidad_windows.ps1` | Lo lanza `cerrar_unidad.bat`: pasa las pruebas en Windows y sube los resultados. |
 
 ## 5. Cerebro, oido, boca y herramientas

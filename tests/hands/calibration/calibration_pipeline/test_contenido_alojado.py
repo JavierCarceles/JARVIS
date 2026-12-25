@@ -96,6 +96,16 @@ class TestContenidoAlojado(unittest.TestCase):
         self.assertEqual(_actionable_controls(_arbol(marco)), 0)
         self.assertEqual(_actionable_controls(_arbol(marco + [_nodo(6)])), 1)
 
+    def test_el_marco_de_una_aplicacion_empaquetada_tampoco(self):
+        """En Configuracion la barra es una ventana mas: con sus cinco controles parecia que ya habia contenido."""
+        barra = _nodo(0, rol="Window")
+        barra.identifier = "TitleBar"
+        marco = [barra, _nodo(1, rol="MenuBar", padre="n0"), _nodo(2, rol="MenuItem", padre="n1")]
+        marco += [_nodo(n, padre="n0") for n in (3, 4, 5)]
+
+        self.assertEqual(_actionable_controls(_arbol(marco)), 0)
+        self.assertEqual(_actionable_controls(_arbol(marco + [_nodo(6)])), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

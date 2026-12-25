@@ -55,6 +55,16 @@ class TestVigenciaMapaEntornoReal(unittest.TestCase):
         print("\n[VIGENCIA] %s" % vigencia.to_dict())
         return vigencia
 
+    def _programa_encima(self) -> str:
+        """Programa con una ventana siempre encima de la de prueba: es de quien usa el equipo y debajo no se pulsa."""
+        caja = self._ventana().client_bounds
+        for punto in range(100):
+            encima = self.app.adapter.window_at_point(
+                caja.left + caja.width * (punto % 10 + 0.5) / 10, caja.top + caja.height * (punto // 10 + 0.5) / 10).value
+            if encima is not None and int(encima.window_id) != self.app.window_id:
+                return str(encima.app_identity)
+        return ""
+
     def _refrescar_y_reproducir(self):
         from src.hands.calibration.ui_map_validity import refresh_map
         from src.hands.calibration.ui_navigation_map import UINavigator, verify_all_paths
@@ -88,6 +98,9 @@ class TestVigenciaMapaEntornoReal(unittest.TestCase):
         self.app.preparar()
 
         self.assertNotIn(PART_STRUCTURE, self._vigencia().obsolete)
+        encima = self._programa_encima()
+        if encima:
+            self.skipTest("En el otro monitor hay una ventana de %s siempre encima" % encima)
         self._refrescar_y_reproducir()
 
 

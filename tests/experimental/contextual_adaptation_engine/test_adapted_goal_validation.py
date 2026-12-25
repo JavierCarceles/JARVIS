@@ -41,6 +41,7 @@ class TestAdaptedGoalValidation(unittest.TestCase):
         self.current_state = {
             "current_url": "https://startpage.com",
             "active_applications": ["browser"],
+            "browser_available": True,
             "system_resources": {"cpu": 0.5, "memory": 0.7}
         }
         
@@ -145,7 +146,7 @@ class TestAdaptedGoalValidation(unittest.TestCase):
         """Test de validacion de Planner exitoso"""
         with patch('src.experimental.contextual_adaptation_engine.Planner') as mock_planner_class:
             mock_planner = Mock()
-            mock_planner.plan_with_htn_integration.return_value = Mock(
+            mock_planner.plan.return_value = Mock(
                 status=PlannerStatus.COMPLETED,
                 plan_id="test_plan",
                 execution_time=1.5,
@@ -168,7 +169,7 @@ class TestAdaptedGoalValidation(unittest.TestCase):
         """Test de validacion de Planner con fallo"""
         with patch('src.experimental.contextual_adaptation_engine.Planner') as mock_planner_class:
             mock_planner = Mock()
-            mock_planner.plan_with_htn_integration.return_value = Mock(
+            mock_planner.plan.return_value = Mock(
                 status=PlannerStatus.FAILED,
                 plan_id=None,
                 execution_time=0.5,

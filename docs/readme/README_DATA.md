@@ -307,7 +307,7 @@ Modelo de sintesis de voz Kokoro en formato ONNX, usado por `src/mouth/speaker.p
 | `models/tokenizer.json`, `models/tokenizer_config.json`, `models/config.json` | Tokenizador y configuracion del modelo |
 | `models/README.md` | Ficha original del modelo, de sus autores. No es documentacion del proyecto. |
 
-El `.onnx` se guarda con Git LFS. Si el repositorio se clona sin LFS, solo quedan ficheros de unos 134 bytes (punteros) y la voz no funciona hasta descargar los modelos reales con `git lfs pull`.
+El `.onnx` se guarda con Git LFS. Si el repositorio se clona sin LFS, solo quedan ficheros de unos 134 bytes (punteros) y la voz no funciona hasta tener el modelo de verdad: lo descarga el instalador (`install_jarvis.py`) o `git lfs pull`.
 
 ## 10. Ficheros que se crean solos
 

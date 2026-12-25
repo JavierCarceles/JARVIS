@@ -3,8 +3,8 @@
 La prueba global (``scripts/prueba_global.py``): no pregunta nada, no se para con un fallo,
 se puede continuar, no ensena datos personales y su resultado cabe en GitHub y se sube solo.
 
-No lanza JARVIS ni pytest: los pasos son dobles. Solo se abren dos Python pequenos para
-comprobar que la salida se guarda y que un programa colgado se corta.
+No lanza JARVIS ni las demas pruebas: los pasos son dobles. Solo se abren unos cuantos Python
+pequenos para comprobar que la salida se guarda y que lo que se cuelga se corta.
 """
 
 from __future__ import annotations
@@ -118,7 +118,7 @@ def test_si_no_deja_escribir_el_resultado_se_dice_y_no_se_pierde_nada(prueba, mo
 
     monkeypatch.setattr(pg, "escribir_partes", abierto)
     monkeypatch.setattr(pg.time, "sleep", lambda _segundos: None)
-    monkeypatch.setattr(pg, "subir", lambda: pytest.fail("no hay nada que subir"))
+    monkeypatch.setattr(pg, "subir", lambda _partes: pytest.fail("no hay nada que subir"))
 
     pg._final(prueba)
 
@@ -127,10 +127,12 @@ def test_si_no_deja_escribir_el_resultado_se_dice_y_no_se_pierde_nada(prueba, mo
 
 
 @pytest.mark.parametrize("subido", [True, False])
-def test_lo_hecho_solo_se_borra_cuando_el_resultado_ha_llegado(prueba, monkeypatch, capsys, subido):
+def test_lo_hecho_solo_se_borra_cuando_el_resultado_ha_llegado(prueba, monkeypatch, capsys, tmp_path, subido):
     """Si no se ha podido subir, al volver a abrirla solo queda eso por hacer."""
+    monkeypatch.setattr(pg, "CARPETA", tmp_path / "vacia")
     monkeypatch.setattr(pg, "escribir_partes", lambda *_args: [prueba.fichero])
-    monkeypatch.setattr(pg, "subir", lambda: subido)
+    monkeypatch.setattr(pg, "subir", lambda _partes: subido)
+    monkeypatch.setattr(pg, "_traer_lo_nuevo", lambda: True)
 
     pg._final(prueba)
 
@@ -154,6 +156,26 @@ def test_las_ordenes_que_abren_el_navegador_van_despues_de_las_pruebas_que_lo_ne
     claves = [paso.clave for paso in pg.pasos()]
     assert len(set(claves)) == len(claves)
     assert claves.index("dependencias") < claves.index("con_ventanas") < claves.index("ordenes")
+
+
+@pytest.mark.parametrize("codigo, salida, veredicto", [
+    (0, "RESUMEN: pedi 'abre', he oido 'abre'\n", (pg.OK, "pedi 'abre', he oido 'abre'")),
+    (1, "RESUMEN: no puedo usar el microfono: sin permiso\n", (pg.FALLO, "no puedo usar el microfono: sin permiso")),
+    (2, "RESUMEN: no ha hablado nadie\n", (pg.SALTADO, "no ha hablado nadie")),
+    (None, "", (pg.FALLO, "no ha terminado (codigo None)")),
+])
+def test_tu_orden_de_voz_se_pide_al_principio_y_si_no_hay_nadie_se_sigue(
+        prueba, monkeypatch, capsys, codigo, salida, veredicto):
+    def escuchar(_prueba: Any, nombre: str, *_args: Any, **_kwargs: Any) -> Any:
+        (prueba.trabajo / (nombre + ".log")).write_text(salida, encoding="utf-8")
+        return codigo
+
+    monkeypatch.setattr(pg, "ejecutar", escuchar)
+
+    assert pg.paso_tu_voz(prueba) == veredicto
+    assert pg.ORDEN_HABLADA in capsys.readouterr().out
+    claves = [paso.clave for paso in pg.pasos()]
+    assert claves.index("dependencias") < claves.index("tu_voz") < claves.index("sin_ventanas")
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +258,78 @@ def test_un_pytest_que_no_deja_nada_escrito_es_un_fallo(prueba, monkeypatch, cod
     assert (cuenta["mal"], cuenta["entero"]) == (1, False)
 
 
+def test_una_prueba_colgada_se_corta_sola_y_dice_cual_es(prueba, monkeypatch, tmp_path):
+    """Antes se quedaba esperando hasta gastar el limite de todo su grupo."""
+    colgada = tmp_path / "test_colgada.py"
+    colgada.write_text("import time\ndef test_que_no_acaba():\n    time.sleep(120)\n", encoding="utf-8")
+    monkeypatch.setattr(pg, "COLGADA", 2 - pg.MINUTO)
+    empezo = time.monotonic()
+
+    cuenta = pg.pasar_pruebas(prueba, "10_colgada", [str(colgada)], 100.0)
+
+    assert time.monotonic() - empezo < 90
+    assert (cuenta["mal"], cuenta["entero"]) == (1, False)
+    assert "se quedo en" in cuenta["fallos"][0] and "test_colgada.py::test_que_no_acaba" in cuenta["fallos"][0]
+
+
+def test_una_prueba_que_no_acaba_falla_ella_sola_y_las_demas_se_pasan(prueba, monkeypatch, tmp_path):
+    """El corte de ``tests/conftest.py``: aunque el codigo se quede con cualquier ``Exception``."""
+    fichero = tmp_path / "test_eterna.py"
+    fichero.write_text(
+        "import time\ndef test_eterna():\n    while True:\n        try:\n            time.sleep(0.05)\n"
+        "        except Exception:\n            pass\n\n\ndef test_buena():\n    pass\n", encoding="utf-8")
+    # Solo el corte: el resto del conftest de verdad prepara un catalogo que aqui no hace falta.
+    (tmp_path / "conftest.py").write_text("from tests.conftest import pytest_runtest_protocol\n", encoding="utf-8")
+    monkeypatch.setattr(pg, "COLGADA", 2.0)
+
+    cuenta = pg.pasar_pruebas(prueba, "10_eterna", [str(fichero)], 100.0)
+
+    assert (cuenta["bien"], cuenta["mal"], cuenta["entero"]) == (1, 1, True)
+    assert "test_eterna" in cuenta["fallos"][0] and "se ha cortado" in cuenta["fallos"][0]
+
+
+def test_un_pytest_que_acaba_y_no_se_cierra_no_se_repite(prueba, monkeypatch):
+    """Su informe ya esta escrito: se corta al poco y vale lo que dice."""
+    informe = prueba.trabajo / "10_core.xml"
+    codigo = "import pathlib, time; pathlib.Path(%r).write_text(%r); time.sleep(120)" % (str(informe), JUNIT)
+    monkeypatch.setattr(pg, "CIERRE", 1.0)
+    monkeypatch.setattr(pg, "python", lambda *_orden: [sys.executable, "-c", codigo])
+    empezo = time.monotonic()
+
+    cuenta = pg.pasar_pruebas(prueba, "10_core", ["tests/core"], 100.0)
+
+    assert time.monotonic() - empezo < 60
+    assert (cuenta["bien"], cuenta["mal"], cuenta["entero"]) == (1, 3, True)
+    assert "no se cerraba" in cuenta["fallos"][-1]
+
+
+def test_un_programa_que_no_dice_nada_se_corta_y_uno_que_habla_no(prueba):
+    callado = "import time; time.sleep(120)"
+    habla = "import time\nfor _ in range(12):\n    print('voy'); time.sleep(0.6)"  # mas de lo que se espera a uno callado
+    assert pg.ejecutar(prueba, "callado", pg.python("-c", callado), 100.0, 2.0) is None
+    assert pg.ejecutar(prueba, "habla", pg.python("-c", habla), 100.0, 5.0) == 0
+
+
+def test_solo_sale_por_pantalla_lo_que_es_para_quien_la_pasa(prueba, capsys):
+    assert pg.ejecutar(prueba, "voz", pg.python("-c", "print('interno'); print('>>> Habla ahora')")) == 0
+    dicho = capsys.readouterr().out
+    assert "Habla ahora" in dicho and "interno" not in dicho
+
+
+def test_ctrl_c_salta_solo_lo_que_estaba_en_marcha(prueba, monkeypatch):
+    """Saltaba el paso entero: ocho carpetas se quedaron sin pasar por una prueba colgada."""
+    def pasar(_prueba: Any, nombre: str, *_args: Any, **_kwargs: Any) -> Any:
+        if nombre == "10_core":
+            raise KeyboardInterrupt
+        return {"bien": 3, "mal": 0, "saltadas": 0}
+
+    monkeypatch.setattr(pg, "pasar_pruebas", pasar)
+
+    estado, detalle = pg._pasar_grupos(prueba, [("10_core", ["tests/core"]), ("10_ear", ["tests/ear"])], 60)
+
+    assert (estado, detalle) == (pg.FALLO, "3 bien, 0 mal, 0 saltadas; SIN PASAR: 10_core")
+
+
 def test_una_carpeta_que_se_cuelga_se_repite_fichero_a_fichero(prueba, monkeypatch):
     """Una prueba colgada dejaba sin pasar las demas de su carpeta."""
     pasados: List[Any] = []
@@ -298,7 +392,8 @@ class _Jarvis:
 
 
 def _escritorio(*ventanas: Any, hay_dos: bool = False) -> Any:
-    return {"hay_dos": hay_dos, "ventanas": [v if isinstance(v, tuple) else (v, False) for v in ventanas]}
+    vistas = [v if isinstance(v, tuple) else (v, False) for v in ventanas]
+    return {"hay_dos": hay_dos, "ventanas": vistas, "todas": [nombre for nombre, _en_la_dos in vistas]}
 
 
 @pytest.fixture
@@ -349,15 +444,26 @@ def test_una_pregunta_de_jarvis_no_se_queda_para_la_orden_siguiente(prueba, monk
     assert jarvis.ordenes == ["abre el zampabollos", "no"]
 
 
-def test_lo_que_ya_estaba_abierto_no_se_toca(prueba, monkeypatch, escritorio):
-    """Cerrarlo podria perder algo sin guardar."""
-    escritorio[:] = [_escritorio("mi carta | notepad.exe")]
+MINIMIZADO = {"hay_dos": False, "ventanas": [], "todas": ["mi carta | notepad.exe"]}
+SIN_PODER_MIRAR = {"hay_dos": False, "ventanas": [], "todas": None}
+
+
+@pytest.mark.parametrize("al_empezar", [_escritorio("mi carta | notepad.exe"), MINIMIZADO, SIN_PODER_MIRAR])
+def test_lo_que_ya_estaba_abierto_no_se_toca(prueba, monkeypatch, escritorio, al_empezar):
+    """Cerrarlo podria perder algo sin guardar. Si no se han podido mirar las ventanas, tampoco se arriesga."""
+    escritorio[:] = [al_empezar]
     jarvis = _Jarvis()
     monkeypatch.setattr(pg, "_ordenes", lambda: [_orden("cierra el bloc", programa=pg.EDITOR), _orden("que hora es")])
     monkeypatch.setattr(pg, "_arrancar_jarvis", lambda _prueba: jarvis)
 
     assert pg.paso_ordenes(prueba)[0] == pg.OK
     assert jarvis.ordenes == ["que hora es"]
+
+
+def test_la_calculadora_que_windows_deja_escondida_no_cuenta_como_abierta():
+    escondida = {"hay_dos": False, "ventanas": [], "todas": ["calculadora | applicationframehost.exe"]}
+    assert pg._puede_ser_tuyo(escondida, pg.CALCULADORA) is False
+    assert pg._puede_ser_tuyo(_escritorio("calculadora | applicationframehost.exe"), pg.CALCULADORA) is True
 
 
 def test_se_espera_a_que_la_ventana_aparezca(prueba, monkeypatch, escritorio):
@@ -377,10 +483,14 @@ NADA, BLOC, CALC = _escritorio(), _escritorio("sin titulo | notepad.exe"), _escr
     ("cierra la calculadora", "cerrada", CALC, CALC, False),
     ("abre la calculadora", "abierta", NADA, _escritorio(("calculadora | x", True), hay_dos=True), True),
     ("abre la calculadora", "abierta", NADA, _escritorio(("calculadora | x", False), hay_dos=True), False),
+    ("abre la calculadora", "he hecho 1 de 2 pasos y despues ha fallado", NADA,
+     _escritorio(("calculadora | x", True), hay_dos=True), False),
     ("abre la calculadora", "abierta, pero no hay pantalla 2", NADA, CALC, True),
     ("abre la calculadora", "abierta en la pantalla 2", NADA, CALC, False),
     ("abre el zampabollos", "no encuentro ese programa", NADA, NADA, True),
     ("abre el zampabollos", "abierto", NADA, NADA, False),
+    ("abre el zampabollos", "aplicacion no encontrada: zampabollos galactico", NADA, NADA, True),
+    ("abre el zampabollos", "aplicacion no encontrada: nissaxter", NADA, NADA, False),
     ("cuentame un chiste", "van dos y se cae el de en medio", NADA, NADA, True),
     ("cuentame un chiste", "eso todavia no lo se hacer: contar un chiste", NADA, NADA, False),
     ("que aplicaciones", "el tiempo en primer plano no se mide", NADA, NADA, True),
@@ -559,6 +669,22 @@ def test_no_salen_los_programas_que_mas_se_usan():
     assert texto == "JARVIS: No se mide. Lo que m\u00e1s usas: <programas>\nJARVIS: hecho"
 
 
+def test_no_salen_claves_ni_contrasenas():
+    clave, contrasena = "a1B2c3D4" * 4, "miclave99"
+    texto = pg.redactar(" | ".join((
+        "sk-" + clave, "ghp_" + clave, "Authorization: Bearer " + clave, "https://ana:%s@github.com/x.git" % contrasena)))
+    assert clave not in texto and contrasena not in texto
+    assert "github.com/x.git" in texto and "Authorization" in texto
+
+
+def test_no_sale_lo_que_hay_en_las_carpetas_del_usuario_pero_si_las_rutas_del_proyecto(monkeypatch):
+    monkeypatch.setattr(pg, "RAIZ", Path("/Users/ana/Desktop/JARVIS"))
+    texto = pg.redactar("C:\\Users\\ana\\Documents\\Factura banco.pdf\n/Users/ana/OneDrive - Casa/Escritorio/carta.txt\n"
+                        "/Users/ana/Desktop/JARVIS/src/core/log.py:7")
+    assert "Factura" not in texto and "carta" not in texto
+    assert "<JARVIS>/src/core/log.py:7" in texto
+
+
 def test_tapar_una_carpeta_que_se_va_a_publicar(tmp_path, monkeypatch):
     monkeypatch.setattr(pg.Path, "home", classmethod(lambda _cls: Path("/Users/anamaria")))
     (tmp_path / "06a.txt").write_text("C:\\Users\\anamaria\\JARVIS title='Banco' passed", encoding="utf-8")
@@ -593,14 +719,15 @@ class _Git:
     def __init__(self) -> None:
         self.hechas: List[Any] = []
         self.codigos: Dict[str, List[int]] = {}
+        self.dicho: Dict[str, str] = {}
         self.mezcla_a_medias = False
 
-    def __call__(self, *argumentos: str) -> Any:
+    def __call__(self, *argumentos: str, **_entorno: str) -> Any:
         if argumentos[-1] == "MERGE_HEAD":
             return (0 if self.mezcla_a_medias else 128), ""
         self.hechas.append(argumentos)
         codigos = self.codigos.get(argumentos[0], [0])
-        return (codigos.pop(0) if len(codigos) > 1 else codigos[0]), "motivo"
+        return (codigos.pop(0) if len(codigos) > 1 else codigos[0]), self.dicho.get(argumentos[0], "motivo")
 
     @property
     def nombres(self) -> List[str]:
@@ -614,26 +741,51 @@ def git(monkeypatch) -> _Git:
     return falso
 
 
-def test_solo_se_sube_el_resultado_y_sin_forzar(git):
-    assert pg.subir() is True
-    assert git.nombres == ["add", "commit", "push", "diff"]
-    # No la carpeta entera: puede haber dentro algo sin tapar, y el repositorio es publico.
-    solo_esto = "resultado_prueba_global/resultado_%s_*.txt" % pg.SISTEMA
-    assert git.hechas[0] == ("add", "-A", "--", solo_esto) and git.hechas[1][-2:] == ("--", solo_esto)
-    assert not any("force" in parte or parte == "-f" for orden in git.hechas for parte in orden)
+SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
-def test_si_github_va_por_delante_se_junta_y_se_vuelve_a_subir(git):
-    git.codigos["diff"] = [1, 0]
-    assert pg.subir() is True
-    assert git.nombres == ["add", "commit", "push", "diff", "fetch", "rev-parse", "merge", "push", "diff"]
+def _git_que_sube(git: _Git, parte: Path) -> List[Path]:
+    """Lo que contesta git cuando todo va bien, y un resultado que subir."""
+    git.dicho.update({"hash-object": SHA, "write-tree": SHA, "commit-tree": SHA, "rev-parse": "origin/main",
+                      "diff": "resultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA})
+    parte.write_text("resultado", encoding="utf-8")
+    return [parte]
 
 
-def test_un_resultado_que_no_ha_llegado_no_se_da_por_subido(git, capsys):
-    git.codigos["diff"] = [1]
-    assert pg.subir() is False
+def test_solo_se_sube_el_resultado_y_sin_forzar(git, tmp_path):
+    """El repositorio es publico: ni la rama ni la carpeta van con el, solo un commit con esos ficheros."""
+    nombre = "resultado_%s_01.txt" % pg.SISTEMA
+    assert pg.subir(_git_que_sube(git, tmp_path / nombre)) is True
+    assert git.hechas[-1] == ("push", "origin", SHA + ":refs/heads/main")
+    puesto = next(orden for orden in git.hechas if orden[0] == "update-index")
+    assert puesto[-1] == "100644,%s,resultado_prueba_global/%s" % (SHA, nombre)
+    assert not {"add", "commit", "merge", "stash"} & set(git.nombres)
+    assert not any("--force" in orden for orden in git.hechas)
+
+
+def test_si_github_va_por_delante_se_prepara_encima_y_se_vuelve_a_subir(git, tmp_path):
+    git.codigos["push"] = [1, 0]
+    assert pg.subir(_git_que_sube(git, tmp_path / "a.txt")) is True
+    assert git.nombres.count("fetch") == git.nombres.count("commit-tree") == git.nombres.count("push") == 2
+
+
+def test_un_resultado_que_no_ha_llegado_no_se_da_por_subido(git, tmp_path, capsys):
+    git.codigos["push"] = [1]
+    assert pg.subir(_git_que_sube(git, tmp_path / "a.txt")) is False
     assert git.nombres.count("push") == 3
     assert "motivo" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("falla, dice", [
+    ("commit-tree", ""), ("commit-tree", "fatal: no hay identidad"), ("rev-parse", ""),
+    ("diff", "main.py\nresultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA),
+])
+def test_si_el_commit_no_es_solo_el_resultado_no_se_llega_a_subir(git, tmp_path, falla, dice):
+    """Sin commit, ``git push origin :refs/heads/main`` borraria la rama; con otros ficheros, los quitaria de GitHub."""
+    partes = _git_que_sube(git, tmp_path / "a.txt")
+    git.dicho[falla] = dice
+    assert pg.subir(partes) is False
+    assert "push" not in git.nombres
 
 
 def test_lo_que_estorba_para_actualizar_se_guarda_aparte(git):

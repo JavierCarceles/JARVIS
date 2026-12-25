@@ -79,9 +79,10 @@ def _leer_candidato_inventario_real():
     conn = sqlite3.connect(str(PROD_DB))
     try:
         cur = conn.execute(
+            # Por el indice (machine_id, lower(name)): sin el, lee entera una base de 14 GB.
             "SELECT absolute_path, size_bytes, attributes, entry_type "
-            "FROM file_entries WHERE name=? LIMIT 1",
-            (CANDIDATO_NOMBRE,),
+            "FROM file_entries WHERE machine_id=? AND lower(name)=? LIMIT 1",
+            (MACHINE_ID, CANDIDATO_NOMBRE),
         )
         return cur.fetchone()
     finally:

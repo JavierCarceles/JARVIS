@@ -326,12 +326,22 @@ def element_reference(node: AccessibilityNode, tree: Optional[AccessibilityTree]
     }
 
 
+def _is_hosted_title_bar(node: AccessibilityNode) -> bool:
+    """La barra de una aplicacion empaquetada (Configuracion, Calculadora): no es un TitleBar, sino una ventana de
+    ApplicationFrameHost colgada de la principal. Mas adentro, ``TitleBar`` puede ser algo de la aplicacion."""
+    return (
+        (node.raw or {}).get("class_name") == "ApplicationFrameTitleBarWindow"
+        or (node.identifier == "TitleBar" and node.depth == 1)
+    )
+
+
 def title_bar_nodes(tree: AccessibilityTree) -> Set[str]:
     """Marco de la ventana (cerrar, maximizar, menu Sistema): es del sistema, no de la aplicacion."""
     found: Set[str] = set()
     for node in tree.nodes:  # cada padre va antes que sus hijos
         if (
             node.native_role in TITLE_BAR_ROLES
+            or _is_hosted_title_bar(node)
             or node.parent_id in found
             or (node.raw or {}).get("subrole") in TITLE_BAR_SUBROLES
         ):
@@ -1148,12 +1158,14 @@ class DeepUIExplorer:
                 return False
         return True
 
+    def _matching(self, observed: _ObservedState, ref: Dict[str, Any]) -> List[AccessibilityNode]:
+        return [node for tree in observed.trees.values() for node in tree.nodes if self._matches(node, ref, tree)]
+
     def _locate(self, observed: _ObservedState, ref: Dict[str, Any]) -> Optional[AccessibilityNode]:
-        matches = []
-        for wid, tree in observed.trees.items():
-            for node in tree.nodes:
-                if self._matches(node, ref, tree):
-                    matches.append(node)
+        matches = self._matching(observed, ref)
+        if not matches and ref.get("native_role") in TAB_ROLES:
+            # En Qt la barra de pestanas se llama como la elegida: al pulsar otra, el padre cambia de nombre.
+            matches = self._matching(observed, {**ref, "parent_name": ""})
         if len(matches) > 1 and ref.get("name"):
             # En Qt, los controles hermanos sin objectName y los elementos de una lista comparten identificador.
             matches = [node for node in matches if node.name == ref["name"]] or matches

@@ -10,10 +10,12 @@ desde cualquier profundidad de carpeta. Todos los imports usan el prefijo
 "src." (from src.core.config import ...).
 """
 
+import ctypes
 import logging
 import os
 import sys
 import tempfile
+import threading
 
 import pytest  # noqa: E402
 
@@ -164,6 +166,36 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 # ---------------------------------------------------------------------------
+# UNA PRUEBA COLGADA NO DEJA SIN PASAR LAS DEMAS
+# ---------------------------------------------------------------------------
+# `scripts/prueba_global.py` pasa `-o faulthandler_timeout=N`: a los N segundos de una
+# misma prueba, pytest se cierra entero y se pierde lo que llevaba hecho. Un minuto antes
+# se corta aqui solo esa prueba. Pasando pytest a mano no hay limite.
+class PruebaColgada(pytest.fail.Exception):
+    """Como ``pytest.fail``: no es una ``Exception``, y ningun ``except Exception`` del codigo se la queda."""
+
+    def __init__(self):
+        super().__init__("la prueba ha pasado del tiempo que tiene y se ha cortado")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item):
+    limite = float(item.config.getini("faulthandler_timeout") or 0) - 60
+    if limite <= 0:
+        return (yield)
+    # Salta en el hilo de la prueba en cuanto vuelva a ejecutar Python. Parada dentro de una llamada al
+    # sistema no se entera: para eso queda el cierre de pytest.
+    aviso = threading.Timer(limite, ctypes.pythonapi.PyThreadState_SetAsyncExc,
+                            (ctypes.c_ulong(threading.get_ident()), ctypes.py_object(PruebaColgada)))
+    aviso.daemon = True
+    aviso.start()
+    try:
+        return (yield)
+    finally:
+        aviso.cancel()
+
+
+# ---------------------------------------------------------------------------
 # SERVIDOR OLLAMA COMPARTIDO POR LA SESION
 # ---------------------------------------------------------------------------
 # Los tests que usan Ollama real piden esta fixture (o, si son GUI y solo
@@ -283,8 +315,10 @@ def _activar_catalogo_memoria_de_prueba():
     _inventory_mod.MACHINE_ID_FILE = data / "machine_id"
     for _modulo in (_storage_mod, _conversation_mod, _prediction_mod, _learning_mod, _usage_mod):
         _modulo.get_project_root = lambda: Path(_RAIZ_MEMORIA_PRUEBA)
-    # El catalogo de las pruebas es el de tests/fixtures/memoria, sin el inicial.
+    # El catalogo de las pruebas es el de tests/fixtures/memoria: el inicial, vacio. Que exista, o cada
+    # MemoryManager avisaria de que no lo encuentra.
     _storage_mod.SEED_CATALOG_NAME = "sin_catalogo_inicial.json"
+    (data / "knowledge" / _storage_mod.SEED_CATALOG_NAME).write_text("[]", encoding="utf-8")
 
 
 @pytest.fixture(autouse=True)

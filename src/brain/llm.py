@@ -12,6 +12,7 @@ import json
 import time
 import re
 from typing import Any, Callable, Dict, List, Optional, Union
+from urllib.parse import quote_plus
 
 import ollama
 
@@ -274,7 +275,22 @@ class Brain:
                     },
                 }
 
-        return None
+        return self._web_search(normalized)
+
+    # "busca gatos en internet", "buscame en google el tiempo".
+    _WEB_SEARCH = re.compile(
+        r"(?:jarvis,? )?(?:busca|buscar|b\u00fascame|buscame) "
+        r"(?:(?P<what>.+) (?:en|por) (?:internet|google|la web)|(?:en|por) (?:internet|google|la web) (?P<after>.+))")
+
+    @classmethod
+    def _web_search(cls, phrase: str) -> Optional[Dict[str, Any]]:
+        """Abre la busqueda si la frase la pide con todas las letras: el modelo explicaba como hacerla sin hacerla."""
+        found = cls._WEB_SEARCH.fullmatch(phrase.rstrip(" .!?"))
+        if found is None:
+            return None
+        url = "https://www.google.com/search?q=" + quote_plus(found["what"] or found["after"])
+        action = {"action": "navigate_to_url", "parameters": {"url": url}}
+        return {"type": "action", "data": action, "raw": phrase, "goal": None, "action": action}
 
     def _get_system_context(self) -> str:
         try:
@@ -1027,6 +1043,25 @@ class Brain:
 
         return {"type": "unknown", "data": parsed, "raw": answer or raw_response, "goal": None, "action": None}
 
+    # Lo que va detras del verbo, sin el articulo.
+    _ASKED_APPLICATION = re.compile(
+        r"(?:jarvis )?(?:abre|abrir|abreme|cierra|cerrar|cierrame) (?:(?:el|la|los|las) )?(?P<name>.+)")
+
+    def _asked_target(self, goal_type: str, target: Any, user_input: str) -> Any:
+        """``target`` o, si es un streamer o una plataforma que nadie ha nombrado, lo que ha dicho el usuario.
+
+        El modelo los tiene en sus instrucciones, y a "abre el zampabollos galactico" contestaba con uno.
+        """
+        if goal_type not in self._GOAL_DIRECT_ACTIONS:
+            return target
+        from src.ear.correction import normalize_text
+
+        said, name = normalize_text(user_input), normalize_text(target)
+        if name in said or name not in {normalize_text(entity["name"]) for entity in self._get_domain_entities()}:
+            return target
+        asked = self._ASKED_APPLICATION.fullmatch(said)
+        return asked["name"] if asked else target
+
     def _create_system_goal(self, goal_data: Dict[str, Any], user_input: str) -> Optional[Goal]:
         try:
             goal_type = goal_data.get("type", "")
@@ -1034,6 +1069,9 @@ class Brain:
             description = goal_data.get("description", f"Realizar: {goal_type}")
             if not goal_type or not target:
                 return None
+            asked = self._asked_target(goal_type, target, user_input)
+            if asked != target:
+                target, description = asked, f"Realizar: {goal_type}"
             constraints = goal_data.get("constraints", [])
             # 4.1.3.1: Goal desde la intencion estructurada del LLM mediante el
             # constructor validado (ID sin espacios y unico); fallback legacy si

@@ -1557,6 +1557,7 @@ class TestMoveApplicationToMonitor:
         mock_cm = MagicMock()
         mock_cm._find_existing_application_window.return_value = None
         with patch("src.hands.apps.applications_core.get_screen_manager", return_value=mock_sm), \
+             patch("src.hands.apps.applications_core._contract_window", return_value=(None, None)), \
              patch("src.hands.apps.applications_core.get_calibration_manager", return_value=mock_cm):
             result = move_application_to_monitor("Chrome", 1)
         assert result["moved"] is False
@@ -1564,6 +1565,18 @@ class TestMoveApplicationToMonitor:
         assert result["window_identified"] is False
         assert "ventana" in (result["error"] or "").lower()
         mock_cm.move_window_to_monitor.assert_not_called()
+
+    def test_una_aplicacion_empaquetada_se_mueve_aunque_su_ventana_sea_de_otro_proceso(self):
+        """La Calculadora de Windows: se abria y despues "no se encontro ventana identificable"."""
+        mock_cm = MagicMock()
+        mock_cm._find_existing_application_window.return_value = None
+        hecho = {"moved": True, "verified": True, "monitor": {}, "window_identified": True, "error": None}
+        with patch("src.hands.apps.applications_core.get_screen_manager",
+                   return_value=self._make_screen_manager(self._make_monitor(2, left=1920))), \
+             patch("src.hands.apps.applications_core._move_by_contract", return_value=hecho) as por_contrato, \
+             patch("src.hands.apps.applications_core.get_calibration_manager", return_value=mock_cm):
+            assert move_application_to_monitor("calculadora", 2) == hecho
+        por_contrato.assert_called_once_with("calculadora", 2)
 
     def test_move_failure_is_reported(self):
         target = self._make_monitor(1)
@@ -1700,6 +1713,7 @@ class TestMaximizeOrRestoreApplication:
         mock_cm._find_existing_application_window.return_value = None
         mock_sm = self._make_screen_manager()
         with patch("src.hands.apps.applications_core.get_screen_manager", return_value=mock_sm), \
+             patch("src.hands.apps.applications_core._contract_window", return_value=(None, None)), \
              patch("src.hands.apps.applications_core.get_calibration_manager", return_value=mock_cm):
             result = maximize_or_restore_application("Chrome", maximize=True)
         assert result["window_identified"] is False

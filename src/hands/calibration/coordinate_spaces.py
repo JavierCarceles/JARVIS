@@ -811,7 +811,8 @@ class PointerVerifier:
                 window_ok = int(window.pid) == int(expected_pid)  # type: ignore[union-attr]
         if not window_ok:
             return self._fail(
-                "la ventana bajo el puntero no es la objetivo",
+                "la ventana bajo el puntero no es la objetivo%s" % (
+                    " (es de %s)" % window.app_identity if window is not None else ""),
                 target, actual, error_px, error_ratio, False, None,
                 window_under_pointer=window.window_id if window is not None else None,
             )

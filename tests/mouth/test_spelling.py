@@ -63,7 +63,7 @@ def test_todos_los_sonidos_estan_en_el_vocabulario_del_modelo():
     assert {simbolo for simbolo in spanish_sounds(frase) if simbolo not in vocabulario} == set()
 
 
-@pytest.mark.parametrize("texto", ["1" * 100_000, "1.111." * 17_000, "9 " * 50_000])
+@pytest.mark.parametrize("texto", ["1" * 100_000, "1.111." * 17_000, "9 " * 50_000], ids=["seguidas", "millares", "sueltas"])
 def test_un_texto_enorme_no_tarda(texto):
     inicio = time.perf_counter()
     spanish_sounds(spell_numbers(texto))

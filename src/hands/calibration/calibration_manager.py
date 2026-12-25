@@ -61,6 +61,7 @@ else:
     ADVAPI32 = _lazy_windll("advapi32")
 
 GWL_STYLE = -16
+DWMWA_CLOAKED = 14
 GWL_EXSTYLE = -20
 GW_OWNER = 4
 
@@ -1106,9 +1107,19 @@ $result | ConvertTo-Json -Compress -Depth 4
 
     def _get_windows(self) -> List[Any]:
         try:
-            return list(gw.getAllWindows())
+            return [w for w in gw.getAllWindows() if not self._win32_is_cloaked(self._get_window_handle(w))]
         except Exception:
             return []
+
+    @staticmethod
+    def _win32_is_cloaked(hwnd: Optional[int]) -> bool:
+        """Ventana que Windows esconde pero da por visible: la de una aplicacion empaquetada despues de cerrarla."""
+        if not hwnd or _sys.platform != "win32":
+            return False
+        value = wintypes.DWORD(0)
+        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value))
+        return result == 0 and value.value != 0
 
     @staticmethod
     def _get_window_handle(window: Any) -> Optional[int]:
@@ -1555,7 +1566,8 @@ $result | ConvertTo-Json -Compress -Depth 4
             # ventanas de otro proceso basado unicamente en el titulo.
             return -1
 
-        app_tokens = {t for t in normalized_app.split("_") if len(t) >= 3}
+        # Sin "exe": lo llevan todos los procesos, y "notepad.exe" daba por suya cualquier ventana abierta.
+        app_tokens = {t for t in normalized_app.split("_") if len(t) >= 3} - {"exe"}
         title_tokens = {t for t in normalized_title.split("_") if len(t) >= 3}
         process_tokens = {t for t in normalized_process.split("_") if len(t) >= 3}
         id_tokens = {t for t in normalized_id.split("_") if len(t) >= 3}

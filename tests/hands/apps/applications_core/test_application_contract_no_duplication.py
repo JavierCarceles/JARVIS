@@ -63,10 +63,10 @@ DUPLICATED_OPTIONAL_FIELDS = {
 # (se pierden al registrar). Heredado de 3.1.2.3 (test_application_optional_data.py:49-53).
 # 3.2.2.2: ui_elements y states dejaron de ser 'lost' al pasar al conjunto de
 # duplicados arriba.
-LOST_OPTIONAL_FIELDS = {
-    "icon", "calibration_policy",
-    "preflight_requirements", "default_state", "metadata",
-}
+LOST_OPTIONAL_FIELDS = {"icon", "default_state", "metadata"}
+
+# Los que solo se guardan cuando tienen contenido (``_OPTIONAL_LISTS``).
+SAVED_WITH_CONTENT = {"calibration_policy", "preflight_requirements"}
 
 # Las claves que register_application escribe en Entity.properties.
 # 3.2.2.2: ahora incluye ui_elements y states (7 claves en total).
@@ -371,7 +371,7 @@ class TestRegisterApplicationDuplicatedOptionalFields:
         )
         manager.register_application(app)
         props = manager.memory_manager.saved[-1].properties
-        assert set(props.keys()) == ENTITY_PROPERTIES_KEYS
+        assert set(props.keys()) == ENTITY_PROPERTIES_KEYS | SAVED_WITH_CONTENT
 
 
 # ---------------------------------------------------------------------------

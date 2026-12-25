@@ -3,10 +3,11 @@
 Prueba global de JARVIS: se abre una vez, lo hace todo sola y sube el resultado a GitHub.
 
 Se abre con doble clic en ``prueba_global.bat`` (Windows) o ``prueba_global.command``
-(macOS). No pregunta nada ni necesita a nadie delante: baja la ultima version de JARVIS,
-instala lo que falte, pasa todas las pruebas, le da ordenes a JARVIS y mira ella misma si
-han hecho lo que debian. Ningun fallo la para: se anota y se sigue. Si se cierra a medias,
-al volver a abrirla sigue por donde iba.
+(macOS). Al principio pide una sola cosa, que se diga una orden en voz alta, y si no hay
+nadie sigue sin ella. Lo demas lo hace sola: baja la ultima version de JARVIS, instala lo que
+falte, pasa todas las pruebas, le da ordenes a JARVIS y mira ella misma si han hecho lo que
+debian. Ningun fallo la para: se anota y se sigue. Lo que se cuelga, se corta. Si se cierra a
+medias, al volver a abrirla sigue por donde iba.
 
 El resultado queda en ``resultado_prueba_global/``: ``resultado_windows_01.txt`` o
 ``resultado_macos_01.txt`` (resumen, fallos y salidas) y, si no cabe en ``LIMITE_PARTE``,
@@ -37,6 +38,7 @@ import urllib.request
 import xml.etree.ElementTree as ElementTree
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -54,18 +56,25 @@ OK, FALLO, SALTADO, BLOQUEADO = "OK", "FALLO", "SALTADO", "BLOQUEADO"
 # CREATE_NO_WINDOW: una consola nueva quitaria el primer plano a las ventanas de prueba.
 SIN_CONSOLA = 0x08000000 if ES_WINDOWS else 0
 MINUTO = 60.0
-LIMITE_GRUPO, LIMITE_VENTANAS, LIMITE_FICHERO = 60 * MINUTO, 45 * MINUTO, 10 * MINUTO
+LIMITE_GRUPO, LIMITE_VENTANAS, LIMITE_FICHERO = 45 * MINUTO, 45 * MINUTO, 15 * MINUTO
 # Por muchas pruebas que se cuelguen, un paso acaba: lo que quede sin pasar se dice.
-LIMITE_PASO = 240 * MINUTO
+LIMITE_PASO, LIMITE_ORDENES = 120 * MINUTO, 40 * MINUTO
+# Lo que puede durar una sola prueba. Al pasarse falla ella y siguen las demas (``tests/conftest.py``); si no se deja,
+# un minuto despues pytest escribe donde estaba y se cierra, y su carpeta se repite fichero a fichero.
+COLGADA, COLGADA_VENTANAS = 5 * MINUTO, 10 * MINUTO
+# Un programa que no escribe nada en ``CALLADO`` esta colgado; al que ya ha dejado su informe solo le queda cerrarse.
+CALLADO, CIERRE = 10 * MINUTO, 2 * MINUTO
 # Un fichero que no se puede ni cargar cuenta como fallo y no deja sin pasar los demas de su carpeta.
-PYTEST = ("-m", "pytest", "-v", "-rfEs", "-p", "no:cacheprovider", "--continue-on-collection-errors",
-          "-o", "faulthandler_timeout=600")
+PYTEST = ("-m", "pytest", "-v", "-rfEs", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--durations=10",
+          "-o", "faulthandler_exit_on_timeout=true")
 # Las que piden permiso para tocar el equipo de verdad.
 DE_VERDAD = {"JARVIS_TEST_GUI_REAL": "1", "JARVIS_TEST_DESPLIEGUE_REAL": "1"}
 # Recorre el disco entero: solo se lanza a mano.
 NUNCA = {"test_escaneo_volumenes_locales_completo_entorno_real.py"}
 VOZ_ELEGIDA = RAIZ / "data" / "voice_preference.json"
 MODELOS = ("llama3:latest", "qwen3-vl:8b", "qwen3-vl:8b-instruct")
+# La que se dice en voz alta: es tambien una de las que se dan escritas.
+ORDEN_HABLADA = "abre la calculadora en la pantalla 2"
 # Donde lo deja cada instalacion, por si esta consola se abrio antes de instalarlo.
 OLLAMA = (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
           "/Applications/Ollama.app/Contents/Resources/ollama", "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama")
@@ -224,30 +233,90 @@ def _cortar(proceso: subprocess.Popen) -> None:
         proceso.kill()
 
 
-def _espera(proceso: subprocess.Popen, limite: float) -> Optional[int]:
-    """Codigo de salida, o None si se ha tenido que cortar. Ensena que sigue vivo."""
+def _cortar_y_seguir(proceso: subprocess.Popen) -> None:
+    _cortar(proceso)
+    try:
+        proceso.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        decir("      no se deja cerrar: sigo con lo siguiente")
+
+
+# Asi empieza lo que un programa le dice a quien esta delante; el resto de su salida solo va al fichero.
+PARA_TI = ">>> "
+# pytest escribe el nombre de cada prueba antes de empezarla.
+_UNA_PRUEBA = re.compile(r"(?m)^([^\s:]{1,300}\.py::[^\s\[]{1,300})")
+
+
+def _prueba_en_marcha(registro: Path) -> str:
+    """La ultima prueba que ha empezado, segun lo que lleva escrito pytest; vacio si no hay ninguna."""
+    try:
+        with open(registro, "rb") as fichero:
+            fichero.seek(max(0, os.fstat(fichero.fileno()).st_size - 100_000))
+            vistas = _UNA_PRUEBA.findall(fichero.read().decode("utf-8", "replace"))
+    except OSError:
+        return ""
+    return vistas[-1] if vistas else ""
+
+
+class _Registro:
+    """La salida de un programa en marcha: cuando ha escrito por ultima vez y que hay que ensenar de ella."""
+
+    def __init__(self, ruta: Path) -> None:
+        self.ruta, self.escrito = ruta, time.monotonic()
+        self._leido = self._tamano = 0
+
+    def mirar(self) -> None:
+        """Apunta si ha escrito algo y saca por pantalla las lineas nuevas que empiezan por ``PARA_TI``."""
+        try:
+            with open(self.ruta, "rb") as fichero:
+                fichero.seek(self._leido)
+                nuevo = fichero.read()
+        except OSError:  # un antivirus que lo esta mirando: ya se vera a la siguiente
+            return
+        if self._leido + len(nuevo) != self._tamano:
+            self._tamano, self.escrito = self._leido + len(nuevo), time.monotonic()
+        enteras = nuevo[:nuevo.rfind(b"\n") + 1]
+        self._leido += len(enteras)
+        for linea in enteras.decode("utf-8", "replace").splitlines():
+            if linea.startswith(PARA_TI):
+                decir("   " + linea[len(PARA_TI):])
+
+    def como_va(self, lleva: float) -> str:
+        """Cuanto lleva y, si es pytest, que prueba esta pasando y desde cuando."""
+        sigue, prueba = "sigue en marcha (%d min %02d s)" % divmod(int(lleva), 60), _prueba_en_marcha(self.ruta)
+        if not prueba:
+            return sigue
+        return "%s, y %d s con %s" % (sigue, time.monotonic() - self.escrito, prueba)
+
+
+def _espera(proceso: subprocess.Popen, registro: _Registro, limite: float, callado: float,
+            informe: Optional[Path]) -> Optional[int]:
+    """Codigo de salida, o None si se ha tenido que cortar: por pasar de ``limite``, por llevar ``callado`` segundos
+    sin escribir nada o por no cerrarse con su ``informe`` ya hecho. Ensena que sigue vivo y en que anda."""
     empezo = avisado = time.monotonic()
+    fin = empezo + limite
     try:
         while proceso.poll() is None:
             ahora = time.monotonic()
-            if ahora - empezo > limite:
-                _cortar(proceso)
-                try:
-                    proceso.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    decir("      no se deja cerrar: sigo con lo siguiente")
+            registro.mirar()
+            if informe is not None and informe.exists():
+                fin, informe = min(fin, ahora + CIERRE), None
+            if ahora > min(fin, registro.escrito + callado):
+                _cortar_y_seguir(proceso)
                 return None
             if ahora - avisado >= 15:
                 avisado = ahora
-                decir("      ... sigue en marcha (%d min %02d s)" % divmod(int(ahora - empezo), 60))
+                decir("      ... " + registro.como_va(ahora - empezo))
             time.sleep(0.5)
     except KeyboardInterrupt:
         _cortar(proceso)
         raise
+    registro.mirar()
     return proceso.returncode
 
 
-def ejecutar(prueba: Prueba, nombre: str, orden: Sequence[str], limite: float = 10 * MINUTO, **entorno: str) -> Optional[int]:
+def ejecutar(prueba: Prueba, nombre: str, orden: Sequence[str], limite: float = 10 * MINUTO, callado: float = CALLADO,
+             informe: Optional[Path] = None, **entorno: str) -> Optional[int]:
     """Lanza ``orden`` desde la raiz y guarda toda su salida en ``_trabajo/<nombre>.log``."""
     prueba.trabajo.mkdir(parents=True, exist_ok=True)
     empezo = time.monotonic()
@@ -260,7 +329,7 @@ def ejecutar(prueba: Prueba, nombre: str, orden: Sequence[str], limite: float = 
         except OSError as exc:
             salida.write("No se pudo lanzar: %s\n" % exc)
             return 127
-        codigo = _espera(proceso, limite)
+        codigo = _espera(proceso, _Registro(prueba.trabajo / (nombre + ".log")), limite, callado, informe)
     with open(prueba.trabajo / (nombre + ".log"), "a", encoding="utf-8") as salida:
         salida.write("\n[%s en %.0f s]\n" % ("codigo %d" % codigo if codigo is not None else "CORTADO por tardar demasiado",
                                             time.monotonic() - empezo))
@@ -277,7 +346,8 @@ def _interprete() -> str:
 
 
 def python(*argumentos: str) -> List[str]:
-    return [_interprete(), *argumentos]
+    # -u: lo que escribe llega al fichero al momento, y asi se sabe que no esta colgado.
+    return [_interprete(), "-u", *argumentos]
 
 
 # ============================================================================
@@ -306,19 +376,32 @@ def leer_junit(fichero: Path) -> Dict[str, Any]:
     return cuenta
 
 
+def _sin_acabar(registro: Path, codigo: Optional[int], entero: bool) -> str:
+    """Por que pytest no ha acabado como debia."""
+    if entero:
+        return "las pruebas han acabado, pero pytest no se cerraba y lo he cortado"
+    colgada = _prueba_en_marcha(registro)
+    return "pytest no ha terminado (%s)%s. Mira su salida." % (
+        "cortado" if codigo is None else "codigo %s" % codigo, ": se quedo en " + colgada if colgada else "")
+
+
 def pasar_pruebas(prueba: Prueba, nombre: str, rutas: Sequence[str], limite: float, **entorno: str) -> Dict[str, Any]:
     """Pasa pytest a ``rutas`` en un proceso aparte: si se cuelga o se rompe, los demas siguen."""
     junit = prueba.trabajo / (nombre + ".xml")
     junit.unlink(missing_ok=True)
-    codigo = ejecutar(prueba, nombre, python(*PYTEST, "--junitxml=%s" % junit, *rutas), limite, **entorno)
+    una = COLGADA_VENTANAS if DE_VERDAD.keys() <= entorno.keys() else COLGADA
+    orden = python(*PYTEST, "-o", "faulthandler_timeout=%d" % (una + MINUTO), "--junitxml=%s" % junit, *rutas)
+    decir("   %s" % nombre)
+    codigo = ejecutar(prueba, nombre, orden, limite, una + 2 * MINUTO, junit, **entorno)
     cuenta = leer_junit(junit)
-    # 0: todo bien. 1: hay fallos, ya contados. 5: no habia pruebas. Cualquier otra cosa, o que no haya dejado
-    # su informe, es que pytest no ha llegado a arrancar o no ha acabado.
-    cuenta["entero"] = junit.exists() and (codigo in (0, 5) or (codigo == 1 and cuenta["mal"] > 0))
-    if not cuenta["entero"]:
+    # 0: todo bien. 1: hay fallos, ya contados. 5: no habia pruebas. Cortado con su informe hecho: solo le quedaba
+    # cerrarse. Cualquier otra cosa es que pytest no ha llegado a arrancar o no ha acabado.
+    acabado = codigo in (0, 5) or (codigo == 1 and cuenta["mal"] > 0) or codigo is None
+    cuenta["entero"] = junit.exists() and acabado
+    if codigo is None or not cuenta["entero"]:
         cuenta["mal"] += 1
-        cuenta["fallos"].append("%s: pytest no ha terminado (%s). Mira su salida." % (
-            nombre, "cortado" if codigo is None else "codigo %s" % codigo))
+        cuenta["fallos"].append("%s: %s" % (
+            nombre, _sin_acabar(prueba.trabajo / (nombre + ".log"), codigo, cuenta["entero"])))
     (prueba.trabajo / (nombre + ".fallos")).write_text("\n\n".join(cuenta["fallos"]), encoding="utf-8", errors="replace")
     decir("   %-44s %4d bien  %3d mal  %3d saltadas" % (nombre, cuenta["bien"], cuenta["mal"], cuenta["saltadas"]))
     return cuenta
@@ -359,15 +442,20 @@ def _pasar_grupo(prueba: Prueba, nombre: str, rutas: Sequence[str], limite: floa
 def _pasar_grupos(prueba: Prueba, grupos: Sequence[Tuple[str, List[str]]], limite: float, **entorno: str) -> Veredicto:
     fin = time.monotonic() + LIMITE_PASO
     for nombre, rutas in grupos:
-        if nombre not in prueba.grupos and time.monotonic() < fin:
+        if nombre in prueba.grupos or time.monotonic() > fin:
+            continue
+        try:
             cuenta = _pasar_grupo(prueba, nombre, rutas, limite, fin, **entorno)
-            prueba.grupos[nombre] = [cuenta["bien"], cuenta["mal"], cuenta["saltadas"]]
-            prueba.guardar()
+        except KeyboardInterrupt:  # solo se salta lo que estaba en marcha
+            prueba.anotar("[%s] %s: saltado con Ctrl+C" % (SALTADO, nombre))
+            continue
+        prueba.grupos[nombre] = [cuenta["bien"], cuenta["mal"], cuenta["saltadas"]]
+        prueba.guardar()
     hechos = [prueba.grupos[nombre] for nombre, _rutas in grupos if nombre in prueba.grupos]
     bien, mal, saltadas = (sum(cuenta[i] for cuenta in hechos) for i in range(3))
     detalle = "%d bien, %d mal, %d saltadas" % (bien, mal, saltadas)
     if len(hechos) < len(grupos):
-        detalle += "; SIN PASAR por falta de tiempo: " + ", ".join(n for n, _rutas in grupos if n not in prueba.grupos)
+        detalle += "; SIN PASAR: " + ", ".join(n for n, _rutas in grupos if n not in prueba.grupos)
     return (FALLO if mal or len(hechos) < len(grupos) else OK), detalle
 
 
@@ -411,7 +499,7 @@ def grupos_con_ventanas(raiz: Path = RAIZ) -> List[Tuple[str, List[str]]]:
 # ============================================================================
 
 
-def _contesta(orden: Sequence[str], limite: float = 30) -> Tuple[Optional[int], str]:
+def _contesta(orden: Sequence[str], limite: float = 30, **entorno: str) -> Tuple[Optional[int], str]:
     """(codigo, lo que escribe) de una orden corta; codigo None si no esta instalada o no acaba.
 
     A un fichero y no a una tuberia: si deja algo en marcha con la tuberia abierta, leerla no acabaria nunca.
@@ -419,7 +507,7 @@ def _contesta(orden: Sequence[str], limite: float = 30) -> Tuple[Optional[int], 
     with tempfile.TemporaryFile() as salida:
         try:
             proceso = _lanzar(orden, stdin=subprocess.DEVNULL, stdout=salida, stderr=subprocess.STDOUT,
-                              creationflags=SIN_CONSOLA)
+                              env={**os.environ, **entorno}, creationflags=SIN_CONSOLA)
         except OSError as exc:
             return None, type(exc).__name__
         try:
@@ -522,7 +610,8 @@ def paso_dependencias(prueba: Prueba) -> Veredicto:
             return OK, "no falta nada"
         decir("\n   Falta esto y lo instalo ahora. Si son modelos, son varios GB:\n   " + "\n   ".join(faltan))
         instalador = str(RAIZ / "docs" / "requirements" / "install_jarvis.py")
-        codigo = ejecutar(prueba, "02_instalacion", python(instalador, "--si"), 180 * MINUTO)
+        # Descargar un paquete de varios GB no escribe nada hasta que acaba.
+        codigo = ejecutar(prueba, "02_instalacion", python(instalador, "--si"), 180 * MINUTO, 45 * MINUTO)
         decir("   Vuelvo a mirar si falta algo...")
         faltan = _lo_que_falta(prueba, "02_tras_instalar")  # el instalador acaba bien aunque falte algo prescindible
     if codigo == 0 and not faltan:
@@ -560,8 +649,10 @@ _VER_VENTANAS = (
     "e = get_desktop_platform()\n"
     "r = resolve_monitor_reference('pantalla 2', get_current_topology(e))\n"
     "dos = r.display.display_id if r.resolved else None\n"
-    "v = [[w.title + ' | ' + w.app_identity, dos is not None and w.display_id == dos] for w in e.list_windows().unwrap()]\n"
-    "print('VENTANAS ' + json.dumps({'hay_dos': dos is not None, 'ventanas': v}))"
+    "nombre = lambda w: w.title + ' | ' + w.app_identity\n"
+    "v = [[nombre(w), dos is not None and w.display_id == dos] for w in e.list_windows().unwrap()]\n"
+    "todas = [nombre(w) for w in e.list_windows(visible_only=False).unwrap()]\n"
+    "print('VENTANAS ' + json.dumps({'hay_dos': dos is not None, 'ventanas': v, 'todas': todas}))"
 )
 # Por el nombre del programa: "notepad++" es otro.
 EDITOR, CALCULADORA = r"\bnotepad\.exe|textedit", r"calculadora|calculator|\bcalc\.exe"
@@ -574,14 +665,27 @@ Escritorio = Dict[str, Any]
 
 
 def _mirar_ventanas() -> Escritorio:
-    """Las ventanas abiertas (titulo y programa, y si estan en la pantalla 2) y si hay una pantalla 2."""
+    """Las ventanas que se ven (titulo y programa, y si estan en la pantalla 2), ``todas`` y si hay una pantalla 2.
+
+    ``todas`` es None si no se han podido mirar.
+    """
     codigo, texto = _contesta(python("-c", _VER_VENTANAS), MINUTO)
     for linea in texto.splitlines():
         if linea.startswith("VENTANAS "):
             visto = json.loads(linea[len("VENTANAS "):])
-            return {**visto, "ventanas": [(_llano(nombre), en_la_dos) for nombre, en_la_dos in visto["ventanas"]]}
+            return {**visto, "ventanas": [(_llano(nombre), en_la_dos) for nombre, en_la_dos in visto["ventanas"]],
+                    "todas": [_llano(nombre) for nombre in visto["todas"]]}
     decir("   (No he podido mirar las ventanas: codigo %s)" % codigo)
-    return {"hay_dos": False, "ventanas": []}
+    return {"hay_dos": False, "ventanas": [], "todas": None}
+
+
+def _puede_ser_tuyo(escritorio: Escritorio, programa: str) -> bool:
+    """Si ese programa ya estaba abierto o no se puede saber: entonces ni se abre ni se cierra."""
+    if escritorio["todas"] is None:
+        return True
+    if programa == EDITOR:  # un documento minimizado o en otro escritorio tambien cuenta
+        return any(re.search(programa, nombre) for nombre in escritorio["todas"])
+    return _cuantas(escritorio, programa) > 0  # Windows deja escondida la calculadora despues de cerrarla
 
 
 def _cuantas(escritorio: Escritorio, cual: str, solo_en_la_dos: bool = False) -> int:
@@ -598,8 +702,8 @@ def _dice_la_hora(dicho: str) -> bool:
 
 
 def _en_la_pantalla_2(dicho: str, _antes: Escritorio, ahora: Escritorio) -> bool:
-    if ahora["hay_dos"]:
-        return _cuantas(ahora, CALCULADORA, solo_en_la_dos=True) > 0
+    if ahora["hay_dos"]:  # puede salir alli porque se quedo alli la ultima vez, y JARVIS decir que ha fallado
+        return _cuantas(ahora, CALCULADORA, solo_en_la_dos=True) > 0 and "ha fallado" not in dicho
     return re.search(r"\bno\b", dicho) is not None
 
 
@@ -618,6 +722,24 @@ class Orden:
     programa: str = ""
 
 
+def _ultimo_resumen(prueba: Prueba, nombre: str, codigo: Optional[int]) -> str:
+    """Lo que el programa dice de si mismo en su ultima linea ``RESUMEN: ``."""
+    salida = (prueba.trabajo / (nombre + ".log")).read_text(encoding="utf-8", errors="replace")
+    resumen = [linea.partition(": ")[2] for linea in salida.splitlines() if linea.startswith("RESUMEN: ")]
+    return resumen[-1] if resumen else "no ha terminado (codigo %s)" % codigo
+
+
+def paso_tu_voz(prueba: Prueba) -> Veredicto:
+    """Lo unico que se le pide a quien la pasa: una orden en voz alta, una vez."""
+    decir("\a   AHORA TE TOCA A TI, y solo esta vez. Cuando ponga DI AHORA, di en voz alta, como se lo dirias a JARVIS:\n\n"
+          "        %s\n\n"
+          "   No se guarda el sonido, pero lo que entienda se escribe en el resultado, que es publico.\n"
+          "   Si no hay nadie, sigo yo en un par de minutos. Preparo el oido de JARVIS...\n" % ORDEN_HABLADA)
+    codigo = ejecutar(prueba, "03_tu_voz", python("scripts/probar_microfono.py", ORDEN_HABLADA), 6 * MINUTO)
+    estados: Dict[Optional[int], str] = {0: OK, 2: SALTADO}  # 2: no ha hablado nadie
+    return estados.get(codigo, FALLO), _ultimo_resumen(prueba, "03_tu_voz", codigo)
+
+
 def _ordenes() -> List[Orden]:
     editor = "TextEdit" if ES_MAC else "el bloc de notas"
     return [
@@ -628,12 +750,13 @@ def _ordenes() -> List[Orden]:
               lambda _dicho, antes, ahora: 1 <= _cuantas(ahora, EDITOR) == _cuantas(antes, EDITOR), programa=EDITOR),
         Orden("cierra " + editor, "pregunta, digo que si y se cierra",
               lambda _dicho, _antes, ahora: _cuantas(ahora, EDITOR) == 0, contestar=True, programa=EDITOR),
-        Orden("abre la calculadora en la pantalla 2", "sale en la segunda pantalla; si no la hay, lo dice",
+        Orden(ORDEN_HABLADA, "sale en la segunda pantalla; si no la hay, lo dice",
               _en_la_pantalla_2, programa=CALCULADORA),
         Orden("cierra la calculadora", "pregunta, digo que si y se cierra",
               lambda _dicho, _antes, ahora: _cuantas(ahora, CALCULADORA) == 0, contestar=True, programa=CALCULADORA),
-        Orden("abre el zampabollos galactico", "dice que no lo encuentra o pregunta",
-              lambda dicho, _antes, _ahora: re.search(r"\bno\b|\?", dicho) is not None),
+        Orden("abre el zampabollos galactico", "dice que no lo encuentra, sin cambiarlo por otra cosa, o pregunta",
+              lambda dicho, _antes, _ahora: re.search(r"\bno\b|\?", dicho) is not None
+              and re.search(r"no encontrad[ao]: (?!.*zampabollos)", dicho) is None),
         Orden("cuentame un chiste corto", "contesta el modelo, con una frase",
               lambda dicho, _antes, _ahora: len(dicho.split()) >= 5 and not _NO_CONTESTA.search(dicho)),
         Orden("que hora es", "dice la hora que es", lambda dicho, _antes, _ahora: _dice_la_hora(dicho)),
@@ -700,14 +823,18 @@ def _dar_ordenes(prueba: Prueba) -> Veredicto:
     jarvis, visto = _arrancar_jarvis(prueba), _mirar_ventanas()
     if jarvis is None:
         return FALLO, "JARVIS no arranca: %d ordenes sin dar" % len(ordenes)
-    tuyos = {orden.programa for orden in ordenes if orden.programa and _cuantas(visto, orden.programa)}
-    for orden in ordenes:
+    tuyos = {orden.programa for orden in ordenes if orden.programa and _puede_ser_tuyo(visto, orden.programa)}
+    fin = time.monotonic() + LIMITE_ORDENES
+    for numero, orden in enumerate(ordenes):
+        if time.monotonic() > fin:
+            jarvis.liberar()
+            return FALLO, "%d ordenes mal y %d sin dar por falta de tiempo" % (malas, len(ordenes) - numero)
         if orden.programa in tuyos:
-            prueba.anotar("[%s] orden '%s': ya lo tenias abierto y no lo toco" % (SALTADO, orden.frase))
+            prueba.anotar("[%s] orden '%s': ya estaba abierto, o no se puede saber, y no lo toco" % (SALTADO, orden.frase))
             continue
         try:
             bien, visto = _una_orden(prueba, jarvis, orden, visto)
-            malas += 0 if bien else 1
+            malas += not bien
         except (AssertionError, OSError) as exc:
             malas += 1
             decir("   No ha contestado: lo anoto, lo vuelvo a arrancar y sigo con la siguiente.")
@@ -726,16 +853,16 @@ def _dar_ordenes(prueba: Prueba) -> Veredicto:
 def paso_voz(prueba: Prueba) -> Veredicto:
     """JARVIS se oye a si mismo: ni microfono, ni altavoces, ni nadie que lo escuche."""
     codigo = ejecutar(prueba, "05_voz", python("scripts/probar_voz.py"), 20 * MINUTO)
-    salida = (prueba.trabajo / "05_voz.log").read_text(encoding="utf-8", errors="replace")
-    resumen = [linea.partition(": ")[2] for linea in salida.splitlines() if linea.startswith("RESUMEN: ")]
-    return (OK if codigo == 0 else FALLO), resumen[-1] if resumen else "no ha terminado (codigo %s)" % codigo
+    return (OK if codigo == 0 else FALLO), _ultimo_resumen(prueba, "05_voz", codigo)
 
 
 def paso_sin_ventanas(prueba: Prueba) -> Veredicto:
     if ES_WINDOWS:
         # Aplicaciones del ultimo escaneo, sin repetirlo: las usan las pruebas de la base real.
+        # Tarda unos 4 minutos y solo escribe al acabar.
         codigo = ejecutar(prueba, "09_registrar_candidatos",
-                          python("scripts/registrar_candidatos_inventario.py", "--volumen", "C:"), 30 * MINUTO, PROMPT="$P$G")
+                          python("scripts/registrar_candidatos_inventario.py", "--volumen", "C:"),
+                          30 * MINUTO, 30 * MINUTO, PROMPT="$P$G")
         if codigo != 0:
             prueba.anotar("[%s] registrar los programas del inventario: codigo %s" % (FALLO, codigo))
     return _pasar_grupos(prueba, grupos_sin_ventanas(), LIMITE_GRUPO)
@@ -802,6 +929,8 @@ def pasos() -> List[Paso]:
         Paso("dependencias", "Lo que JARVIS necesita",
              "Comprueba los paquetes de Python, Ollama y sus modelos, e instala lo que falte.",
              "2 minutos; si hay que instalar, bastante mas", paso_dependencias),
+        Paso("tu_voz", "Tu voz", "Te pide que digas una orden, una sola vez, y mira si JARVIS la entiende tal cual.",
+             "un minuto", paso_tu_voz),
         Paso("sin_ventanas", "Pruebas que no abren nada", "Pasa todas las pruebas de codigo, carpeta a carpeta.",
              "de 10 a 40 minutos", paso_sin_ventanas),
         Paso("con_ventanas", "Pruebas con ventanas de verdad",
@@ -832,11 +961,22 @@ _RUTA_DE_USUARIO = re.compile(r"(?i)([a-z]:[\\/]{1,2}users[\\/]{1,2}|/users/|/ho
 _TITULO = re.compile(r"""(?i)(tit(?:le|ulo)["']?\s{0,3}[:=]\s{0,3})(["'])(?!JARVIS)(?:\\.|(?!\2)[^\\\n]){1,500}\2""")
 _PROGRAMAS = re.compile(r"(?i)(lo que m[a\u00e1]s usas: )[^\n]{1,500}")
 _CORREO = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4}")
+# Claves de servicios y contrasenas dentro de una direccion, por si algun programa las escribe.
+_CLAVE = re.compile(r"\b(?:sk-|gh[pousr]_|github_pat_|hf_|AKIA|AIza|xox[abprs]-|(?i:bearer) )[A-Za-z0-9._~+/=-]{8,400}"
+                    r"|(?<=://)[^\s/:@]{1,100}:[^\s/@]{1,200}(?=@)")
+# Lo que hay en sus carpetas: el nombre de un documento tambien es personal.
+_SUS_COSAS = re.compile(
+    r"(?i)(<usuario>[\\/]{1,2}(?:onedrive[^\\/\n]{0,60}[\\/]{1,2})?(?:documents|documentos|desktop|escritorio|downloads|descargas"
+    r"|pictures|im[a\u00e1]genes|music|m[u\u00fa]sica|videos|v[i\u00ed]deos|movies)[\\/]{1,2})[^\n\"'<>|]{1,300}")
+_SEPARADOR = r"[\\/]{1,2}"
 
 
 def redactar(texto: str) -> str:
-    """Quita lo personal: carpeta y nombre del usuario, nombre e identificador del equipo, correos, titulos de
-    ventana y que programas usa mas."""
+    """Quita lo personal: claves, carpeta y nombre del usuario, lo que hay en sus carpetas, nombre e identificador del
+    equipo, correos, titulos de ventana y que programas usa mas."""
+    # Lo primero: el proyecto puede estar en el escritorio, y sus rutas hacen falta para leer los fallos.
+    proyecto = _SEPARADOR.join(re.escape(parte.strip("\\/")) for parte in RAIZ.parts if parte.strip("\\/"))
+    texto = _CLAVE.sub("<clave>", re.sub("(?i)" + proyecto, "<JARVIS>", texto))
     identificador = RAIZ / "data" / "machine_id"
     propios = {Path.home().name: "<usuario>", platform.node().split(".")[0]: "<equipo>",
                identificador.read_text(encoding="utf-8").strip() if identificador.is_file() else "": "<equipo>"}
@@ -845,7 +985,8 @@ def redactar(texto: str) -> str:
         if len(nombre) >= 3:
             texto = re.sub(r"(?i)\b%s\b" % re.escape(nombre), lambda _hallado, puesta=marca: puesta, texto)
     texto = _PROGRAMAS.sub(r"\1<programas>", _TITULO.sub(r"\1\2<titulo>\2", texto))
-    return _CORREO.sub("<correo>", _RUTA_DE_USUARIO.sub(lambda hallado: hallado.group(1) + "<usuario>", texto))
+    texto = _RUTA_DE_USUARIO.sub(lambda hallado: hallado.group(1) + "<usuario>", texto)
+    return _CORREO.sub("<correo>", _SUS_COSAS.sub(r"\1<...>", texto))
 
 
 def _seccion(nombre: str, texto: str) -> str:
@@ -903,7 +1044,7 @@ class _Partes:
         self._salida.close()
 
 
-def escribir_partes(trozos: Iterator[str], carpeta: Path = CARPETA, limite: int = LIMITE_PARTE) -> List[Path]:
+def escribir_partes(trozos: Iterator[str], carpeta: Path, limite: int = LIMITE_PARTE) -> List[Path]:
     """Reparte el texto en ``resultado_<sistema>_01.txt``, ``..._02.txt``... de ``limite`` bytes como mucho."""
     carpeta.mkdir(parents=True, exist_ok=True)
     for vieja in carpeta.glob(RESULTADOS):
@@ -923,9 +1064,9 @@ def escribir_partes(trozos: Iterator[str], carpeta: Path = CARPETA, limite: int 
 # ============================================================================
 
 
-def _git(*argumentos: str) -> Tuple[Optional[int], str]:
-    """Codigo y salida de git; None si no esta o no contesta."""
-    return _contesta(["git", *argumentos], 15 * MINUTO)
+def _git(*argumentos: str, **entorno: str) -> Tuple[Optional[int], str]:
+    """Codigo y salida de git; None si no esta o no contesta. Sin consola, si pidiera una clave no la veria nadie."""
+    return _contesta(["git", *argumentos], 5 * MINUTO, GIT_TERMINAL_PROMPT="0", **entorno)
 
 
 def _version() -> str:
@@ -963,19 +1104,43 @@ def _actualizar() -> None:
         sys.exit(subprocess.call([sys.executable, str(Path(__file__).resolve())]))
 
 
-def subir() -> bool:
-    """Sube solo el resultado de este sistema, con un commit propio y sin forzar nada. Dice si ha llegado a GitHub."""
-    # Nunca la carpeta entera: el repositorio es publico y solo estos ficheros llevan tapado lo personal.
+def _commit_del_resultado(partes: Sequence[Path], indice: str) -> str:
+    """Un commit con el resultado encima de lo que hay en GitHub; vacio si no se ha podido hacer.
+
+    Con un indice aparte: ni la carpeta de trabajo, ni lo que haya preparado en git, ni la rama cambian.
+    """
     solo_esto = "%s/%s" % (CARPETA.name, RESULTADOS)
-    # Con -A: si una pasada anterior subio mas partes, las que sobran tambien se quitan.
-    _git("add", "-A", "--", solo_esto)
-    # Por su nombre: si hay otras cosas preparadas en git, se quedan como estaban.
-    dicho = _git("commit", "-m", "resultado de la prueba global (%s)" % SISTEMA, "--", solo_esto)[1]
-    for _ in range(3):
-        dicho = _git("push")[1] or dicho
-        if _git("diff", "--quiet", "@{u}", "--", solo_esto)[0] == 0:
-            return True
-        _traer_lo_nuevo()
+    _git("read-tree", "@{u}", GIT_INDEX_FILE=indice)
+    # Si una pasada anterior subio mas partes, las que sobran tambien se quitan.
+    _git("rm", "--cached", "-f", "-q", "--ignore-unmatch", "--", solo_esto, GIT_INDEX_FILE=indice)
+    for parte in partes:
+        contenido = _git("hash-object", "-w", str(parte))[1]
+        _git("update-index", "--add", "--cacheinfo", "100644,%s,%s/%s" % (contenido, CARPETA.name, parte.name), GIT_INDEX_FILE=indice)
+    arbol = _git("write-tree", GIT_INDEX_FILE=indice)[1]
+    nuevo = _git("commit-tree", arbol, "-p", "@{u}", "-m", "resultado de la prueba global (%s)" % SISTEMA)[1]
+    # Si algo de lo anterior ha fallado, el commit podria llevarse por delante el proyecto entero: se mira antes de subirlo.
+    codigo, cambia = _git("diff", "--name-only", "@{u}", nuevo)
+    bien = codigo == 0 and all(fnmatchcase(ruta, solo_esto) for ruta in cambia.splitlines())
+    return nuevo if bien and re.fullmatch(r"[0-9a-f]{40,64}", nuevo) else ""
+
+
+def subir(partes: Sequence[Path]) -> bool:
+    """Sube solo el resultado de este sistema, sin forzar nada. Dice si ha llegado a GitHub.
+
+    El repositorio es publico: ni tus cambios sin guardar ni los commits que aun no hayas subido van con el.
+    """
+    dicho = ""
+    with tempfile.TemporaryDirectory() as aparte:
+        for _ in range(3):  # si alguien sube algo a la vez, se prepara otra vez encima de eso
+            _git("fetch")
+            remoto, _, rama = _git("rev-parse", "--abbrev-ref", "@{u}")[1].partition("/")
+            nuevo = _commit_del_resultado(partes, os.path.join(aparte, "indice"))
+            if not (nuevo and rama):  # con un commit vacio, git entenderia que hay que borrar la rama
+                dicho = "no se ha podido preparar el commit"
+                continue
+            codigo, dicho = _git("push", remoto, "%s:refs/heads/%s" % (nuevo, rama))
+            if codigo == 0:
+                return True
     decir("   git dice: %s" % dicho)
     return False
 
@@ -985,7 +1150,7 @@ def _escribir_resultado(prueba: Prueba) -> List[Path]:
     motivo = ""
     for _ in range(5):
         try:
-            return escribir_partes(componer(prueba))
+            return escribir_partes(componer(prueba), prueba.trabajo)
         except OSError as exc:
             motivo = str(exc)
             time.sleep(1)
@@ -997,11 +1162,15 @@ def _final(prueba: Prueba) -> None:
     partes = _escribir_resultado(prueba)
     titulo("HEMOS TERMINADO")
     decir(_resumen(prueba))
-    if not partes or not subir():
+    if not partes or not subir(partes):
         decir("\n No he podido subir el resultado. No se ha perdido nada: vuelve a abrir este mismo fichero y solo\n"
-              " intentara subirlo otra vez.")
+              " intentara subirlo otra vez. Esta en %s." % prueba.trabajo)
         return
     shutil.rmtree(prueba.trabajo, ignore_errors=True)  # todo lo suyo esta ya en el resultado
+    for suelto in CARPETA.glob(RESULTADOS):
+        if _git("ls-files", "--error-unmatch", "--", str(suelto))[0] != 0:
+            suelto.unlink(missing_ok=True)  # de una pasada a medias: no dejaria bajar el bueno
+    _traer_lo_nuevo()  # deja el resultado tambien aqui, en su carpeta
     decir("\n RESULTADO SUBIDO A GITHUB. Ya puedes cerrar esta ventana.")
 
 
@@ -1080,9 +1249,10 @@ def main() -> int:
     sys.path.insert(0, str(RAIZ))
     os.chdir(RAIZ)
     titulo("PRUEBA GLOBAL DE JARVIS")
-    decir(" No tienes que hacer nada. Tarda de una a dos horas y al acabar sube el resultado a GitHub.\n"
+    decir(" En un par de minutos te pedire una cosa, una sola vez: que digas una orden en voz alta. Despues puedes irte.\n"
+          " Tarda de una a dos horas y al acabar sube el resultado a GitHub.\n"
           " Mientras tanto no uses el ordenador ni bloquees la pantalla: se abriran y cerraran ventanas solas.\n"
-          " Si cierras esta ventana, al volver a abrirla sigue por donde iba.\n")
+          " Si algo se cuelga, lo corto yo y sigo. Si cierras esta ventana, al volver a abrirla sigue por donde iba.\n")
     _actualizar()
     prueba = _empezar_o_seguir()
     _mantener_despierto()

@@ -5,6 +5,7 @@ Cubre la unidad 3.6.3.2 (Lanzamiento con parametros):
 - 3.6.3.2.1 Verificar soporte de argumentos en launch_application.
 - 3.6.3.2.2 Verificar ejecucion con argumentos.
 """
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -147,6 +148,38 @@ class TestLaunchApplicationArguments:
             assert any("ruta con espacios" in c for c in cmd)
         finally:
             self._stop_patchers()
+
+
+class TestVentanaYaAbierta:
+    """Que ventana se da por la de una aplicacion que se pide abrir."""
+
+    @pytest.fixture
+    def manager(self):
+        return TestLaunchApplicationArguments()._make_manager()
+
+    def _puntuar(self, manager, aplicacion, titulo, proceso):
+        with patch.object(manager, "_window_is_usable", return_value=True), \
+             patch.object(manager, "_get_application_type", return_value=None), \
+             patch.object(manager, "_get_window_handle", return_value=7), \
+             patch.object(manager, "_win32_get_window_title", return_value=titulo), \
+             patch.object(manager, "_get_window_process_name", return_value=proceso), \
+             patch.object(manager, "_get_window_geometry", return_value=(0, 0, 1920, 1080)), \
+             patch.object(manager, "_get_application_metadata", return_value=[]):
+            return manager._score_window_for_application(SimpleNamespace(isActive=True), aplicacion)
+
+    @pytest.mark.parametrize("aplicacion, titulo, proceso, es_suya", [
+        ("notepad.exe", "Documentos", "explorer.exe", False),  # "exe" lo llevan todos los procesos
+        ("notepad.exe", "proyecto - Visual Studio Code", "Code.exe", False),
+        ("notepad.exe", "Sin titulo: Bloc de notas", "Notepad.exe", True),
+    ])
+    def test_acabar_en_exe_no_hace_suya_cualquier_ventana(self, manager, aplicacion, titulo, proceso, es_suya):
+        assert (self._puntuar(manager, aplicacion, titulo, proceso) >= 50) is es_suya
+
+    def test_la_ventana_escondida_de_una_aplicacion_cerrada_no_cuenta(self, manager):
+        escondida, abierta = SimpleNamespace(_hWnd=1), SimpleNamespace(_hWnd=2)
+        with patch("src.hands.calibration.calibration_manager.gw", SimpleNamespace(getAllWindows=lambda: [escondida, abierta])), \
+             patch.object(manager, "_win32_is_cloaked", side_effect=lambda hwnd: hwnd == 1):
+            assert manager._get_windows() == [abierta]
 
 
 class TestLaunchApplicationEjecucionConArgumentos:

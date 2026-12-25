@@ -188,6 +188,26 @@ def test_sin_git_lfs_se_avisa_de_que_no_habra_voz(instalador, monkeypatch, tmp_p
     assert "git lfs pull" in instalador.avisos[0]
 
 
+@pytest.mark.parametrize("contenido, descarga, lanzados", [
+    (b"version https://git-lfs.github.com/spec/v1\n", 0, ["-c", "-C"]),  # la baja y git no la ve como un cambio
+    (b"version https://git-lfs.github.com/spec/v1\n", 1, ["-c"]),  # sin red: sigue el puntero, y se avisa despues
+    (b"x" * 2_000_000, 0, []),  # ya estaba
+])
+def test_sin_git_lfs_el_modelo_de_voz_se_descarga(instalador, monkeypatch, tmp_path, contenido, descarga, lanzados):
+    modelo = tmp_path / "model_fp16.onnx"
+    modelo.write_bytes(contenido)
+    ordenes: List[List[str]] = []
+    monkeypatch.setattr(instalador, "MODELO_DE_VOZ", modelo)
+    monkeypatch.setattr(instalador, "ejecutar", lambda orden: ordenes.append(orden) or descarga)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    instalador.descargar_modelo_de_voz()
+
+    assert [orden[1] for orden in ordenes] == lanzados
+    for orden in ordenes:
+        assert str(modelo) in orden[-1] or repr(str(modelo)) in orden[-1]
+
+
 @pytest.mark.parametrize("nombre", ["jarvis_requirements.bat", "jarvis_requirements.command", "install_jarvis.py"])
 def test_el_instalador_no_lleva_rutas_de_un_equipo(nombre):
     texto = (CARPETA / nombre).read_text(encoding="utf-8")

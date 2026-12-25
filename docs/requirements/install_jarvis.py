@@ -24,7 +24,7 @@ Que hace, segun el sistema operativo detectado:
      qwen3-vl:8b-instruct.
   8. Descarga por adelantado el modelo Whisper "medium" y los pesos de
      OmniParser (icon_detect_v3) para que no se descarguen en el primer uso, y
-     comprueba que el modelo de voz del repositorio es el de verdad (Git LFS).
+     el modelo de voz si el clon se hizo sin Git LFS y solo trae un puntero.
   9. macOS: indica los permisos de privacidad necesarios.
 
 Opciones:
@@ -56,6 +56,9 @@ WHISPER_MODEL = "medium"
 OMNIPARSER_REPO = "microsoft/OmniParser-v2.0"
 OMNIPARSER_FILE = "icon_detect_v3/model.pt"
 MODELO_DE_VOZ = ROOT / "models" / "onnx" / "model_fp16.onnx"
+# De donde sale: es, byte a byte, el que guarda el repositorio con Git LFS.
+VOZ_REPO, VOZ_FILE = "onnx-community/Kokoro-82M-v1.0-ONNX", "onnx/model_fp16.onnx"
+VOZ_REVISION = "1939ad2a8e416c0acfeecc08a694d14ef25f2231"
 
 # Modulo a importar por cada paquete (nombre pip -> nombre import).
 IMPORTS_COMUNES = {
@@ -327,18 +330,36 @@ def preparar_ollama(args: argparse.Namespace) -> None:
 
 
 # ------------------------------------------------------------ 8. otros modelos
-def comprobar_modelo_de_voz() -> None:
+def _problema_del_modelo_de_voz() -> str | None:
     """El modelo de voz viaja por Git LFS: sin el, el clon solo trae un puntero de 134 bytes."""
     sys.path.insert(0, str(ROOT))
     from src.core.startup_check import voice_model_problem
 
-    problema = voice_model_problem(MODELO_DE_VOZ)
+    return voice_model_problem(MODELO_DE_VOZ)
+
+
+def comprobar_modelo_de_voz() -> None:
+    problema = _problema_del_modelo_de_voz()
     if problema:
         avisos.append(f"Te quedas sin {_VOZ}: {problema}")
 
 
+def descargar_modelo_de_voz() -> None:
+    """Pone el modelo donde solo esta el puntero, sin necesitar Git LFS."""
+    if _problema_del_modelo_de_voz() is None:
+        return
+    codigo = (
+        "import shutil; from huggingface_hub import hf_hub_download;"
+        f"shutil.copyfile(hf_hub_download(repo_id='{VOZ_REPO}', filename='{VOZ_FILE}', revision='{VOZ_REVISION}'),"
+        f" {str(MODELO_DE_VOZ)!r}); print('  Voz lista')"
+    )
+    if ejecutar([sys.executable, "-c", codigo]) == 0:
+        # Para git tiene que seguir igual: como cambio sin guardar, lo apartaria al bajar otra version de JARVIS.
+        ejecutar(["git", "-C", str(ROOT), "update-index", "--skip-worktree", str(MODELO_DE_VOZ)])
+
+
 def precargar_modelos() -> None:
-    titulo("[8/8] Modelos locales (Whisper y OmniParser)")
+    titulo("[8/8] Modelos locales (Whisper, OmniParser y la voz)")
     codigo_whisper = (
         "from faster_whisper import WhisperModel;"
         f"WhisperModel('{WHISPER_MODEL}', device='cpu', compute_type='int8');"
@@ -352,6 +373,7 @@ def precargar_modelos() -> None:
     )
     if ejecutar([sys.executable, "-c", codigo_omni]) != 0:
         avisos.append("Pesos de OmniParser no descargados; se intentara en el primer uso.")
+    descargar_modelo_de_voz()
 
 
 # ------------------------------------------------------------ permisos macOS
@@ -386,12 +408,12 @@ def main() -> None:
     instalar_torch(args)
     instalar_requirements()
     verificar_imports()
-    comprobar_modelo_de_voz()
     if args.sin_modelos:
         print("\n  --sin-modelos: se omiten Ollama y la descarga de modelos.")
     else:
         preparar_ollama(args)
         precargar_modelos()
+    comprobar_modelo_de_voz()
     permisos_mac()
 
     titulo("RESUMEN")

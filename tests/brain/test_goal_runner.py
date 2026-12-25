@@ -148,6 +148,18 @@ def test_lo_dictado_no_se_guarda_aunque_el_modelo_lo_copie_en_el_objetivo(cerebr
     assert "1234" not in str(memoria.update_world_state.call_args)
 
 
+@pytest.mark.parametrize("frase, del_modelo, destino", [
+    ("abre el zampabollos gal\u00e1ctico", "Nissaxter", "zampabollos galactico"),
+    ("abre mi correo", "Outlook", "Outlook"),  # otra forma de llamar a una aplicacion
+    ("abre a nissaxter", "Nissaxter", "Nissaxter"),
+    ("ponme algo", "Nissaxter", "Nissaxter"),  # no se sabe que nombre ha dicho
+])
+def test_el_modelo_no_cambia_una_aplicacion_por_un_streamer(cerebro, frase, del_modelo, destino):
+    """Contestaba "Aplicacion no encontrada: Nissaxter" a quien habia pedido otra cosa."""
+    objetivo = cerebro._create_system_goal({"type": "open_application", "target": del_modelo}, frase)
+    assert objetivo is not None and objetivo.target == destino
+
+
 def test_lo_que_nadie_sabe_hacer_se_dice(cerebro):
     """Antes prometia hacerlo mas tarde y nada lo hacia."""
     cerebro.goal_runner = _Runner(None)

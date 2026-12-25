@@ -256,6 +256,30 @@ class TestDetectDirectAction(unittest.TestCase):
         result = self.brain._detect_direct_action("hola que tal")
         self.assertIsNone(result)
 
+    def test_buscar_en_internet_abre_la_busqueda(self):
+        """El modelo explicaba como se buscaria y no abria nada."""
+        casos = {
+            "busca gatos en internet": "gatos",
+            "Jarvis, b\u00fascame recetas de pollo en Google.": "recetas+de+pollo",
+            "busca en internet el tiempo en C\u00e1diz": "el+tiempo+en+c%C3%A1diz",
+            "busca hoteles en la costa por internet": "hoteles+en+la+costa",
+        }
+        for frase, buscado in casos.items():
+            with self.subTest(frase=frase):
+                accion = self.brain._detect_direct_action(frase)["action"]
+                self.assertEqual(accion["action"], "navigate_to_url")
+                self.assertEqual(accion["parameters"], {"url": "https://www.google.com/search?q=" + buscado})
+
+    def test_buscar_en_otro_sitio_no_es_buscar_en_internet(self):
+        for frase in ("busca mi factura en el escritorio", "busca gatos", "en internet hay gatos", "busca en internet"):
+            with self.subTest(frase=frase):
+                self.assertIsNone(self.brain._detect_direct_action(frase))
+
+    def test_buscar_con_una_frase_enorme_es_rapido(self):
+        inicio = time.monotonic()
+        self.brain._detect_direct_action("busca " + "en " * 30_000 + "x")
+        self.assertLess(time.monotonic() - inicio, 1.0)
+
     def test_2_8_13_5_14_no_action_for_empty(self):
         """Input vacio no debe detectar accion directa."""
         self.assertIsNone(self.brain._detect_direct_action(""))
