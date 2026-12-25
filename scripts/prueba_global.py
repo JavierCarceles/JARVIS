@@ -500,13 +500,14 @@ def grupos_con_ventanas(raiz: Path = RAIZ) -> List[Tuple[str, List[str]]]:
 
 
 def _contesta(orden: Sequence[str], limite: float = 30, **entorno: str) -> Tuple[Optional[int], str]:
-    """(codigo, lo que escribe) de una orden corta; codigo None si no esta instalada o no acaba.
+    """(codigo, lo que contesta) de una orden corta; codigo None si no esta instalada o no acaba.
 
+    Los avisos solo cuentan si acaba mal: uno de git, pegado a lo que contestaba, dejo un resultado sin subir.
     A un fichero y no a una tuberia: si deja algo en marcha con la tuberia abierta, leerla no acabaria nunca.
     """
-    with tempfile.TemporaryFile() as salida:
+    with tempfile.TemporaryFile() as salida, tempfile.TemporaryFile() as avisos:
         try:
-            proceso = _lanzar(orden, stdin=subprocess.DEVNULL, stdout=salida, stderr=subprocess.STDOUT,
+            proceso = _lanzar(orden, stdin=subprocess.DEVNULL, stdout=salida, stderr=avisos,
                               env={**os.environ, **entorno}, creationflags=SIN_CONSOLA)
         except OSError as exc:
             return None, type(exc).__name__
@@ -515,8 +516,11 @@ def _contesta(orden: Sequence[str], limite: float = 30, **entorno: str) -> Tuple
         except subprocess.TimeoutExpired:
             _cortar(proceso)
             return None, "no contesta en %.0f s" % limite
-        salida.seek(0)
-        return codigo, salida.read().decode("utf-8", "replace").strip()
+        dicho = b""
+        for fichero in (salida,) if codigo == 0 else (salida, avisos):
+            fichero.seek(0)
+            dicho += fichero.read() + b"\n"
+        return codigo, dicho.decode("utf-8", "replace").strip()
 
 
 def _linea_de(orden: Sequence[str]) -> str:
@@ -994,8 +998,11 @@ def _seccion(nombre: str, texto: str) -> str:
     return "\n\n%s\n## %s\n%s\n%s" % ("#" * 78, nombre, "#" * 78, texto)
 
 
+CABECERA = "RESULTADO DE LA PRUEBA GLOBAL DE JARVIS"
+
+
 def _resumen(prueba: Prueba) -> str:
-    lineas = ["RESULTADO DE LA PRUEBA GLOBAL DE JARVIS", "Empezada: %s | Sistema: %s" % (prueba.empezada, sys.platform), ""]
+    lineas = [CABECERA, "Empezada: %s | Sistema: %s" % (prueba.empezada, sys.platform), ""]
     for paso in pasos():
         hecho = prueba.pasos.get(paso.clave, {"estado": "SIN HACER", "detalle": "", "segundos": 0})
         lineas.append("%-10s %-32s %6.0f s  %s" % (hecho["estado"], paso.nombre, hecho["segundos"], hecho["detalle"]))
@@ -1114,14 +1121,19 @@ def _commit_del_resultado(partes: Sequence[Path], indice: str) -> str:
     _git("read-tree", "@{u}", GIT_INDEX_FILE=indice)
     # Si una pasada anterior subio mas partes, las que sobran tambien se quitan.
     _git("rm", "--cached", "-f", "-q", "--ignore-unmatch", "--", solo_esto, GIT_INDEX_FILE=indice)
+    puestos = []
     for parte in partes:
-        contenido = _git("hash-object", "-w", str(parte))[1]
-        _git("update-index", "--add", "--cacheinfo", "100644,%s,%s/%s" % (contenido, CARPETA.name, parte.name), GIT_INDEX_FILE=indice)
+        contenido, ruta = _git("hash-object", "-w", "--no-filters", str(parte))[1], "%s/%s" % (CARPETA.name, parte.name)
+        _git("update-index", "--add", "--cacheinfo", "100644,%s,%s" % (contenido, ruta), GIT_INDEX_FILE=indice)
+        puestos.append("%s\t%s" % (contenido, ruta))
     arbol = _git("write-tree", GIT_INDEX_FILE=indice)[1]
     nuevo = _git("commit-tree", arbol, "-p", "@{u}", "-m", "resultado de la prueba global (%s)" % SISTEMA)[1]
-    # Si algo de lo anterior ha fallado, el commit podria llevarse por delante el proyecto entero: se mira antes de subirlo.
+    # Si algo de lo anterior ha fallado, el commit podria llevarse por delante el proyecto entero o no llevar el
+    # resultado: se mira antes de subirlo.
     codigo, cambia = _git("diff", "--name-only", "@{u}", nuevo)
-    bien = codigo == 0 and all(fnmatchcase(ruta, solo_esto) for ruta in cambia.splitlines())
+    lleva = _git("ls-tree", nuevo, CARPETA.name + "/")[1]
+    bien = (codigo == 0 and all(fnmatchcase(ruta, solo_esto) for ruta in cambia.splitlines())
+            and all(puesto in lleva for puesto in puestos))
     return nuevo if bien and re.fullmatch(r"[0-9a-f]{40,64}", nuevo) else ""
 
 
@@ -1159,20 +1171,55 @@ def _escribir_resultado(prueba: Prueba) -> List[Path]:
     return []
 
 
+def _entregar(partes: Sequence[Path], trabajo: Path) -> None:
+    """Sube el resultado, borra lo de ``trabajo``, que ya esta en el, y lo deja tambien aqui, en su carpeta."""
+    if not partes or not subir(partes):
+        decir("\n No he podido subir el resultado. No se ha perdido nada: vuelve a abrir este mismo fichero y solo\n"
+              " intentara subirlo otra vez. Esta en %s." % trabajo)
+        return
+    shutil.rmtree(trabajo, ignore_errors=True)
+    for suelto in CARPETA.glob(RESULTADOS):
+        if _git("ls-files", "--error-unmatch", "--", str(suelto))[0] != 0:
+            suelto.unlink(missing_ok=True)  # de una pasada a medias: no dejaria bajar el bueno
+    _traer_lo_nuevo()
+    decir("\n RESULTADO SUBIDO A GITHUB. Ya puedes cerrar esta ventana.")
+
+
 def _final(prueba: Prueba) -> None:
     partes = _escribir_resultado(prueba)
     titulo("HEMOS TERMINADO")
     decir(_resumen(prueba))
-    if not partes or not subir(partes):
-        decir("\n No he podido subir el resultado. No se ha perdido nada: vuelve a abrir este mismo fichero y solo\n"
-              " intentara subirlo otra vez. Esta en %s." % prueba.trabajo)
-        return
-    shutil.rmtree(prueba.trabajo, ignore_errors=True)  # todo lo suyo esta ya en el resultado
-    for suelto in CARPETA.glob(RESULTADOS):
-        if _git("ls-files", "--error-unmatch", "--", str(suelto))[0] != 0:
-            suelto.unlink(missing_ok=True)  # de una pasada a medias: no dejaria bajar el bueno
-    _traer_lo_nuevo()  # deja el resultado tambien aqui, en su carpeta
-    decir("\n RESULTADO SUBIDO A GITHUB. Ya puedes cerrar esta ventana.")
+    _entregar(partes, prueba.trabajo)
+
+
+def _rescatar() -> bool:
+    """Sube el resultado del 25-12-2026, que se dio por subido sin estarlo y se borro. Dice si lo ha encontrado.
+
+    git lo tenia ya guardado en su almacen, aunque ningun commit lo lleve.
+    shortcut: solo hace falta una vez, en el PC de Windows; quitarlo cuando ese resultado este en GitHub.
+    """
+    if not ES_WINDOWS or (TRABAJO / "estado.json").exists() or any(CARPETA.glob(RESULTADOS)):
+        return False
+    decir(" El resultado de la ultima prueba no llego a GitHub: lo busco en este equipo...")
+    almacen = Path(_git("rev-parse", "--absolute-git-dir")[1]) / "lost-found"
+    ya_estaba = almacen.exists()
+    _git("fsck", "--connectivity-only", "--no-progress", "--lost-found")
+    encontrados = []
+    for suelto in (almacen / "other").glob("*"):
+        with open(suelto, "rb") as fichero:
+            if fichero.read(len(CABECERA)) == CABECERA.encode():
+                encontrados.append(CABECERA.encode() + fichero.read())
+    if not ya_estaba:
+        shutil.rmtree(almacen, ignore_errors=True)
+    if not encontrados:
+        decir(" No lo encuentro: hay que pasar la prueba otra vez.")
+        return False
+    TRABAJO.mkdir(parents=True, exist_ok=True)
+    parte = TRABAJO / ("resultado_%s_01.txt" % SISTEMA)
+    # La segunda linea dice cuando empezo: el ultimo.
+    parte.write_bytes(max(encontrados, key=lambda texto: texto.split(b"\n", 2)[1]))
+    _entregar([parte], TRABAJO)
+    return True
 
 
 # ============================================================================
@@ -1255,6 +1302,8 @@ def main() -> int:
           " Mientras tanto no uses el ordenador ni bloquees la pantalla: se abriran y cerraran ventanas solas.\n"
           " Si algo se cuelga, lo corto yo y sigo. Si cierras esta ventana, al volver a abrirla sigue por donde iba.\n")
     _actualizar()
+    if _rescatar():
+        return 0
     prueba = _empezar_o_seguir()
     _mantener_despierto()
     todos = pasos()

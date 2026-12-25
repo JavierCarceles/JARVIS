@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -747,7 +748,8 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 def _git_que_sube(git: _Git, parte: Path) -> List[Path]:
     """Lo que contesta git cuando todo va bien, y un resultado que subir."""
     git.dicho.update({"hash-object": SHA, "write-tree": SHA, "commit-tree": SHA, "rev-parse": "origin/main",
-                      "diff": "resultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA})
+                      "diff": "resultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA,
+                      "ls-tree": "100644 blob %s\tresultado_prueba_global/%s" % (SHA, parte.name)})
     parte.write_text("resultado", encoding="utf-8")
     return [parte]
 
@@ -778,14 +780,64 @@ def test_un_resultado_que_no_ha_llegado_no_se_da_por_subido(git, tmp_path, capsy
 
 @pytest.mark.parametrize("falla, dice", [
     ("commit-tree", ""), ("commit-tree", "fatal: no hay identidad"), ("rev-parse", ""),
-    ("diff", "main.py\nresultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA),
+    ("diff", "main.py\nresultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA), ("ls-tree", ""),
 ])
 def test_si_el_commit_no_es_solo_el_resultado_no_se_llega_a_subir(git, tmp_path, falla, dice):
-    """Sin commit, ``git push origin :refs/heads/main`` borraria la rama; con otros ficheros, los quitaria de GitHub."""
+    """Sin commit, ``git push origin :refs/heads/main`` borraria la rama; con otros ficheros, los quitaria de GitHub.
+    Y uno que no lleva el resultado se dio una vez por bueno: solo quitaba el anterior."""
     partes = _git_que_sube(git, tmp_path / "a.txt")
     git.dicho[falla] = dice
     assert pg.subir(partes) is False
     assert "push" not in git.nombres
+
+
+@pytest.fixture
+def clon(tmp_path, monkeypatch) -> Path:
+    """Un proyecto con git de verdad y su GitHub al lado. git viene como en Windows: cambia los finales de linea y avisa."""
+    proyecto = tmp_path / "clon"
+    (proyecto / "resultado_prueba_global").mkdir(parents=True)
+    (proyecto / "main.py").write_text("print(1)\n", encoding="utf-8")
+    (proyecto / "resultado_prueba_global" / ("resultado_%s_01.txt" % pg.SISTEMA)).write_text("el de antes\n", encoding="utf-8")
+    for orden in ("init -q --bare ../github.git", "init -q -b main", "config user.name prueba",
+                  "config user.email prueba@example.com", "config core.autocrlf true", "add -A", "commit -q -m inicio",
+                  "remote add origin ../github.git", "push -q -u origin main"):
+        subprocess.run(["git", *orden.split()], cwd=proyecto, check=True, capture_output=True)
+    monkeypatch.setattr(pg, "RAIZ", proyecto)
+    monkeypatch.setattr(pg, "CARPETA", proyecto / "resultado_prueba_global")
+    monkeypatch.setattr(pg, "TRABAJO", proyecto / "resultado_prueba_global" / "_trabajo")
+    return proyecto
+
+
+def _en_github(clon: Path) -> str:
+    ruta = "main:resultado_prueba_global/resultado_%s_01.txt" % pg.SISTEMA
+    return subprocess.run(["git", "show", ruta], cwd=clon.parent / "github.git", capture_output=True, text=True).stdout
+
+
+def test_el_resultado_llega_aunque_git_avise_de_los_finales_de_linea(clon, capsys):
+    """El aviso se tomaba por parte del identificador: se subia un commit que solo borraba el resultado anterior."""
+    prueba = pg.Prueba(empezada="2026-12-26 10:00", trabajo=pg.TRABAJO)
+    prueba.guardar()
+
+    pg._final(prueba)
+
+    assert "Empezada: 2026-12-26 10:00" in _en_github(clon)
+    assert "SUBIDO A GITHUB" in capsys.readouterr().out
+    assert [f.name for f in pg.CARPETA.iterdir()] == ["resultado_%s_01.txt" % pg.SISTEMA]
+
+
+def test_el_resultado_que_se_perdio_se_rescata_del_almacen_de_git(clon, monkeypatch):
+    monkeypatch.setattr(pg, "ES_WINDOWS", True)
+    monkeypatch.setattr(pg, "_atar_en_windows", lambda _proceso: None)
+    assert pg._rescatar() is False  # con un resultado en su carpeta no hay nada que rescatar
+    for vez, empezada in enumerate(("2026-12-25 16:45", "2026-12-25 18:40")):
+        suelto = clon.parent / ("%d.txt" % vez)
+        suelto.write_text("%s\nEmpezada: %s\n" % (pg.CABECERA, empezada), encoding="utf-8")
+        subprocess.run(["git", "hash-object", "-w", str(suelto)], cwd=clon, check=True, capture_output=True)
+    next(pg.CARPETA.iterdir()).unlink()
+
+    assert pg._rescatar() is True
+
+    assert _en_github(clon) == pg.CABECERA + "\nEmpezada: 2026-12-25 18:40\n"
 
 
 def test_lo_que_estorba_para_actualizar_se_guarda_aparte(git):
