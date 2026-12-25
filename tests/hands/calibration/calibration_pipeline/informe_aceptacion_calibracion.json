@@ -1,0 +1,48 @@
+{
+  "qt_fixture": {
+    "candidatos_por_fuente": {
+      "uia": 53
+    },
+    "detectores": {
+      "uia": {
+        "source": "uia",
+        "status": "used"
+      }
+    },
+    "dpi": 216,
+    "elementos": 46,
+    "escala": 2.25,
+    "monitor": "\\\\?\\DISPLAY#SAM1018#5&7920914&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+    "punteros_verificados": 36,
+    "segundos": 8.027,
+    "validados": 36,
+    "validados_por_fuente": {
+      "opencv": 36,
+      "uia": 39
+    },
+    "validados_sin_accesibilidad": 1
+  },
+  "win32_notepad": {
+    "candidatos_por_fuente": {
+      "uia": 41
+    },
+    "detectores": {
+      "uia": {
+        "source": "uia",
+        "status": "used"
+      }
+    },
+    "dpi": 216,
+    "elementos": 32,
+    "escala": 2.25,
+    "monitor": "\\\\?\\DISPLAY#SAM1018#5&7920914&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+    "punteros_verificados": 28,
+    "segundos": 4.213,
+    "validados": 28,
+    "validados_por_fuente": {
+      "opencv": 28,
+      "uia": 34
+    },
+    "validados_sin_accesibilidad": 0
+  }
+}
