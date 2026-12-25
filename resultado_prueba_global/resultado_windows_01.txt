@@ -5,13 +5,26 @@ OK         Este ordenador                        0 s  Sistema: Windows-11-10.0.2
 OK         Lo que JARVIS necesita               17 s  no falta nada
 OK         Pruebas que no abren nada           963 s  9184 bien, 0 mal, 6 saltadas
 FALLO      Pruebas con ventanas de verdad      930 s  626 bien, 2 mal, 2 saltadas
-SIN HACER  Ordenes escritas                      0 s  
-SIN HACER  La voz y el oido                      0 s  
-SIN HACER  Medidas y diagnostico                 0 s  
-SIN HACER  Automejora                            0 s  
+OK         Ordenes escritas                    117 s  0 de 13 ordenes mal
+OK         La voz y el oido                     23 s  4 de 4 frases se entienden; microfono: DISPONIBLE
+OK         Medidas y diagnostico                11 s  4 medidas
+BLOQUEADO  Automejora                            0 s  falta la clave de OpenAI o configurar config/automejora.json (ver README, 5.5)
 
 LO QUE HA IDO PASANDO
-(nada)
+[OK] al arrancar JARVIS, Ollama esta abierto sin que lo abra nadie
+[OK] orden 'que puedes hacer' -> 'Puedo abrir y cerrar aplicaciones y páginas web, mover y maximizar ventanas, escribir y pulsar teclas, hacer capturas de pantalla y calibrar aplicaciones para manejarlas. Dime, por ejemplo: abre YouTube, cierra Spotify o maximiza la ventana.'
+[OK] orden 'abre el bloc de notas' -> 'Aplicación Bloc de notas abierta exitosamente (ventana verificada)'
+[OK] orden 'abre el bloc de notas' -> 'Aplicacion bloc de notas ya esta abierta; se reutilizo la instancia existente'
+[OK] orden 'cierra el bloc de notas' -> 'Cerrar una aplicación: bloc de notas. Se puede perder lo que no esté guardado. ¿Lo hago? [si] -> Aplicación bloc de notas cerrada exitosamente'
+[OK] orden 'abre la calculadora en la pantalla 2' -> 'Hecho: abrir aplicación calculadora.'
+[OK] orden 'cierra la calculadora' -> 'Cerrar una aplicación: calculadora. Se puede perder lo que no esté guardado. ¿Lo hago? [si] -> Aplicación calculadora cerrada exitosamente'
+[OK] orden 'abre el zampabollos galactico' -> 'Eso todavía no lo sé hacer: Abrir el Zampabollo Galáctico.'
+[OK] orden 'cuentame un chiste corto' -> '¡Hola! ¿Por qué el Friday? ¡Porque es el día en que el viernes se despierta y dice: "¡Hola, soy el fin de semana!"!'
+[OK] orden 'que hora es' -> 'La hora actual es 22:16.'
+[OK] orden 'cambia la voz a dora' -> 'Voz cambiada a ef_dora.'
+[OK] orden 'que aplicaciones uso mas' -> 'El tiempo en primer plano no se mide. Todavía no tengo muestras para decir qué usas más.'
+[OK] orden 'abre youtube' -> 'Aplicación YouTube abierta exitosamente'
+[OK] orden 'busca gatos en internet' -> 'Navegación solicitada a https://www.google.com/search?q=gatos'
 
 ##############################################################################
 ## FALLOS DE LAS PRUEBAS (2 grupos)
@@ -147,6 +160,91 @@ $ <JARVIS>\venv\Scripts\python.exe -u -c import importlib.util as u, sys; p='doc
 
 
 [codigo 0 en 12 s]
+
+
+##############################################################################
+## SALIDA DE 04_ordenes
+##############################################################################
+22:14:32 INFO     jarvis: ========================================
+22:14:32 INFO     jarvis:    SISTEMA JARVIS - INTEGRACION TOTAL
+22:14:32 INFO     jarvis: ========================================
+22:14:32 INFO     jarvis: [*] Inicializando componentes...
+22:14:36 INFO     jarvis: Ollama arrancado por JARVIS en http://127.0.0.1:11434 (PID 23512); se cerrara al salir.
+22:14:36 INFO     jarvis: Primer inventario del disco omitido (--sin-inventario)
+22:14:37 INFO     jarvis: Voz actual: am_eric (45 disponibles)
+<JARVIS>\venv\Lib\site-packages\pywinauto\__init__.py:80: UserWarning: Revert to STA COM threading mode
+  warnings.warn("Revert to STA COM threading mode", UserWarning)
+22:14:38 INFO     jarvis: sistema: disponible Windows 11 (x64)
+22:14:38 INFO     jarvis: ollama: disponible
+22:14:38 INFO     jarvis: modelo:llama3: disponible
+22:14:38 INFO     jarvis: modelo:qwen3-vl:8b-instruct: disponible
+22:14:38 INFO     jarvis: modelo:qwen3-vl:8b: disponible
+22:14:38 INFO     jarvis: voz: disponible Kokoro
+22:14:38 INFO     jarvis: capacidad:process_verify: disponible
+22:14:38 INFO     jarvis: capacidad:window_verify: disponible Win32
+22:14:38 INFO     jarvis: capacidad:window_control: disponible Win32
+22:14:38 INFO     jarvis: capacidad:display_enum: disponible Win32
+22:14:38 INFO     jarvis: capacidad:screen_capture: disponible
+22:14:38 INFO     jarvis: capacidad:input_control: disponible SetCursorPos/SendInput; UIPI impide enviar entradas a procesos elevados si JARVIS no lo esta
+22:14:38 INFO     jarvis: capacidad:accessibility_tree: disponible
+22:14:38 INFO     jarvis: capacidad:audio_input: disponible consentimiento permitido
+22:14:38 INFO     jarvis: permiso:accessibility: disponible UI Automation no requiere permiso en Windows
+22:14:38 INFO     jarvis: permiso:screen_recording: disponible Windows no exige permiso de captura; el contenido protegido (WDA) se detecta por ventana
+22:14:38 INFO     jarvis: permiso:microphone: disponible consentimiento permitido
+22:14:38 INFO     jarvis: permiso:automation: disponible Windows no exige permiso de automatizacion entre aplicaciones
+22:14:38 INFO     jarvis: permiso:input_injection: disponible SendInput disponible; UIPI bloquea entradas hacia procesos elevados (JARVIS no esta elevado)
+22:14:38 INFO     jarvis: permiso:elevation: disponible JARVIS se ejecuta sin elevar; no interactua con ventanas elevadas
+22:14:38 INFO     jarvis: Sistema de calibracion: 6 aplicaciones calibradas en este equipo
+22:14:38 INFO     jarvis: Aliases cargados: 36814 estaticos y 0 aprendidos
+22:14:38 INFO     jarvis: Sistema Jarvis listo. Escribe tus ordenes.
+> 22:14:38 INFO     jarvis: TU DIJISTE: 'que puedes hacer'
+22:14:38 INFO     jarvis: Comando reconocido directamente: get_available_commands
+22:14:38 INFO     jarvis: JARVIS: Puedo abrir y cerrar aplicaciones y páginas web, mover y maximizar ventanas, escribir y pulsar teclas, hacer capturas de pantalla y calibrar aplicaciones para manejarlas. Dime, por ejemplo: abre YouTube, cierra Spotify o maximiza la ventana.
+> 22:14:55 INFO     jarvis: TU DIJISTE: 'abre el bloc de notas'
+22:15:00 INFO     jarvis: JARVIS: Aplicación Bloc de notas abierta exitosamente (ventana verificada)
+> 22:15:05 INFO     jarvis: TU DIJISTE: 'abre el bloc de notas'
+22:15:05 INFO     jarvis: JARVIS: Aplicacion bloc de notas ya esta abierta; se reutilizo la instancia existente
+> 22:15:12 INFO     jarvis: TU DIJISTE: 'cierra el bloc de notas'
+22:15:12 INFO     jarvis: JARVIS: Cerrar una aplicación: bloc de notas. Se puede perder lo que no esté guardado. ¿Lo hago?
+> 22:15:19 INFO     jarvis: TU DIJISTE: 'si'
+22:15:20 INFO     jarvis: JARVIS: Aplicación bloc de notas cerrada exitosamente
+> 22:15:24 INFO     jarvis: TU DIJISTE: 'abre la calculadora en la pantalla 2'
+22:15:28 INFO     jarvis: JARVIS: Hecho: abrir aplicación calculadora.
+> 22:15:32 INFO     jarvis: TU DIJISTE: 'cierra la calculadora'
+22:15:32 INFO     jarvis: JARVIS: Cerrar una aplicación: calculadora. Se puede perder lo que no esté guardado. ¿Lo hago?
+> 22:15:39 INFO     jarvis: TU DIJISTE: 'si'
+22:15:40 INFO     jarvis: JARVIS: Aplicación calculadora cerrada exitosamente
+> 22:15:44 INFO     jarvis: TU DIJISTE: 'abre el zampabollos galactico'
+22:15:53 INFO     jarvis: JARVIS: Eso todavía no lo sé hacer: Abrir el Zampabollo Galáctico.
+> 22:15:58 INFO     jarvis: TU DIJISTE: 'cuentame un chiste corto'
+22:16:01 INFO     jarvis: JARVIS: ¡Hola! ¿Por qué el Friday? ¡Porque es el día en que el viernes se despierta y dice: "¡Hola, soy el fin de semana!"!
+> 22:16:08 INFO     jarvis: TU DIJISTE: 'que hora es'
+22:16:10 INFO     jarvis: JARVIS: La hora actual es 22:16.
+> 22:16:14 INFO     jarvis: TU DIJISTE: 'cambia la voz a dora'
+22:16:14 INFO     jarvis: JARVIS: Voz cambiada a ef_dora.
+> 22:16:17 INFO     jarvis: TU DIJISTE: 'que aplicaciones uso mas'
+22:16:17 INFO     jarvis: Comando reconocido directamente: consultar_perfil_de_uso
+22:16:17 INFO     jarvis: JARVIS: El tiempo en primer plano no se mide. Todavía no tengo muestras para decir qué usas más.
+> 22:16:23 INFO     jarvis: TU DIJISTE: 'abre youtube'
+22:16:23 INFO     jarvis: Comando reconocido directamente: abrir_youtube
+22:16:24 INFO     jarvis: JARVIS: Aplicación YouTube abierta exitosamente
+> 22:16:27 INFO     jarvis: TU DIJISTE: 'busca gatos en internet'
+22:16:27 INFO     jarvis: JARVIS: Navegación solicitada a https://www.google.com/search?q=gatos
+
+##############################################################################
+## SALIDA DE 05_voz
+##############################################################################
+$ <JARVIS>\venv\Scripts\python.exe -u scripts/probar_voz.py
+Voz: am_eric, con el motor propio
+BIEN  dice 'abre la calculadora' y oye 'Abre la calculadora.' (1.00)
+BIEN  dice 'cierra el bloc de notas' y oye 'Cierra el bloc de notas.' (1.00)
+BIEN  dice 'tengo 23 correos nuevos' y oye 'Tengo 23 correos nuevos.' (1.00)
+BIEN  dice 'el niño juega mañana en el jardín' y oye 'El niño juega mañana en el jardín.' (1.00)
+<JARVIS>\venv\Lib\site-packages\pywinauto\__init__.py:80: UserWarning: Revert to STA COM threading mode
+  warnings.warn("Revert to STA COM threading mode", UserWarning)
+RESUMEN: 4 de 4 frases se entienden; microfono: DISPONIBLE
+
+[codigo 0 en 23 s]
 
 
 ##############################################################################
@@ -12536,3 +12634,128 @@ tests/scripts/test_prueba_global.py::test_una_mezcla_del_usuario_a_medias_no_se_
 ============================ 115 passed in 25.57s =============================
 
 [codigo 0 en 27 s]
+
+
+##############################################################################
+## SALIDA DE 30_datos_portables
+##############################################################################
+$ <JARVIS>\venv\Scripts\python.exe -u scripts/datos_portables.py
+Datos de un equipo en ficheros que viajan por git: 0
+
+[codigo 0 en 1 s]
+
+
+##############################################################################
+## SALIDA DE 30_diagnostico_calibracion
+##############################################################################
+$ <JARVIS>\venv\Scripts\python.exe -u scripts/diagnostico_calibracion_windows.py
+Diagnostico de calibracion (no abre aplicaciones; registra en el catalogo las que resuelve)
+
+[OK] Python 3.14.7, SQLite 3.50.4, Windows-11-10.0.26300-SP0
+<JARVIS>\venv\Lib\site-packages\pywinauto\__init__.py:80: UserWarning: Revert to STA COM threading mode
+  warnings.warn("Revert to STA COM threading mode", UserWarning)
+[AVISO] capacidad discover: NO_SOPORTADO 
+[AVISO] capacidad resolve: NO_SOPORTADO 
+[AVISO] capacidad preflight: NO_SOPORTADO 
+[AVISO] capacidad launch: NO_SOPORTADO 
+[OK] capacidad process_verify disponible
+[OK] capacidad window_verify disponible
+[OK] capacidad window_control disponible
+[OK] capacidad display_enum disponible
+[OK] capacidad screen_capture disponible
+[OK] capacidad input_control disponible
+[OK] capacidad accessibility_tree disponible
+[OK] capacidad audio_input disponible
+[OK] monitor \\?\DISPLAY#SAM1017#5&7920914&0&UID4355#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} (0, 0, 3840, 2160) escala 2.25 (principal)
+[OK] monitor \\?\DISPLAY#SAM1018#5&7920914&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} (3840, 0, 7680, 2160) escala 2.25 <- monitor de pruebas
+[AVISO] Ollama no responde (Failed to connect to Ollama. Please check that Ollama is downloaded, running and accessible. https://ollama.com/download): arrancarlo oculto con Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden
+[OK] inventario 13741 MB: verificacion al abrir ligera en 0.03 s (ok)
+[OK] shell:AppsFolder: 204 elementos en 0.4 s
+[OK] resolver 'calculadora': resolved aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App en 2.8 s
+[OK] resolver 'calculator': resolved aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App en 1.0 s
+[OK] resolver 'notepad': resolved exe:C:\Windows\System32\notepad.exe en 0.1 s
+
+Resultado: nada impide calibrar (revisar los AVISO).
+
+[codigo 0 en 8 s]
+
+
+##############################################################################
+## SALIDA DE 30_inventario_del_proyecto
+##############################################################################
+$ <JARVIS>\venv\Scripts\python.exe -u scripts/inventario_proyecto.py
+== Totales por categoria (ficheros, MB)
+cache                 2716     2922.9
+codigo                 182        6.5
+configuracion            3        2.0
+conocimiento             4        0.0
+dato_persistente        16    14509.3
+dependencia          50582     2225.2
+documentacion           14        6.0
+generado                23        0.2
+herramienta             19        0.2
+log                    101        2.2
+modelo                  51      187.3
+otro                   192        1.9
+temporal                 1        0.0
+test                   453        6.6
+== Los 30 mayores (MB)
+   14408.9  data/...
+    2879.6  .git
+    2225.2  venv
+     163.2  models/onnx/model_fp16.onnx
+      99.2  data/...
+       4.2  tests/hands/apps/__pycache__
+       2.7  tests/hands/apps/applications_core/__pycache__
+       2.3  tests/hands/calibration/__pycache__
+       2.1  tests/hands/planner/__pycache__
+       2.0  .pytest_cache
+       2.0  config/command_aliases.json
+       1.8  mejora/prompt_JARVIS_registros.txt
+       1.7  resultado_prueba_global/resultado_windows_01.txt
+       1.6  tests/hands/__pycache__
+       1.6  resultado_prueba_global/_trabajo/resultado_windows_01.txt
+       1.3  tests/hands/inventory/system_inventory_storage/__pycache__
+       1.3  tests/hands/apps/application_discovery/__pycache__
+       1.3  src/hands/planner/__pycache__
+       1.2  tests/experimental/contextual_adaptation_engine/__pycache__
+       1.2  src/experimental/__pycache__
+       1.0  src/hands/calibration/__pycache__
+       1.0  tests/desktop/__pycache__
+       0.8  tests/hands/inventory/system_inventory/__pycache__
+       0.8  tests/hands/planner/graph/__pycache__
+       0.7  tests/eyes/__pycache__
+       0.7  data/ui_maps/...
+       0.7  tests/hands/actions/__pycache__
+       0.7  src/hands/apps/__pycache__
+       0.6  src/desktop/__pycache__
+       0.6  tests/hands/calibration/ui_exploration/__pycache__
+== Grupos de ficheros identicos: 1
+  tests/experimental/contextual_adaptation_engine/test_direct.py = tests/experimental/contextual_adaptation_engine/test_final.py
+== Sin inspeccionar: 0
+== Detalle en la carpeta JARVIS_auditoria de tu usuario: inventario_win32_20261225_221653.json
+
+[codigo 0 en 2 s]
+
+
+##############################################################################
+## SALIDA DE 30_medir_planificacion
+##############################################################################
+$ <JARVIS>\venv\Scripts\python.exe -u scripts/medir_planificacion.py
+<JARVIS>\venv\Lib\site-packages\pywinauto\__init__.py:80: UserWarning: Revert to STA COM threading mode
+  warnings.warn("Revert to STA COM threading mode", UserWarning)
+{
+  "aplicaciones": 49,
+  "planes": 60,
+  "estados": {
+    "completed": 60
+  },
+  "preparar_grafo_ms": 890.1,
+  "media_ms": 2.4,
+  "p95_ms": 2.65,
+  "cpu_por_plan_ms": 2.34,
+  "lineas_de_log_por_plan": 52.4,
+  "memoria_mb": 147.1
+}
+
+[codigo 0 en 2 s]
