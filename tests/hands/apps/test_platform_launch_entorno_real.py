@@ -135,7 +135,7 @@ class _CicloDeLanzamiento(unittest.TestCase):
     def _ciclo(self, nombres: Sequence[str], proceso_usuario: str) -> Any:
         usuario = self.adapter.list_windows(app_identity=proceso_usuario, visible_only=True)
         if usuario.ok and usuario.value:
-            self.fail("%s tiene ventanas abiertas por el usuario; cerrarlas y repetir la prueba" % proceso_usuario)
+            self.skipTest("%s tiene ventanas abiertas por el usuario: no se tocan" % proceso_usuario)
         vscode_antes = _estado_ventanas_vscode(self.adapter)
         visibles_antes = _ventanas_visibles(self.adapter)
         servicio = self._servicio()

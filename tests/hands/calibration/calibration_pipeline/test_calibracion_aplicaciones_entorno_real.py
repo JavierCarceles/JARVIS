@@ -245,9 +245,7 @@ class TestCalibracionAplicacionesEntornoReal(unittest.TestCase):
             if not _tiene_ventana_visible(self.adapter, proceso)
         ]
         if not candidatos:
-            self.fail(
-                "Chrome tiene ventanas abiertas por el usuario; cerrarlas y repetir la prueba"
-            )
+            self.skipTest("Chrome tiene ventanas abiertas por el usuario: no se tocan")
         vscode_antes = _estado_ventanas_vscode(self.adapter)
         nombre, report = self._calibrar(candidatos)
         self._verificar(nombre, report, vscode_antes)

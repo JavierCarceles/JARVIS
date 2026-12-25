@@ -19,13 +19,13 @@ Este documento explica como esta organizada la bateria de tests, como ejecutarla
 13. [Scripts manuales (no los recoge pytest)](#13-scripts-manuales-no-los-recoge-pytest)
 14. [Problemas conocidos de la bateria](#14-problemas-conocidos-de-la-bateria)
 15. [Arranque, instalacion, automejora y herramientas](#15-arranque-instalacion-automejora-y-herramientas)
-16. [La prueba global guiada](#16-la-prueba-global-guiada)
+16. [La prueba global](#16-la-prueba-global)
 
 ---
 
 ## 1. Antes de ejecutar nada
 
-- **Para probarlo todo de una vez** usa la prueba global de la [seccion 16](#16-la-prueba-global-guiada): se abre con doble clic y explica en pantalla que hacer.
+- **Para probarlo todo de una vez** usa la prueba global de la [seccion 16](#16-la-prueba-global): se abre con doble clic y lo hace todo sola.
 - **Ejecuta siempre desde la raiz del proyecto** (`JARVIS/`) con `python -m pytest ...`.
 - **Las pruebas que abren programas se piden aparte.** Sin `JARVIS_TEST_GUI_REAL=1` se saltan; con ella, abren y cierran Mapa de caracteres, Bloc de notas, Calculadora, Edge o Discord. Algunas escriben en la base real `data/system_inventory.sqlite3`: mira la [seccion 6](#6-tests-que-tocan-el-equipo-real).
 - **Los tests GUI se ejecutan de uno en uno.** Nunca en paralelo (no uses `pytest-xdist` con ellos).
@@ -604,7 +604,8 @@ La calibracion, el aislamiento entre equipos y los rechazos al lanzar en un equi
 | `tests/tools/test_comandos_heredados.py` | `abrir_<aplicacion>`/`cerrar_<aplicacion>` y que todos los aliases del proyecto llevan a algo. |
 | `tests/tools/test_api_publica_legacy.py` | Los nombres y firmas que otros usan desde fuera. |
 | `tests/tools/test_contexto_del_sistema.py` | Los programas abiertos en el contexto del modelo, y que sus titulos no llegan a el. |
-| `tests/scripts/test_prueba_global.py` | La prueba global: no se para con un fallo, se puede continuar, no ensena datos personales, reparte un resultado enorme en ficheros que caben en GitHub y solo sube el resultado. |
+| `tests/scripts/test_probar_voz.py` | Cuando se da por entendido lo que JARVIS dice. |
+| `tests/scripts/test_prueba_global.py` | La prueba global: no pregunta nada, comprueba cada orden por lo que ha pasado, no se para con un fallo, se puede continuar, no ensena datos personales, reparte un resultado enorme en ficheros que caben en GitHub y solo sube el resultado. |
 | `tests/scripts/test_inventario_proyecto.py`, `tests/scripts/test_datos_portables.py` | Los guiones de `scripts/`: no escriben en el proyecto, no ensenan nombres de datos y encuentran lo que no debe viajar. |
 
 ### Aplicaciones, inventario y calibracion que no estaban en las tablas
@@ -624,26 +625,27 @@ La calibracion, el aislamiento entre equipos y los rechazos al lanzar en un equi
 | `tests/desktop/test_accessibility_tree_normalization.py` | El arbol de accesibilidad de los dos sistemas en un solo modelo. | Unitario |
 | `tests/fixtures/gui_panels_app/test_panels_fixture_unit.py` | La aplicacion de botones que usan las pruebas reales. Necesita PySide6. | Unitario |
 
-## 16. La prueba global guiada
+## 16. La prueba global
 
-Doble clic en `prueba_global.bat` (Windows) o `prueba_global.command` (macOS). Lanza `scripts/prueba_global.py`, que se hace **una sola vez** y en cada paso dice que hace, que tiene que hacer la persona y cuanto tarda.
+Doble clic en `prueba_global.bat` (Windows) o `prueba_global.command` (macOS) y nada mas. Lanza `scripts/prueba_global.py`, que no pregunta nada: baja la ultima version de JARVIS, instala lo que falte, hace todos los pasos y sube el resultado a GitHub. Tarda de una a dos horas; mientras tanto no hay que usar el ordenador, porque abre y cierra ventanas.
 
-| Orden | Paso | Que hace la persona |
+| Orden | Paso | Como se comprueba |
 |---|---|---|
-| 1 | Este ordenador | Nada |
-| 2 | Lo que JARVIS necesita: paquetes y modelos | Decir si se instala lo que falte |
-| 3 | Permisos (solo macOS) | Concederlos |
-| 4 | Ordenes escritas: arranca JARVIS y le escribe trece | Decir si ha pasado lo que debia |
-| 5 | Ordenes habladas | Decir cuatro frases y contestar cuatro preguntas |
-| 6 | Programas propios que quiere probar | Escribir sus nombres |
-| 7 | Todas las pruebas que no abren nada, carpeta a carpeta | Nada: puede irse |
-| 8 | Las que abren ventanas de verdad, fichero a fichero | No tocar el raton ni el teclado |
-| 9 | Medidas y diagnostico | Nada |
-| 10 | Si la automejora esta configurada (no envia nada) | Nada |
+| 1 | Este ordenador | Apunta el sistema y la version |
+| 2 | Lo que JARVIS necesita: paquetes, Ollama y modelos | Lo que falte lo instala (`install_jarvis.py --si`). Si Ollama esta cerrado lo abre, y lo cierra al acabar el paso: despues tiene que abrirlo JARVIS |
+| 3 | Permisos (solo macOS) | Dice cuales faltan y sigue |
+| 4 | Todas las pruebas que no abren nada, carpeta a carpeta | pytest |
+| 5 | Las que abren ventanas de verdad, fichero a fichero | pytest |
+| 6 | Ordenes escritas: arranca JARVIS y le escribe trece | Mira que ventanas hay antes y despues de cada una, y lo que contesta (`_ordenes`) |
+| 7 | La voz y el oido | JARVIS dice unas frases y las transcribe el mismo (`scripts/probar_voz.py`) |
+| 8 | Medidas y diagnostico | Su salida va entera al resultado |
+| 9 | Si la automejora esta configurada (no envia nada) | Lee la configuracion |
 
-- **Nada la para.** Un paso que falla o se cuelga se corta, se anota y se sigue. Si una carpeta de pruebas no se acaba de pasar, se repite fichero a fichero: solo se pierde el que se cuelga. `Ctrl+C` salta el paso en marcha. Si se cierra la ventana se cierra tambien lo que estuviera lanzado, y al volver a abrirla ofrece continuar donde iba.
-- **Cada prueba se pasa una vez:** los ficheros que tocan el equipo de verdad van en el paso 8, enteros, y no en el 7.
+- **Nada la para.** Un paso que falla o se cuelga se corta, se anota y se sigue. Si una carpeta de pruebas no se acaba de pasar, se repite fichero a fichero: solo se pierde el que se cuelga. Si se cierra la ventana se cierra tambien lo que estuviera lanzado, y al volver a abrirla sigue por donde iba; si mientras tanto ha cambiado el codigo, empieza de cero.
+- **Lo que ya estuviera abierto no se toca:** con el Bloc de notas, la calculadora o Chrome abiertos al empezar, lo que los necesita cerrados se salta y se dice.
+- **No comprueba** el microfono de verdad ni como suena la voz: para eso hace falta alguien.
+- **Cada prueba se pasa una vez:** los ficheros que tocan el equipo de verdad van en el paso 5, enteros, y no en el 4.
 - **Resultado:** `resultado_prueba_global/resultado_windows_01.txt` (o `resultado_macos_01.txt`), con el resumen, los fallos juntos y despues la salida completa de cada paso. Ningun fichero pasa de 20 MB (GitHub admite 100 MB con git y 25 MB desde la web): si no cabe, sigue en `..._02.txt`, `..._03.txt`... El de un sistema no toca el del otro.
-- **Privacidad:** se quitan la carpeta y el nombre del usuario, el nombre del equipo, los correos, los titulos de las ventanas (salvo los de las ventanas de prueba) y que programas usa mas. `--tapar CARPETA` hace lo mismo con los `.txt` de otra carpeta; lo usa `cerrar_unidad.bat`. El repositorio es publico: conviene mirarlo antes de subirlo.
-- **Subirlo:** al final pregunta. Si se acepta, hace un commit solo con el resultado y `git push`, sin forzar nada; si no, dice las ordenes. Para reintentarlo, volver a abrirla y no empezar de cero.
+- **Privacidad:** se quitan la carpeta y el nombre del usuario, el nombre del equipo, los correos, los titulos de las ventanas (salvo los de las ventanas de prueba) y que programas usa mas. `--tapar CARPETA` hace lo mismo con los `.txt` de otra carpeta; lo usa `cerrar_unidad.bat`. El repositorio es publico, y solo se suben esos ficheros.
+- **Subirlo:** al acabar hace un commit solo con el resultado de ese sistema y `git push`, sin forzar nada. Si GitHub va por delante, junta los cambios y lo intenta otra vez; los cambios sin guardar que estorben los aparta con `git stash`. Si no lo consigue, al volver a abrirla solo intenta subirlo.
 - **Nunca** escanea el disco entero, cierra programas que no haya abierto ni envia nada a OpenAI.

@@ -276,7 +276,9 @@ def instalar_ollama(args: argparse.Namespace) -> bool:
         avisos.append("Ollama no instalado: descargalo de https://ollama.com/download")
         return False
     if IS_WINDOWS and shutil.which("winget"):
-        ejecutar(["winget", "install", "-e", "--id", "Ollama.Ollama"])
+        # Ya se ha dicho que si a instalarlo: sin esto, winget se queda esperando a que se acepten sus condiciones.
+        ejecutar(["winget", "install", "-e", "--id", "Ollama.Ollama", "--source", "winget", "--silent",
+                  "--accept-package-agreements", "--accept-source-agreements"])
     elif IS_MAC and shutil.which("brew"):
         ejecutar(["brew", "install", "--cask", "ollama"])
     else:

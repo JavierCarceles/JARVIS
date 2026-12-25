@@ -366,7 +366,7 @@ class TestAceptacionCalibracionEntornoReal(unittest.TestCase):
     def test_02_otra_familia_bloc_de_notas_entorno_real(self):
         usuario = self.adapter.list_windows(app_identity="notepad.exe", visible_only=True)
         if usuario.ok and usuario.value:
-            self.fail("El Bloc de notas tiene ventanas abiertas por el usuario; cerrarlas y repetir la prueba")
+            self.skipTest("El Bloc de notas tiene ventanas abiertas por el usuario: no se tocan")
         pipeline = UICalibrationPipeline(adapter=self.adapter, store=self.store)
         report = pipeline.calibrate("notepad", policy=POLICY_TEST, reuse_window=False)
         detalle = "etapa=%s error=%s avisos=%s" % (report.stage_failed, report.error, report.warnings)

@@ -177,7 +177,7 @@ python main.py --texto
 ```
 JARVIS/
   main.py                    Punto de entrada (seccion 2)
-  prueba_global.bat/.command Prueba global guiada, con doble clic (README_TESTS)
+  prueba_global.bat/.command Prueba global: doble clic y lo hace todo sola (README_TESTS)
   config/                    config.json y command_aliases.json (README_DATA)
   data/                      Datos locales y personales (README_DATA)
   models/                    Modelo de voz Kokoro (Git LFS) y voces
@@ -228,7 +228,8 @@ Herramientas de `scripts/`:
 | `datos_portables.py` | Busca datos de un equipo (rutas de usuario, `machine_id`, PID...) en los ficheros de `config/` y `data/` que viajan por git. Codigo 1 si encuentra algo. Solo lee. |
 | `medir_planificacion.py` | Mide cuanto tarda el planificador, sin ejecutar acciones. |
 | `medir_corpus_voz.py`, `registrar_candidatos_inventario.py`, `diagnostico_calibracion_windows.py`, `bbdd_github.py` | Precision de la voz, aplicaciones del ultimo escaneo, estado de la calibracion y copia de la base de inventario (README_DATA y README_TESTS). |
-| `prueba_global.py` | La prueba global guiada (README_TESTS, seccion 16). Se abre con `prueba_global.bat` o `prueba_global.command`. |
+| `prueba_global.py` | La prueba global, que no pregunta nada (README_TESTS, seccion 16). Se abre con `prueba_global.bat` o `prueba_global.command`. |
+| `probar_voz.py` | JARVIS dice unas frases y las transcribe el mismo, sin altavoces ni microfono: dice si se entiende lo que habla y si entiende las ordenes. |
 | `cerrar_unidad_windows.ps1` | Lo lanza `cerrar_unidad.bat`: pasa las pruebas en Windows y sube los resultados. |
 
 ## 5. Cerebro, oido, boca y herramientas

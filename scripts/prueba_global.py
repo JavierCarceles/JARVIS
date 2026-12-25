@@ -1,12 +1,12 @@
 # -*- coding: ascii -*-
 """
-Prueba global de JARVIS: se lanza una vez, dice en pantalla que hacer en cada paso y
-deja un resultado que se puede subir a GitHub.
+Prueba global de JARVIS: se abre una vez, lo hace todo sola y sube el resultado a GitHub.
 
 Se abre con doble clic en ``prueba_global.bat`` (Windows) o ``prueba_global.command``
-(macOS). Primero van los pasos que necesitan a una persona (unos 15 minutos) y despues
-los que se hacen solos. Ningun fallo la para: se anota y se sigue. Si se cierra a
-medias, al volver a abrirla sigue por donde iba.
+(macOS). No pregunta nada ni necesita a nadie delante: baja la ultima version de JARVIS,
+instala lo que falte, pasa todas las pruebas, le da ordenes a JARVIS y mira ella misma si
+han hecho lo que debian. Ningun fallo la para: se anota y se sigue. Si se cierra a medias,
+al volver a abrirla sigue por donde iba.
 
 El resultado queda en ``resultado_prueba_global/``: ``resultado_windows_01.txt`` o
 ``resultado_macos_01.txt`` (resumen, fallos y salidas) y, si no cabe en ``LIMITE_PARTE``,
@@ -20,7 +20,6 @@ Solo usa la biblioteca estandar: tiene que poder arrancar aunque falte todo lo d
 from __future__ import annotations
 
 import ctypes
-import importlib
 import json
 import os
 import platform
@@ -31,12 +30,12 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import traceback
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ElementTree
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -65,20 +64,17 @@ PYTEST = ("-m", "pytest", "-v", "-rfEs", "-p", "no:cacheprovider", "--continue-o
 DE_VERDAD = {"JARVIS_TEST_GUI_REAL": "1", "JARVIS_TEST_DESPLIEGUE_REAL": "1"}
 # Recorre el disco entero: solo se lanza a mano.
 NUNCA = {"test_escaneo_volumenes_locales_completo_entorno_real.py"}
-PERSONALES = (
-    "data/memory/entities.json", "data/memory/conversational_memory.json", "data/memory/world_state.json", "data/launch_evidence.json",
-    "data/system_inventory_manifest.json", "tests/hands/calibration/informe_matriz_controlada_calibracion.json",
-    "tests/hands/calibration/informe_ui_calibracion_accuracy.json",
-)
 VOZ_ELEGIDA = RAIZ / "data" / "voice_preference.json"
 MODELOS = ("llama3:latest", "qwen3-vl:8b", "qwen3-vl:8b-instruct")
-NADIE = "(no hay nadie al teclado)"
+# Donde lo deja cada instalacion, por si esta consola se abrio antes de instalarlo.
+OLLAMA = (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
+          "/Applications/Ollama.app/Contents/Resources/ollama", "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama")
 
 Veredicto = Tuple[str, str]
 
 
 # ============================================================================
-# PANTALLA Y PREGUNTAS
+# PANTALLA
 # ============================================================================
 
 
@@ -90,44 +86,9 @@ def titulo(texto: str) -> None:
     decir("\n" + "=" * 78 + "\n " + texto + "\n" + "=" * 78)
 
 
-def _olvidar_lo_tecleado() -> None:
-    """Un Enter impaciente durante una espera contestaria a la pregunta siguiente sin que nadie la lea."""
-    try:
-        if not sys.stdin.isatty():
-            return
-        if ES_WINDOWS:
-            consola = importlib.import_module("msvcrt")
-            while consola.kbhit():
-                consola.getwch()
-        else:
-            terminal = importlib.import_module("termios")
-            terminal.tcflush(sys.stdin, terminal.TCIFLUSH)
-    except Exception as exc:  # termios.error no hereda de OSError
-        decir("   (No he podido vaciar el teclado: %s)" % exc)
-
-
-def preguntar(texto: str) -> str:
-    """Lo que escribe la persona; ``NADIE`` si no hay teclado."""
-    _olvidar_lo_tecleado()
-    try:
-        return input(texto).strip()
-    except EOFError:
-        return NADIE
-
-
-def es_si(respuesta: str) -> bool:
-    """Enter, "si", "vale", "ok"..., con tilde, en mayusculas o con punto."""
-    letras = "".join(c for c in unicodedata.normalize("NFD", respuesta.lower()) if c.isalpha())
-    return letras in ("", "s", "si", "vale", "ok", "bien", "correcto", "claro", "y", "yes")
-
-
-def confirma(texto: str, por_defecto: bool = True) -> bool:
-    respuesta = preguntar("%s [%s] " % (texto, "S/n" if por_defecto else "s/N"))
-    if not respuesta:
-        return por_defecto
-    # "Si, subelo" es un si; "sin subir", "ya lo hare yo" o un punto suelto, no.
-    palabra = respuesta.split()[0]
-    return palabra[0].isalpha() and es_si(palabra)
+def _llano(texto: str) -> str:
+    """En minusculas y sin tildes, para comparar."""
+    return "".join(c for c in unicodedata.normalize("NFD", texto.lower()) if not unicodedata.combining(c))
 
 
 # ============================================================================
@@ -137,12 +98,13 @@ def confirma(texto: str, por_defecto: bool = True) -> bool:
 
 @dataclass
 class Prueba:
-    """Una pasada de la prueba: que pasos se han hecho, que se ha contestado y donde estan las salidas."""
+    """Una pasada de la prueba: que pasos se han hecho, que ha ido pasando y donde estan las salidas."""
 
     empezada: str = ""
+    # El codigo con el que se empezo: con otro, lo hecho ya no vale y se empieza de cero.
+    version: str = ""
     pasos: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    respuestas: List[str] = field(default_factory=list)
-    aplicaciones: str = ""
+    notas: List[str] = field(default_factory=list)
     # Grupos de pruebas ya pasados (bien, mal, saltadas): al continuar no se repiten.
     grupos: Dict[str, List[int]] = field(default_factory=dict)
     trabajo: Path = TRABAJO
@@ -153,8 +115,8 @@ class Prueba:
 
     def guardar(self) -> None:
         self.trabajo.mkdir(parents=True, exist_ok=True)
-        datos = {"empezada": self.empezada, "pasos": self.pasos, "respuestas": self.respuestas,
-                 "aplicaciones": self.aplicaciones, "grupos": self.grupos}
+        datos = {"empezada": self.empezada, "version": self.version, "pasos": self.pasos, "notas": self.notas,
+                 "grupos": self.grupos}
         temporal = self.fichero.with_suffix(".tmp")
         temporal.write_text(json.dumps(datos, indent=1), encoding="utf-8")
         for _ in range(10):
@@ -171,14 +133,14 @@ class Prueba:
         """La prueba que se quedo a medias en esta carpeta, si la hay y se puede leer."""
         try:
             datos = json.loads((trabajo / "estado.json").read_text(encoding="utf-8"))
-            return cls(str(datos["empezada"]), dict(datos["pasos"]), list(datos["respuestas"]),
-                       str(datos["aplicaciones"]), dict(datos["grupos"]), trabajo)
+            return cls(str(datos["empezada"]), str(datos["version"]), dict(datos["pasos"]), list(datos["notas"]),
+                       dict(datos["grupos"]), trabajo)
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
     def anotar(self, texto: str) -> None:
-        """Algo que ha contestado la persona o que conviene leer en el resumen."""
-        self.respuestas.append(texto)
+        """Algo que conviene leer en el resumen."""
+        self.notas.append(texto)
         self.guardar()
 
 
@@ -496,12 +458,34 @@ def paso_equipo(prueba: Prueba) -> Veredicto:
         "Disco libre: %.0f GB" % libre, "Version de JARVIS: %s" % _linea_de(["git", "log", "-1", "--format=%h %ad", "--date=short"]),
         # Los que no estan en git, no: su nombre puede ser personal y esto se publica.
         "Ficheros cambiados sin guardar en git:\n%s" % _linea_de(["git", "status", "--short", "--untracked-files=no"]),
-        "Modelos de Ollama: %s" % ", ".join(_modelos_de_ollama() or ["ninguno, o Ollama no esta abierto"]),
         "Tarjeta grafica: %s" % _linea_de(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]),
     ]
     (prueba.trabajo / "00_equipo.log").write_text("\n".join(datos) + "\n", encoding="utf-8")
     decir("   " + "\n   ".join(datos[:6]))
     return OK, datos[0]
+
+
+@contextmanager
+def _ollama_abierto() -> Iterator[None]:
+    """Con Ollama abierto mientras se miran o se descargan sus modelos.
+
+    Si esta cerrado lo abre, sin ventana, y lo cierra al acabar. A proposito: despues
+    tiene que abrirlo JARVIS solo, que es como lo usa quien lo instala.
+    """
+    programa = next((ruta for ruta in (shutil.which("ollama") or "", *OLLAMA) if os.path.isfile(ruta)), None)
+    if programa is None or _modelos_de_ollama() is not None:
+        yield
+        return
+    decir("   Ollama esta cerrado: lo abro yo.")
+    proceso = _lanzar([programa, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL, creationflags=SIN_CONSOLA)
+    try:
+        limite = time.monotonic() + MINUTO
+        while _modelos_de_ollama() is None and proceso.poll() is None and time.monotonic() < limite:
+            time.sleep(1)
+        yield
+    finally:
+        _cortar(proceso)
 
 
 _COMPROBAR_DEPENDENCIAS = (
@@ -515,11 +499,7 @@ _COMPROBAR_DEPENDENCIAS = (
 def _faltan_modelos() -> List[str]:
     instalados = _modelos_de_ollama()
     if instalados is None:
-        preguntar("\n   Ollama no esta abierto. Abrelo, espera unos segundos y pulsa Enter\n"
-                  "   (si no lo tienes instalado, pulsa Enter sin mas): ")
-        instalados = _modelos_de_ollama()
-    if instalados is None:
-        return ["AVISO: Ollama no contesta: sin el, JARVIS solo entiende las ordenes directas"]
+        return ["AVISO: Ollama no esta instalado o no contesta: sin el, JARVIS solo entiende las ordenes directas"]
     # Por nombre completo: "qwen3-vl:8b" tambien es el principio de "qwen3-vl:8b-instruct".
     return ["AVISO: falta el modelo %s de Ollama" % modelo for modelo in MODELOS if modelo not in instalados]
 
@@ -535,18 +515,16 @@ def _lo_que_falta(prueba: Prueba, nombre: str) -> List[str]:
 
 
 def paso_dependencias(prueba: Prueba) -> Veredicto:
-    decir("   Compruebo los paquetes de Python uno a uno...")
-    faltan = _lo_que_falta(prueba, "01_dependencias")
-    if not faltan:
-        return OK, "no falta nada"
-    decir("\n   Falta esto:\n   " + "\n   ".join(faltan))
-    if not confirma("\n   Lo instalo ahora? Puede descargar varios GB y tardar mas de media hora."):
-        return FALLO, "%d cosas sin instalar" % len(faltan)
-    decir("   Instalando. Todo queda escrito en el resultado; aqui solo veras que sigue en marcha.")
-    instalador = str(RAIZ / "docs" / "requirements" / "install_jarvis.py")
-    codigo = ejecutar(prueba, "02_instalacion", python(instalador, "--si"), 180 * MINUTO)
-    decir("   Vuelvo a mirar si falta algo...")
-    faltan = _lo_que_falta(prueba, "02_tras_instalar")  # el instalador acaba bien aunque falte algo prescindible
+    with _ollama_abierto():
+        decir("   Compruebo los paquetes de Python uno a uno...")
+        faltan = _lo_que_falta(prueba, "01_dependencias")
+        if not faltan:
+            return OK, "no falta nada"
+        decir("\n   Falta esto y lo instalo ahora. Si son modelos, son varios GB:\n   " + "\n   ".join(faltan))
+        instalador = str(RAIZ / "docs" / "requirements" / "install_jarvis.py")
+        codigo = ejecutar(prueba, "02_instalacion", python(instalador, "--si"), 180 * MINUTO)
+        decir("   Vuelvo a mirar si falta algo...")
+        faltan = _lo_que_falta(prueba, "02_tras_instalar")  # el instalador acaba bien aunque falte algo prescindible
     if codigo == 0 and not faltan:
         return OK, "instalado todo lo que faltaba"
     return FALLO, "instalador: codigo %s; sigue faltando: %s" % (codigo, "; ".join(faltan) or "nada")
@@ -569,50 +547,126 @@ def paso_permisos(prueba: Prueba) -> Veredicto:
     if not faltan:
         return OK, "todos concedidos"
     decir("   Faltan:\n   " + "\n   ".join(faltan))
-    decir("\n   1. Abre Ajustes del Sistema > Privacidad y seguridad.")
-    decir("   2. En Accesibilidad, Grabacion de pantalla y Microfono, activa Terminal.")
-    decir("   3. macOS solo los aplica al volver a abrir Terminal del todo: la prueba seguira por este mismo paso.")
-    if preguntar("\n   Escribe 'listo' cuando los hayas concedido, o pulsa Enter para seguir sin ellos: ").lower() == "listo":
-        raise SystemExit("Muy bien: sal de Terminal con Cmd+Q (cerrar la ventana no basta), vuelve a abrir\n"
-                         "prueba_global.command y di que si a continuar.")
+    decir("\n   Sigo sin ellos: lo que los necesite saldra mal. Se conceden una sola vez, en Ajustes del Sistema >\n"
+          "   Privacidad y seguridad, activando Terminal, y valen al volver a abrirlo.")
     return FALLO, "; ".join(faltan)
 
 
-def _ordenes() -> List[Tuple[str, bool, str]]:
-    """Frase, si hay que contestar que si, y lo que deberia pasar."""
+# Los titulos solo se miran para saber que se ha abierto: no se guardan en ningun sitio.
+_VER_VENTANAS = (
+    "import json\n"
+    "from src.desktop.monitor_topology import get_current_topology, resolve_monitor_reference\n"
+    "from src.desktop.platform_contract import get_desktop_platform\n"
+    "e = get_desktop_platform()\n"
+    "r = resolve_monitor_reference('pantalla 2', get_current_topology(e))\n"
+    "dos = r.display.display_id if r.resolved else None\n"
+    "v = [[w.title + ' | ' + w.app_identity, dos is not None and w.display_id == dos] for w in e.list_windows().unwrap()]\n"
+    "print('VENTANAS ' + json.dumps({'hay_dos': dos is not None, 'ventanas': v}))"
+)
+# Por el nombre del programa: "notepad++" es otro.
+EDITOR, CALCULADORA = r"\bnotepad\.exe|textedit", r"calculadora|calculator|\bcalc\.exe"
+# Lo que puede tardar una pagina en ponerle titulo a su ventana.
+ESPERA_DE_VENTANAS = 30.0
+_NO_CONTESTA = re.compile(r"no entendi|todavia no|no responde|\berror\b")
+_HORA = re.compile(r"\b(\d{1,2})(?::|\.| y | horas y )(\d{2})\b")
+
+Escritorio = Dict[str, Any]
+
+
+def _mirar_ventanas() -> Escritorio:
+    """Las ventanas abiertas (titulo y programa, y si estan en la pantalla 2) y si hay una pantalla 2."""
+    codigo, texto = _contesta(python("-c", _VER_VENTANAS), MINUTO)
+    for linea in texto.splitlines():
+        if linea.startswith("VENTANAS "):
+            visto = json.loads(linea[len("VENTANAS "):])
+            return {**visto, "ventanas": [(_llano(nombre), en_la_dos) for nombre, en_la_dos in visto["ventanas"]]}
+    decir("   (No he podido mirar las ventanas: codigo %s)" % codigo)
+    return {"hay_dos": False, "ventanas": []}
+
+
+def _cuantas(escritorio: Escritorio, cual: str, solo_en_la_dos: bool = False) -> int:
+    """Cuantas ventanas abiertas son de ``cual``."""
+    return sum(1 for nombre, en_la_dos in escritorio["ventanas"]
+               if re.search(cual, nombre) and (en_la_dos or not solo_en_la_dos))
+
+
+def _dice_la_hora(dicho: str) -> bool:
+    """Si la frase lleva la hora que es ("10:35", "10 y 35"), de 12 o de 24, con dos minutos de margen."""
+    ahora = time.localtime()
+    minutos = ahora.tm_hour * 60 + ahora.tm_min
+    return any(abs((int(hora) * 60 + int(minuto) - minutos + 360) % 720 - 360) <= 2 for hora, minuto in _HORA.findall(dicho))
+
+
+def _en_la_pantalla_2(dicho: str, _antes: Escritorio, ahora: Escritorio) -> bool:
+    if ahora["hay_dos"]:
+        return _cuantas(ahora, CALCULADORA, solo_en_la_dos=True) > 0
+    return re.search(r"\bno\b", dicho) is not None
+
+
+@dataclass(frozen=True)
+class Orden:
+    """Una orden y como se sabe, sin nadie mirando, si ha hecho lo que debia.
+
+    ``cumple`` recibe lo que ha contestado JARVIS y las ventanas de antes y de despues.
+    Si ``programa`` ya estaba abierto al empezar, la orden no se da: puede ser trabajo tuyo.
+    """
+
+    frase: str
+    deberia: str
+    cumple: Callable[[str, Escritorio, Escritorio], bool]
+    contestar: bool = False  # hay que decirle que si
+    programa: str = ""
+
+
+def _ordenes() -> List[Orden]:
     editor = "TextEdit" if ES_MAC else "el bloc de notas"
     return [
-        ("que puedes hacer", False, "Dice en voz alta lo que sabe hacer, sin cortarse."),
-        ("abre " + editor, False, "Se abre UNA ventana de %s." % editor),
-        ("abre " + editor, False, "No abre otra: dice que ya esta abierto."),
-        ("cierra " + editor, True, "Pregunta si lo cierra, yo contesto que si, y se cierra."),
-        ("abre youtube", False, "Se abre YouTube en tu navegador, en UNA sola pestana."),
-        ("abre el zampabollos galactico", False, "Dice que no lo encuentra o pregunta. No abre nada."),
-        ("abre la calculadora en la pantalla 2", False,
-         "Con dos pantallas, la calculadora sale en la segunda. Con una, dice que no hay pantalla 2."),
-        ("cierra la calculadora", True, "Pregunta, contesto que si, y se cierra (si estaba abierta)."),
-        ("cuentame un chiste corto", False, "Contesta algo con sentido: esto lo piensa el modelo."),
-        ("que hora es", False, "Dice la hora que es de verdad."),
-        ("busca gatos en internet", False, "Se abre la busqueda en Google, en UNA sola pestana."),
-        ("cambia la voz a dora", False, "La voz cambia a una de mujer en espanol."),
-        ("que aplicaciones uso mas", False, "Contesta con una frase sobre tu perfil de uso."),
+        Orden("que puedes hacer", "dice lo que sabe hacer", lambda dicho, _antes, _ahora: "abrir" in dicho),
+        Orden("abre " + editor, "se abre una ventana",
+              lambda _dicho, antes, ahora: _cuantas(ahora, EDITOR) == _cuantas(antes, EDITOR) + 1, programa=EDITOR),
+        Orden("abre " + editor, "no abre otra: ya estaba",
+              lambda _dicho, antes, ahora: 1 <= _cuantas(ahora, EDITOR) == _cuantas(antes, EDITOR), programa=EDITOR),
+        Orden("cierra " + editor, "pregunta, digo que si y se cierra",
+              lambda _dicho, _antes, ahora: _cuantas(ahora, EDITOR) == 0, contestar=True, programa=EDITOR),
+        Orden("abre la calculadora en la pantalla 2", "sale en la segunda pantalla; si no la hay, lo dice",
+              _en_la_pantalla_2, programa=CALCULADORA),
+        Orden("cierra la calculadora", "pregunta, digo que si y se cierra",
+              lambda _dicho, _antes, ahora: _cuantas(ahora, CALCULADORA) == 0, contestar=True, programa=CALCULADORA),
+        Orden("abre el zampabollos galactico", "dice que no lo encuentra o pregunta",
+              lambda dicho, _antes, _ahora: re.search(r"\bno\b|\?", dicho) is not None),
+        Orden("cuentame un chiste corto", "contesta el modelo, con una frase",
+              lambda dicho, _antes, _ahora: len(dicho.split()) >= 5 and not _NO_CONTESTA.search(dicho)),
+        Orden("que hora es", "dice la hora que es", lambda dicho, _antes, _ahora: _dice_la_hora(dicho)),
+        Orden("cambia la voz a dora", "la voz elegida es la de Dora",
+              lambda _dicho, _antes, _ahora: VOZ_ELEGIDA.is_file() and b"dora" in VOZ_ELEGIDA.read_bytes()),
+        Orden("que aplicaciones uso mas", "dice como va el perfil de uso",
+              lambda dicho, _antes, _ahora: "primer plano" in dicho),
+        Orden("abre youtube", "se abre YouTube en el navegador",
+              lambda _dicho, _antes, ahora: _cuantas(ahora, "youtube") > 0),
+        Orden("busca gatos en internet", "se abre la busqueda en el navegador",
+              lambda _dicho, _antes, ahora: _cuantas(ahora, "gatos") > 0),
     ]
 
 
-def _una_orden(prueba: Prueba, jarvis: Any, frase: str, contestar: bool, esperado: str) -> bool:
-    decir("\n   ORDEN:     %s\n   DEBERIA:   %s" % (frase, esperado))
-    respuesta = jarvis.ordenar(frase)
-    decir("   CONTESTA:  %s" % respuesta)
-    pregunta = "?" in respuesta if contestar else respuesta.rstrip().endswith("?")
+def _una_orden(prueba: Prueba, jarvis: Any, orden: Orden, antes: Escritorio) -> Tuple[bool, Escritorio]:
+    """Da la orden y mira si se ha hecho. Devuelve si ha ido bien y como ha quedado el escritorio."""
+    decir("\n   ORDEN:     %s\n   DEBERIA:   %s" % (orden.frase, orden.deberia))
+    respuesta = jarvis.ordenar(orden.frase)
+    pregunta = "?" in respuesta if orden.contestar else respuesta.rstrip().endswith("?")
     if pregunta:
         # Sin contestarla, la orden siguiente se tomaria por su respuesta.
-        contestacion = "si" if contestar else "no"
+        contestacion = "si" if orden.contestar else "no"
         respuesta += " [%s] -> %s" % (contestacion, jarvis.ordenar(contestacion))
-        decir("   LE DIGO QUE %s: %s" % (contestacion.upper(), respuesta.rsplit(" -> ", 1)[1]))
-    opinion = preguntar("   Ha pasado eso? Enter = si. Si no, escribe que ha pasado: ")
-    bien = es_si(opinion)
-    prueba.anotar("[%s] orden '%s' -> '%s'%s" % (OK if bien else FALLO, frase, respuesta, "" if bien else " | " + opinion))
-    return bien
+    limite = time.monotonic() + ESPERA_DE_VENTANAS
+    ahora = _mirar_ventanas()
+    while not orden.cumple(_llano(respuesta), antes, ahora) and time.monotonic() < limite:
+        time.sleep(1)
+        ahora = _mirar_ventanas()
+    bien = orden.cumple(_llano(respuesta), antes, ahora)
+    decir("   CONTESTA:  %s\n   HA PASADO: %s" % (respuesta, "si" if bien else "NO"))
+    prueba.anotar("[%s] orden '%s' -> '%s'%s" % (
+        OK if bien else FALLO, orden.frase, respuesta, "" if bien else " | NO HA PASADO: " + orden.deberia))
+    return bien, ahora
 
 
 def _arrancar_jarvis(prueba: Prueba) -> Any:
@@ -621,10 +675,13 @@ def _arrancar_jarvis(prueba: Prueba) -> Any:
 
     decir("   Arranco JARVIS. La primera vez puede tardar varios minutos...")
     try:
-        return JarvisPorTeclado(espera_arranque=10 * MINUTO)
+        jarvis = JarvisPorTeclado(espera_arranque=10 * MINUTO)
     except (AssertionError, OSError) as exc:
         prueba.anotar("[%s] JARVIS no arranca: %s" % (FALLO, exc))
         return None
+    prueba.anotar("[%s] al arrancar JARVIS, Ollama esta abierto sin que lo abra nadie" % (
+        FALLO if _modelos_de_ollama() is None else OK))
+    return jarvis
 
 
 def paso_ordenes(prueba: Prueba) -> Veredicto:
@@ -639,78 +696,39 @@ def paso_ordenes(prueba: Prueba) -> Veredicto:
 
 
 def _dar_ordenes(prueba: Prueba) -> Veredicto:
-    malas, dicho = 0, []
-    jarvis = _arrancar_jarvis(prueba)
-    for frase, contestar, esperado in _ordenes():
-        if jarvis is None:
-            malas = len(_ordenes())
-            break
+    ordenes, malas, dicho = _ordenes(), 0, []
+    jarvis, visto = _arrancar_jarvis(prueba), _mirar_ventanas()
+    if jarvis is None:
+        return FALLO, "JARVIS no arranca: %d ordenes sin dar" % len(ordenes)
+    tuyos = {orden.programa for orden in ordenes if orden.programa and _cuantas(visto, orden.programa)}
+    for orden in ordenes:
+        if orden.programa in tuyos:
+            prueba.anotar("[%s] orden '%s': ya lo tenias abierto y no lo toco" % (SALTADO, orden.frase))
+            continue
         try:
-            malas += 0 if _una_orden(prueba, jarvis, frase, contestar, esperado) else 1
+            bien, visto = _una_orden(prueba, jarvis, orden, visto)
+            malas += 0 if bien else 1
         except (AssertionError, OSError) as exc:
             malas += 1
             decir("   No ha contestado: lo anoto, lo vuelvo a arrancar y sigo con la siguiente.")
-            prueba.anotar("[%s] orden '%s': %s" % (FALLO, frase, exc))
+            prueba.anotar("[%s] orden '%s': %s" % (FALLO, orden.frase, exc))
             dicho += jarvis.salida
             jarvis.liberar()
-            jarvis = _arrancar_jarvis(prueba)
-        finally:
-            (prueba.trabajo / "04_ordenes.log").write_text(
-                "\n".join(dicho + (jarvis.salida if jarvis else [])), encoding="utf-8", errors="replace")
-    if jarvis is not None:
-        jarvis.liberar()
-    return (FALLO if malas else OK), "%d de %d ordenes mal" % (malas, len(_ordenes()))
-
-
-def _escuchar_a_jarvis(proceso: subprocess.Popen, lineas: List[str], acabado: threading.Event) -> None:
-    """Guarda lo que dice JARVIS y ensena la conversacion."""
-    assert proceso.stdout is not None
-    for linea in proceso.stdout:
-        lineas.append(linea.rstrip())
-        if "TU DIJISTE" in linea or "JARVIS: " in linea or "listo" in linea:
-            decir("      " + linea.rstrip())
-    if not acabado.is_set():
-        decir("      JARVIS se ha cerrado solo. Pulsa Enter para seguir.")
+            jarvis, visto = _arrancar_jarvis(prueba), _mirar_ventanas()
+        (prueba.trabajo / "04_ordenes.log").write_text(
+            "\n".join(dicho + (jarvis.salida if jarvis else [])), encoding="utf-8", errors="replace")
+        if jarvis is None:
+            return FALLO, "JARVIS se ha caido con '%s' y no vuelve a arrancar" % orden.frase
+    jarvis.liberar()
+    return (FALLO if malas else OK), "%d de %d ordenes mal" % (malas, len(ordenes))
 
 
 def paso_voz(prueba: Prueba) -> Veredicto:
-    decir("   Cuando salga 'Te escucho', di estas frases, esperando a que conteste cada vez:")
-    for numero, frase in enumerate(("que puedes hacer", "abre la calculadora", "cierra la calculadora", "si"), 1):
-        decir("      %d. \"%s\"" % (numero, frase))
-    decir("   Despues quedate callado diez segundos y pulsa Enter.")
-    decir("   Lo que JARVIS oiga mientras tanto queda escrito en el resultado.\n")
-    lineas: List[str] = []
-    acabado = threading.Event()
-    proceso = _lanzar(python("-u", "main.py", "--sin-inventario"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                      stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=_entorno())
-    threading.Thread(target=_escuchar_a_jarvis, args=(proceso, lineas, acabado), daemon=True).start()
-    try:
-        preguntar("")
-    finally:
-        acabado.set()
-        _cortar(proceso)
-        (prueba.trabajo / "05_voz.log").write_text("\n".join(lineas), encoding="utf-8", errors="replace")
-    preguntas = (
-        ("Ha escrito bien lo que has dicho?", "transcripcion"), ("Has oido su voz?", "voz"),
-        ("Se ha abierto y cerrado la calculadora?", "acciones"), ("Se ha quedado quieto mientras callabas?", "silencio"),
-    )
-    malas = []
-    for texto, nombre in preguntas:
-        opinion = preguntar("   %s Enter = si. Si no, escribe que ha pasado: " % texto)
-        bien = es_si(opinion)
-        prueba.anotar("[%s] por voz, %s%s" % (OK if bien else FALLO, nombre, "" if bien else ": " + opinion))
-        malas += [] if bien else [nombre]
-    return (FALLO if malas else OK), "mal: " + ", ".join(malas) if malas else "bien"
-
-
-def paso_programas(prueba: Prueba) -> Veredicto:
-    decir("   Escribe programas tuyos que quieras que JARVIS sepa abrir, como se los dirias,")
-    decir("   separados por punto y coma. Se abren y se cierran solos mas adelante.")
-    decir("   Que no tengan nada sin guardar. Ejemplo: paint; spotify; visual studio code")
-    dichos = preguntar("   Programas (Enter = solo la calculadora): ")
-    prueba.aplicaciones = dichos if dichos not in ("", NADIE) else "calculadora"
-    prueba.guardar()
-    return OK, prueba.aplicaciones
+    """JARVIS se oye a si mismo: ni microfono, ni altavoces, ni nadie que lo escuche."""
+    codigo = ejecutar(prueba, "05_voz", python("scripts/probar_voz.py"), 20 * MINUTO)
+    salida = (prueba.trabajo / "05_voz.log").read_text(encoding="utf-8", errors="replace")
+    resumen = [linea.partition(": ")[2] for linea in salida.splitlines() if linea.startswith("RESUMEN: ")]
+    return (OK if codigo == 0 else FALLO), resumen[-1] if resumen else "no ha terminado (codigo %s)" % codigo
 
 
 def paso_sin_ventanas(prueba: Prueba) -> Veredicto:
@@ -725,7 +743,7 @@ def paso_sin_ventanas(prueba: Prueba) -> Veredicto:
 
 def paso_con_ventanas(prueba: Prueba) -> Veredicto:
     return _pasar_grupos(prueba, grupos_con_ventanas(), LIMITE_VENTANAS, **DE_VERDAD,
-                         JARVIS_APLICACIONES_ACEPTACION=prueba.aplicaciones or "calculadora")
+                         JARVIS_APLICACIONES_ACEPTACION="calculadora")
 
 
 def _ordenes_de_macos() -> Iterator[Tuple[str, List[str]]]:
@@ -769,43 +787,39 @@ def paso_automejora(prueba: Prueba) -> Veredicto:
 
 @dataclass(frozen=True)
 class Paso:
-    """Un paso: que hace, que tiene que hacer la persona y cuanto tarda."""
+    """Un paso: que hace y cuanto tarda."""
 
     clave: str
     nombre: str
     que_hace: str
-    que_haces: str
     tarda: str
     funcion: Callable[[Prueba], Veredicto]
-    atendido: bool = True
 
 
 def pasos() -> List[Paso]:
-    nada = "Nada."
     todos = [
-        Paso("equipo", "Este ordenador", "Apunta el sistema, la version y los modelos que hay.", nada, "unos segundos", paso_equipo),
-        Paso("dependencias", "Lo que JARVIS necesita", "Comprueba los paquetes de Python y los modelos de Ollama.",
-             "Si falta algo, decir si lo instalo.", "2 minutos; si hay que instalar, bastante mas", paso_dependencias),
-        Paso("ordenes", "Ordenes escritas", "Arranca JARVIS y le escribe trece ordenes, una a una.",
-             "Mirar la pantalla y decir si ha pasado lo que pone en DEBERIA. Antes, cierra %s y la calculadora." % (
-                 "TextEdit" if ES_MAC else "el Bloc de notas"), "unos 9 minutos", paso_ordenes),
-        Paso("voz", "Ordenes habladas", "Arranca JARVIS con el microfono.",
-             "Decir cuatro frases y contestar cuatro preguntas. Necesitas microfono y altavoces.", "unos 4 minutos", paso_voz),
-        Paso("programas", "Tus programas", "Te pide que programas quieres que pruebe a abrir y cerrar.", "Escribir sus nombres.",
-             "un momento", paso_programas),
-        Paso("sin_ventanas", "Pruebas que no abren nada", "Pasa todas las pruebas de codigo, carpeta a carpeta.", nada,
-             "de 10 a 40 minutos", paso_sin_ventanas, atendido=False),
+        Paso("equipo", "Este ordenador", "Apunta el sistema y la version.", "unos segundos", paso_equipo),
+        Paso("dependencias", "Lo que JARVIS necesita",
+             "Comprueba los paquetes de Python, Ollama y sus modelos, e instala lo que falte.",
+             "2 minutos; si hay que instalar, bastante mas", paso_dependencias),
+        Paso("sin_ventanas", "Pruebas que no abren nada", "Pasa todas las pruebas de codigo, carpeta a carpeta.",
+             "de 10 a 40 minutos", paso_sin_ventanas),
         Paso("con_ventanas", "Pruebas con ventanas de verdad",
-             "Abre, mueve, calibra y cierra ventanas de prueba, el Bloc de notas, la calculadora y tus programas.",
-             "NO TOCAR el raton ni el teclado.", "de 30 a 90 minutos", paso_con_ventanas, atendido=False),
-        Paso("medidas", "Medidas y diagnostico", "Mide el planificador y mira que hay en la carpeta del proyecto.", nada,
-             "unos 5 minutos", paso_medidas, atendido=False),
-        Paso("automejora", "Automejora", "Mira si 'jarvis mejorate' esta configurado. No envia nada.", nada, "un momento",
-             paso_automejora, atendido=False),
+             "Abre, mueve, calibra y cierra ventanas de prueba, el Bloc de notas y la calculadora.",
+             "de 30 a 90 minutos", paso_con_ventanas),
+        # Despues de las anteriores: dos ordenes dejan abierto el navegador, y alguna prueba lo necesita cerrado.
+        Paso("ordenes", "Ordenes escritas", "Arranca JARVIS, le escribe trece ordenes y mira si las ha hecho.",
+             "unos 9 minutos", paso_ordenes),
+        Paso("voz", "La voz y el oido", "JARVIS dice unas frases y se escucha a si mismo, sin altavoces ni microfono.",
+             "unos 3 minutos", paso_voz),
+        Paso("medidas", "Medidas y diagnostico", "Mide el planificador y mira que hay en la carpeta del proyecto.",
+             "unos 5 minutos", paso_medidas),
+        Paso("automejora", "Automejora", "Mira si 'jarvis mejorate' esta configurado. No envia nada.", "un momento",
+             paso_automejora),
     ]
     if ES_MAC:
         todos.insert(2, Paso("permisos", "Permisos de macOS", "Comprueba que Terminal puede manejar ventanas, ver la pantalla y oir.",
-                             "Conceder los que falten, siguiendo lo que salga en pantalla.", "3 minutos", paso_permisos))
+                             "unos segundos", paso_permisos))
     return todos
 
 
@@ -843,7 +857,7 @@ def _resumen(prueba: Prueba) -> str:
     for paso in pasos():
         hecho = prueba.pasos.get(paso.clave, {"estado": "SIN HACER", "detalle": "", "segundos": 0})
         lineas.append("%-10s %-32s %6.0f s  %s" % (hecho["estado"], paso.nombre, hecho["segundos"], hecho["detalle"]))
-    return "\n".join(lineas + ["", "LO QUE HAS CONTESTADO"] + (prueba.respuestas or ["(nada)"]))
+    return "\n".join(lineas + ["", "LO QUE HA IDO PASANDO"] + (prueba.notas or ["(nada)"]))
 
 
 def componer(prueba: Prueba) -> Iterator[str]:
@@ -911,28 +925,59 @@ def escribir_partes(trozos: Iterator[str], carpeta: Path = CARPETA, limite: int 
 
 def _git(*argumentos: str) -> Tuple[Optional[int], str]:
     """Codigo y salida de git; None si no esta o no contesta."""
-    return _contesta(["git", *argumentos], 300)
+    return _contesta(["git", *argumentos], 15 * MINUTO)
+
+
+def _version() -> str:
+    """El codigo que hay ahora: cambia al bajar otra version, pero no al guardar un resultado."""
+    return _git("rev-parse", "HEAD:src", "HEAD:tests", "HEAD:scripts", "HEAD:main.py")[1]
+
+
+def _traer_lo_nuevo() -> bool:
+    """Lo ultimo que haya en GitHub. Si estorban cambios de este equipo, los guarda aparte (``git stash``)."""
+    if _git("fetch")[0] != 0 or _git("rev-parse", "@{u}")[0] != 0:
+        return False
+    if _git("rev-parse", "--verify", "MERGE_HEAD")[0] == 0:
+        return False  # hay una mezcla tuya a medias: no se toca
+    if _git("merge", "--no-edit", "@{u}")[0] == 0:
+        return True
+    _git("merge", "--abort")
+    if _git("diff", "--quiet", "HEAD")[0] == 0:
+        return False  # no hay cambios sin guardar: no es por eso
+    _git("stash")
+    decir("   Habia cambios sin guardar que estorbaban: estan aparte, en git stash. No se han perdido.")
+    if _git("merge", "--no-edit", "@{u}")[0] == 0:
+        return True
+    _git("merge", "--abort")
+    return False
+
+
+def _actualizar() -> None:
+    """Baja la ultima version de JARVIS y, si el codigo ha cambiado, sigue con el nuevo."""
+    antes = _version()
+    decir(" Miro si hay una version mas nueva...")
+    if not _traer_lo_nuevo():
+        decir(" No he podido mirarlo: sigo con la que hay.")
+    if _version() != antes:
+        decir(" La hay, y ya esta bajada.")
+        sys.exit(subprocess.call([sys.executable, str(Path(__file__).resolve())]))
 
 
 def subir() -> bool:
-    """Sube solo el resultado de este sistema, con un commit propio y sin forzar nada. False si no se ha podido."""
-    preparados, motivo = _git("diff", "--cached", "--quiet")
-    if preparados != 0:
-        decir("   Tienes cambios preparados en git y no los quiero mezclar con esto." if preparados == 1
-              else "   git no funciona en esta carpeta: %s" % motivo)
-        return False
-    # Datos personales que se subieron hace tiempo: salen del repositorio y se quedan en este equipo.
-    _git("rm", "--cached", "--quiet", "--ignore-unmatch", "--", *PERSONALES)
-    # Con -A: si una pasada anterior subio mas partes, las que sobran tambien se quitan. Y nunca la carpeta
-    # entera: el repositorio es publico y solo estos ficheros llevan tapado lo personal.
-    ordenes = (("add", "-A", "--", "%s/%s" % (CARPETA.name, RESULTADOS)),
-               ("commit", "-m", "resultado de la prueba global (%s)" % sys.platform), ("push",))
-    for orden in ordenes:
-        codigo, dicho = _git(*orden)
-        if codigo != 0:
-            decir("   git %s ha fallado:\n%s" % (orden[0], dicho))
-            return False
-    return True
+    """Sube solo el resultado de este sistema, con un commit propio y sin forzar nada. Dice si ha llegado a GitHub."""
+    # Nunca la carpeta entera: el repositorio es publico y solo estos ficheros llevan tapado lo personal.
+    solo_esto = "%s/%s" % (CARPETA.name, RESULTADOS)
+    # Con -A: si una pasada anterior subio mas partes, las que sobran tambien se quitan.
+    _git("add", "-A", "--", solo_esto)
+    # Por su nombre: si hay otras cosas preparadas en git, se quedan como estaban.
+    dicho = _git("commit", "-m", "resultado de la prueba global (%s)" % SISTEMA, "--", solo_esto)[1]
+    for _ in range(3):
+        dicho = _git("push")[1] or dicho
+        if _git("diff", "--quiet", "@{u}", "--", solo_esto)[0] == 0:
+            return True
+        _traer_lo_nuevo()
+    decir("   git dice: %s" % dicho)
+    return False
 
 
 def _escribir_resultado(prueba: Prueba) -> List[Path]:
@@ -950,28 +995,14 @@ def _escribir_resultado(prueba: Prueba) -> List[Path]:
 
 def _final(prueba: Prueba) -> None:
     partes = _escribir_resultado(prueba)
-    if not partes:
-        decir(" No se ha perdido nada: cierra lo que tenga abierto ese fichero, vuelve a abrir la prueba y di que si a continuar.")
-        return
     titulo("HEMOS TERMINADO")
     decir(_resumen(prueba))
-    decir("\n El resultado esta en la carpeta resultado_prueba_global:")
-    for parte in partes:
-        decir("   %s (%.1f MB)" % (parte.name, parte.stat().st_size / 1e6))
-    decir("\n He quitado tu nombre, tu carpeta, los correos y los titulos de tus ventanas, pero el repositorio es publico:")
-    decir(" si quieres, abre el fichero y miralo antes de subirlo.")
-    shutil.rmtree(prueba.trabajo, ignore_errors=True)  # todo lo suyo esta ya en el resultado
-    _ofrecer_subirlo()
-
-
-def _ofrecer_subirlo() -> None:
-    if confirma("\n Lo subo ahora a GitHub?", por_defecto=False) and subir():
-        decir(" Subido. Ya puedes decirle a Claude que mire el resultado de la prueba global.")
+    if not partes or not subir():
+        decir("\n No he podido subir el resultado. No se ha perdido nada: vuelve a abrir este mismo fichero y solo\n"
+              " intentara subirlo otra vez.")
         return
-    decir("\n Para subirlo mas tarde, vuelve a abrir la prueba y no la empieces de cero. O tu, desde la carpeta de JARVIS:")
-    decir("   git add -A \"%s/%s\"" % (CARPETA.name, RESULTADOS))
-    decir("   git commit -m \"resultado de la prueba global\" -- resultado_prueba_global")
-    decir("   git pull\n   git push")
+    shutil.rmtree(prueba.trabajo, ignore_errors=True)  # todo lo suyo esta ya en el resultado
+    decir("\n RESULTADO SUBIDO A GITHUB. Ya puedes cerrar esta ventana.")
 
 
 # ============================================================================
@@ -1008,44 +1039,22 @@ def hacer(prueba: Prueba, paso: Paso) -> None:
     decir("\n   [%s] %s" % (estado, detalle))
 
 
-def _presentar(numero: int, total: int, paso: Paso) -> bool:
-    """Explica el paso y, si necesita a la persona, espera a que este lista. False si lo salta."""
-    titulo("PASO %d DE %d: %s" % (numero, total, paso.nombre.upper()))
-    decir(" QUE HACE:       %s\n QUE HACES TU:   %s\n TARDA:          %s\n" % (paso.que_hace, paso.que_haces, paso.tarda))
-    if not paso.atendido:
-        return True
-    return preguntar(" Enter para empezar (o escribe 'saltar'): ").lower() != "saltar"
-
-
-def _a_solas() -> None:
-    titulo("A PARTIR DE AQUI NO TE NECESITO")
-    decir(" Lo que queda se hace solo, de una a dos horas. Antes de irte:")
-    decir("   - Guarda tu trabajo y cierra el navegador entero, %s, la calculadora y los programas que has escrito." % (
-        "TextEdit" if ES_MAC else "el Bloc de notas"))
-    decir("   - No bloquees la pantalla ni toques el raton o el teclado: se abriran y cerraran ventanas.")
-    decir("   - Deja el ordenador enchufado.")
-    preguntar("\n Pulsa Enter y dejalo trabajar. ")
-
-
-def _empezar_o_seguir(seguir: bool) -> Optional[Prueba]:
-    """La prueba que estaba a medias o una nueva; None si se prefiere no borrar el resultado que ya hay."""
-    a_medias = Prueba.recuperar()
-    if a_medias is not None and (
-            seguir or confirma(" Hay una prueba a medias con %d pasos hechos. La continuo?" % len(a_medias.pasos))):
+def _empezar_o_seguir() -> Prueba:
+    """La prueba que se quedo a medias, si es de este mismo codigo; si no, una nueva."""
+    a_medias, version = Prueba.recuperar(), _version()
+    if a_medias is not None and a_medias.version == version:
+        decir(" Sigo la prueba que se quedo a medias: %d pasos hechos." % len(a_medias.pasos))
         return a_medias
-    if any(CARPETA.glob(RESULTADOS)) and not confirma(
-            " Ya hay un resultado en resultado_prueba_global. Empiezo de cero y lo borro?", por_defecto=False):
-        return None
     shutil.rmtree(TRABAJO, ignore_errors=True)  # solo la carpeta de trabajo de esta prueba
-    prueba = Prueba(empezada=time.strftime("%Y-%m-%d %H:%M"))
+    prueba = Prueba(empezada=time.strftime("%Y-%m-%d %H:%M"), version=version)
     prueba.guardar()
     return prueba
 
 
-def _con_el_python_del_proyecto(*argumentos: str) -> None:
+def _con_el_python_del_proyecto() -> None:
     """Si hay entorno virtual y no se esta usando, se relanza con el: es donde estan los paquetes."""
     if sys.prefix == sys.base_prefix and _interprete() != sys.executable:
-        sys.exit(subprocess.call([_interprete(), str(Path(__file__).resolve()), *argumentos]))
+        sys.exit(subprocess.call([_interprete(), str(Path(__file__).resolve())]))
 
 
 def tapar(carpeta: Path) -> None:
@@ -1064,37 +1073,29 @@ def main() -> int:
     if sys.argv[1:2] == ["--tapar"]:
         tapar(Path(sys.argv[2]))
         return 0
-    _con_el_python_del_proyecto(*sys.argv[1:])
+    _con_el_python_del_proyecto()
     colgar = getattr(signal, "SIGHUP", None)
     if colgar is not None:
         signal.signal(colgar, _al_cerrar_la_ventana)
     sys.path.insert(0, str(RAIZ))
     os.chdir(RAIZ)
     titulo("PRUEBA GLOBAL DE JARVIS")
-    decir(" Se hace una sola vez. Primero te necesito unos 15 minutos; despues trabaja sola.\n"
-          " En cada paso te digo que hace y que tienes que hacer tu. Si algo falla, lo apunto y sigo.\n"
-          " Si cierras la ventana, al volver a abrirla sigue por donde iba.\n")
-    prueba = _empezar_o_seguir("--seguir" in sys.argv)
-    if prueba is None:
-        decir(" De acuerdo: no toco nada. El resultado que ya tienes sigue en resultado_prueba_global.")
-        _ofrecer_subirlo()
-        return 0
+    decir(" No tienes que hacer nada. Tarda de una a dos horas y al acabar sube el resultado a GitHub.\n"
+          " Mientras tanto no uses el ordenador ni bloquees la pantalla: se abriran y cerraran ventanas solas.\n"
+          " Si cierras esta ventana, al volver a abrirla sigue por donde iba.\n")
+    _actualizar()
+    prueba = _empezar_o_seguir()
     _mantener_despierto()
-    todos, solo = pasos(), False
+    todos = pasos()
     for numero, paso in enumerate(todos, 1):
         if paso.clave in prueba.pasos:
             continue
-        if not paso.atendido and not solo:
-            solo = True
-            _a_solas()
-        if _presentar(numero, len(todos), paso):
-            hacer(prueba, paso)
-        else:
-            prueba.pasos[paso.clave] = {"estado": SALTADO, "detalle": "lo has saltado tu", "segundos": 0}
-            prueba.guardar()
-        _escribir_resultado(prueba)  # si se corta, ya hay un resultado que subir
+        titulo("PASO %d DE %d: %s" % (numero, len(todos), paso.nombre.upper()))
+        decir(" %s Tarda %s.\n" % (paso.que_hace, paso.tarda))
+        hacer(prueba, paso)
+        _escribir_resultado(prueba)  # si se corta, ya hay un resultado que mirar
         if paso.clave == "dependencias":
-            _con_el_python_del_proyecto("--seguir")  # el instalador puede acabar de crear el entorno
+            _con_el_python_del_proyecto()  # el instalador puede acabar de crear el entorno
     _final(prueba)
     return 0
 

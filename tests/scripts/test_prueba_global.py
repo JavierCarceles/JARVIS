@@ -1,7 +1,7 @@
 # -*- coding: ascii -*-
 """
-La prueba global guiada (``scripts/prueba_global.py``): no se para con un fallo, se puede
-continuar, no ensena datos personales y su resultado cabe en GitHub por muy largo que sea.
+La prueba global (``scripts/prueba_global.py``): no pregunta nada, no se para con un fallo,
+se puede continuar, no ensena datos personales y su resultado cabe en GitHub y se sube solo.
 
 No lanza JARVIS ni pytest: los pasos son dobles. Solo se abren dos Python pequenos para
 comprobar que la salida se guarda y que un programa colgado se corta.
@@ -10,7 +10,6 @@ comprobar que la salida se guarda y que un programa colgado se corta.
 from __future__ import annotations
 
 import importlib.util
-import io
 import signal
 import sys
 import time
@@ -42,7 +41,7 @@ def prueba(tmp_path) -> Any:
 
 
 def _paso(funcion: Any, clave: str = "x") -> Any:
-    return pg.Paso(clave, "Nombre", "hace", "haces", "tarda", funcion)
+    return pg.Paso(clave, "Nombre", "hace", "tarda", funcion)
 
 
 # ---------------------------------------------------------------------------
@@ -71,17 +70,33 @@ def test_ctrl_c_salta_solo_ese_paso(prueba):
 
 
 def test_lo_hecho_se_recupera_al_volver_a_abrirla(prueba):
-    prueba.aplicaciones = "paint"
+    prueba.version = "codigo de hoy"
     pg.hacer(prueba, _paso(lambda _prueba: (pg.OK, "bien")))
-    prueba.anotar("[OK] por voz, voz")
+    prueba.anotar("[OK] orden 'que hora es'")
 
     otra = pg.Prueba.recuperar(prueba.trabajo)
 
     assert otra is not None
-    assert (otra.pasos, otra.respuestas, otra.aplicaciones) == (prueba.pasos, ["[OK] por voz, voz"], "paint")
+    assert (otra.pasos, otra.notas, otra.version) == (prueba.pasos, ["[OK] orden 'que hora es'"], "codigo de hoy")
     prueba.fichero.write_text("{ a medias", encoding="utf-8")
     assert pg.Prueba.recuperar(prueba.trabajo) is None
     assert pg.Prueba.recuperar(prueba.trabajo / "no_existe") is None
+
+
+@pytest.mark.parametrize("version, sigue", [("la de ahora", True), ("la de ayer", False)])
+def test_solo_sigue_lo_que_quedo_a_medias_con_el_mismo_codigo(prueba, monkeypatch, version, sigue):
+    prueba.version = version
+    pg.hacer(prueba, _paso(lambda _prueba: (pg.OK, "bien")))
+    monkeypatch.setattr(pg, "TRABAJO", prueba.trabajo)
+    monkeypatch.setattr(pg, "_version", lambda: "la de ahora")
+    monkeypatch.setattr(pg.Prueba, "recuperar", classmethod(lambda _cls: prueba))
+    # Sin guardar: esto lo pasa la propia prueba global, y su estado de verdad esta en su carpeta.
+    monkeypatch.setattr(pg.Prueba, "guardar", lambda _prueba: None)
+
+    seguida = pg._empezar_o_seguir()
+
+    assert (seguida is prueba, prueba.trabajo.exists()) == (sigue, sigue)
+    assert seguida.version == "la de ahora"
 
 
 def test_un_fichero_de_estado_bloqueado_no_para_la_prueba(prueba, monkeypatch):
@@ -103,7 +118,7 @@ def test_si_no_deja_escribir_el_resultado_se_dice_y_no_se_pierde_nada(prueba, mo
 
     monkeypatch.setattr(pg, "escribir_partes", abierto)
     monkeypatch.setattr(pg.time, "sleep", lambda _segundos: None)
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: pytest.fail("no hay nada que subir"))
+    monkeypatch.setattr(pg, "subir", lambda: pytest.fail("no hay nada que subir"))
 
     pg._final(prueba)
 
@@ -111,48 +126,34 @@ def test_si_no_deja_escribir_el_resultado_se_dice_y_no_se_pierde_nada(prueba, mo
     assert pg.Prueba.recuperar(prueba.trabajo) is not None
 
 
-def test_no_borra_un_resultado_anterior_sin_preguntar(tmp_path, monkeypatch):
-    monkeypatch.setattr(pg, "CARPETA", tmp_path)
-    monkeypatch.setattr(pg.Prueba, "recuperar", classmethod(lambda _cls: None))
-    anterior = tmp_path / ("resultado_%s_01.txt" % pg.SISTEMA)
-    anterior.write_text("lo de ayer", encoding="utf-8")
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: "")
-    assert pg._empezar_o_seguir(False) is None
-    assert anterior.read_text(encoding="utf-8") == "lo de ayer"
+@pytest.mark.parametrize("subido", [True, False])
+def test_lo_hecho_solo_se_borra_cuando_el_resultado_ha_llegado(prueba, monkeypatch, capsys, subido):
+    """Si no se ha podido subir, al volver a abrirla solo queda eso por hacer."""
+    monkeypatch.setattr(pg, "escribir_partes", lambda *_args: [prueba.fichero])
+    monkeypatch.setattr(pg, "subir", lambda: subido)
+
+    pg._final(prueba)
+
+    assert prueba.fichero.exists() is not subido
+    assert ("SUBIDO A GITHUB" in capsys.readouterr().out) is subido
 
 
-def test_el_resultado_del_otro_sistema_ni_se_pregunta_ni_se_borra(tmp_path, monkeypatch):
-    monkeypatch.setattr(pg, "CARPETA", tmp_path)
-    monkeypatch.setattr(pg, "TRABAJO", tmp_path / "_trabajo")
-    monkeypatch.setattr(pg.Prueba, "recuperar", classmethod(lambda _cls: None))
-    # Sin guardar: esto lo pasa la propia prueba global, y su estado de verdad esta en esa carpeta.
-    monkeypatch.setattr(pg.Prueba, "guardar", lambda _prueba: None)
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: pytest.fail("ese resultado no es de este sistema"))
+def test_el_resultado_del_otro_sistema_no_se_borra(tmp_path):
     otro = tmp_path / "resultado_otro_01.txt"
     otro.write_text("el de alli", encoding="utf-8")
-
-    assert pg._empezar_o_seguir(False) is not None
     pg.escribir_partes(iter(["lo de aqui\n"]), tmp_path)
-
     assert otro.read_text(encoding="utf-8") == "el de alli"
 
 
-@pytest.mark.parametrize("respuesta, si", [
-    ("s", True), ("S\u00ed.", True), ("si, subelo", True), ("vale venga", True), ("", False), ("n", False),
-    ("ya lo hare yo", False), ("sin subir", False), ("sigue con el de antes", False), ("...", False), (pg.NADIE, False),
-])
-def test_solo_un_si_es_un_si(monkeypatch, respuesta, si):
-    """De esto depende publicar el resultado o borrar el que habia."""
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: respuesta)
-    assert pg.confirma("Lo subo?", por_defecto=False) is si
+def test_no_pregunta_nada():
+    codigo = (RAIZ / "scripts" / "prueba_global.py").read_text(encoding="utf-8")
+    assert "input(" not in codigo
 
 
-def test_cada_paso_explica_que_hace_y_los_atendidos_van_primero():
-    pasos = pg.pasos()
-    assert all(paso.que_hace and paso.que_haces and paso.tarda for paso in pasos)
-    assert len({paso.clave for paso in pasos}) == len(pasos)
-    atendidos = [paso.atendido for paso in pasos]
-    assert atendidos == sorted(atendidos, reverse=True)
+def test_las_ordenes_que_abren_el_navegador_van_despues_de_las_pruebas_que_lo_necesitan_cerrado():
+    claves = [paso.clave for paso in pg.pasos()]
+    assert len(set(claves)) == len(claves)
+    assert claves.index("dependencias") < claves.index("con_ventanas") < claves.index("ordenes")
 
 
 # ---------------------------------------------------------------------------
@@ -296,34 +297,119 @@ class _Jarvis:
         self.liberado = True
 
 
-def test_las_ordenes_se_hacen_todas_aunque_jarvis_se_caiga_en_una(prueba, monkeypatch):
-    arrancados = [_Jarvis(cae_con="abre youtube"), _Jarvis()]
+def _escritorio(*ventanas: Any, hay_dos: bool = False) -> Any:
+    return {"hay_dos": hay_dos, "ventanas": [v if isinstance(v, tuple) else (v, False) for v in ventanas]}
+
+
+@pytest.fixture
+def escritorio(monkeypatch) -> List[Any]:
+    """Lo que se ve cada vez que se miran las ventanas; el ultimo se repite. Sin esperas."""
+    vistos: List[Any] = [_escritorio()]
+    monkeypatch.setattr(pg, "_mirar_ventanas", lambda: vistos.pop(0) if len(vistos) > 1 else vistos[0])
+    monkeypatch.setattr(pg.time, "sleep", lambda _segundos: None)
+    monkeypatch.setattr(pg, "ESPERA_DE_VENTANAS", 0.0)
+    return vistos
+
+
+def _orden(frase: str, cumple: bool = True, **opciones: Any) -> Any:
+    return pg.Orden(frase, "lo que sea", lambda _dicho, _antes, _ahora: cumple, **opciones)
+
+
+def test_las_ordenes_se_hacen_todas_aunque_jarvis_se_caiga_en_una(prueba, monkeypatch, escritorio):
+    del escritorio  # sin ventanas
+    ordenes = [_orden("abre a"), _orden("se cae"), _orden("cierra a", contestar=True), _orden("no lo hace", cumple=False)]
+    arrancados = [_Jarvis(cae_con="se cae"), _Jarvis()]
     pendientes = list(arrancados)
+    monkeypatch.setattr(pg, "_ordenes", lambda: ordenes)
     monkeypatch.setattr(pg, "_arrancar_jarvis", lambda _prueba: pendientes.pop(0))
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: "")
-    assert pg.paso_ordenes(prueba) == (pg.FALLO, "1 de %d ordenes mal" % len(pg._ordenes()))
-    dichas = [orden for jarvis in arrancados for orden in jarvis.ordenes if orden != "si"]
-    assert dichas == [frase for frase, _contestar, _esperado in pg._ordenes()]
+
+    assert pg.paso_ordenes(prueba) == (pg.FALLO, "2 de 4 ordenes mal")
+
+    assert [jarvis.ordenes for jarvis in arrancados] == [["abre a", "se cae"], ["cierra a", "si", "no lo hace"]]
     assert all(jarvis.liberado for jarvis in arrancados)
-    assert arrancados[0].ordenes.count("si") == 1  # confirma lo que JARVIS pregunta
+    assert "NO HA PASADO: lo que sea" in prueba.notas[-1]
 
 
-def test_si_jarvis_no_arranca_no_se_intenta_con_cada_orden(prueba, monkeypatch):
+def test_si_jarvis_no_arranca_no_se_intenta_con_cada_orden(prueba, monkeypatch, escritorio):
+    del escritorio
     intentos: List[int] = []
     monkeypatch.setattr(pg, "_arrancar_jarvis", lambda _prueba: intentos.append(1))
     assert pg.paso_ordenes(prueba)[0] == pg.FALLO
     assert len(intentos) == 1
 
 
-def test_una_pregunta_de_jarvis_no_se_queda_para_la_orden_siguiente(prueba, monkeypatch):
+def test_una_pregunta_de_jarvis_no_se_queda_para_la_orden_siguiente(prueba, monkeypatch, escritorio):
     """Con la pregunta pendiente, "...en la pantalla 2" se tomaba por la segunda opcion."""
+    del escritorio
     jarvis = _Jarvis()
     monkeypatch.setattr(jarvis, "ordenar", lambda orden: jarvis.ordenes.append(orden) or (
         "\u00bfTe refieres a otra cosa?" if orden.startswith("abre") else "de acuerdo"))
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: "")
 
-    assert pg._una_orden(prueba, jarvis, "abre el zampabollos", False, "Pregunta o dice que no esta.") is True
+    assert pg._una_orden(prueba, jarvis, _orden("abre el zampabollos"), _escritorio())[0] is True
     assert jarvis.ordenes == ["abre el zampabollos", "no"]
+
+
+def test_lo_que_ya_estaba_abierto_no_se_toca(prueba, monkeypatch, escritorio):
+    """Cerrarlo podria perder algo sin guardar."""
+    escritorio[:] = [_escritorio("mi carta | notepad.exe")]
+    jarvis = _Jarvis()
+    monkeypatch.setattr(pg, "_ordenes", lambda: [_orden("cierra el bloc", programa=pg.EDITOR), _orden("que hora es")])
+    monkeypatch.setattr(pg, "_arrancar_jarvis", lambda _prueba: jarvis)
+
+    assert pg.paso_ordenes(prueba)[0] == pg.OK
+    assert jarvis.ordenes == ["que hora es"]
+
+
+def test_se_espera_a_que_la_ventana_aparezca(prueba, monkeypatch, escritorio):
+    escritorio[:] = [_escritorio(), _escritorio("nueva pestana | chrome.exe"), _escritorio("youtube | chrome.exe")]
+    monkeypatch.setattr(pg, "ESPERA_DE_VENTANAS", 60.0)
+    youtube = next(orden for orden in pg._ordenes() if orden.frase == "abre youtube")
+    assert pg._una_orden(prueba, _Jarvis(), youtube, _escritorio())[0] is True
+
+
+NADA, BLOC, CALC = _escritorio(), _escritorio("sin titulo | notepad.exe"), _escritorio("calculadora | applicationframehost.exe")
+
+
+@pytest.mark.parametrize("empieza, dicho, antes, ahora, cumple", [
+    ("que puedes hacer", "puedo abrir y cerrar aplicaciones", NADA, NADA, True),
+    ("que puedes hacer", "no entendi tu solicitud", NADA, NADA, False),
+    ("cierra la calculadora", "cerrada", CALC, NADA, True),
+    ("cierra la calculadora", "cerrada", CALC, CALC, False),
+    ("abre la calculadora", "abierta", NADA, _escritorio(("calculadora | x", True), hay_dos=True), True),
+    ("abre la calculadora", "abierta", NADA, _escritorio(("calculadora | x", False), hay_dos=True), False),
+    ("abre la calculadora", "abierta, pero no hay pantalla 2", NADA, CALC, True),
+    ("abre la calculadora", "abierta en la pantalla 2", NADA, CALC, False),
+    ("abre el zampabollos", "no encuentro ese programa", NADA, NADA, True),
+    ("abre el zampabollos", "abierto", NADA, NADA, False),
+    ("cuentame un chiste", "van dos y se cae el de en medio", NADA, NADA, True),
+    ("cuentame un chiste", "eso todavia no lo se hacer: contar un chiste", NADA, NADA, False),
+    ("que aplicaciones", "el tiempo en primer plano no se mide", NADA, NADA, True),
+    ("abre youtube", "abierto", NADA, _escritorio("youtube - google chrome | chrome.exe"), True),
+    ("abre youtube", "abierto", NADA, _escritorio("nueva pestana | chrome.exe"), False),
+    ("busca gatos", "hecho", NADA, _escritorio("gatos - buscar con google | firefox.exe"), True),
+])
+def test_cada_orden_se_comprueba_por_lo_que_ha_pasado(empieza, dicho, antes, ahora, cumple):
+    orden = next(orden for orden in pg._ordenes() if orden.frase.startswith(empieza))
+    assert bool(orden.cumple(dicho, antes, ahora)) is cumple
+
+
+def test_abrir_dos_veces_el_editor_deja_una_ventana():
+    abre, otra_vez, cierra = [orden for orden in pg._ordenes() if orden.programa == pg.EDITOR]
+    dos = _escritorio("sin titulo | notepad.exe", "sin titulo | notepad.exe")
+    assert abre.cumple("abierto", NADA, BLOC) and not abre.cumple("abierto", NADA, NADA) and not abre.cumple("abierto", NADA, dos)
+    assert otra_vez.cumple("ya estaba", BLOC, BLOC) and not otra_vez.cumple("abierto", BLOC, dos)
+    assert not otra_vez.cumple("ya estaba", NADA, NADA)  # si no se abrio la primera, tampoco vale
+    assert cierra.cumple("cerrado", BLOC, NADA) and not cierra.cumple("cerrado", BLOC, BLOC)
+    assert abre.cumple("abierto", NADA, _escritorio("x | notepad.exe", "y | notepad++.exe"))  # notepad++ es otro
+
+
+@pytest.mark.parametrize("dicho, es", [
+    ("son las 17:05", True), ("son las 5 y 05 de la tarde", True), ("las 17.06", True), ("son las 17:20", False),
+    ("son las cinco", False), ("hoy es dia 25", False),
+])
+def test_la_hora_que_dice_es_la_que_es(monkeypatch, dicho, es):
+    monkeypatch.setattr(pg.time, "localtime", lambda: time.struct_time((2026, 12, 25, 17, 5, 0, 4, 359, 0)))
+    assert pg._dice_la_hora(dicho) is es
 
 
 @pytest.fixture(autouse=True)
@@ -354,17 +440,26 @@ def test_los_modelos_se_miran_por_su_nombre_completo(monkeypatch, instalados, fa
     assert pg._faltan_modelos() == faltan
 
 
-def test_ollama_cerrado_no_es_que_falten_los_modelos(monkeypatch):
-    """Se pide abrirlo; antes se proponia volver a descargarlos."""
-    respuestas = [None, list(pg.MODELOS)]
-    pedido: List[str] = []
-    monkeypatch.setattr(pg, "_modelos_de_ollama", lambda: respuestas.pop(0))
-    monkeypatch.setattr(pg, "preguntar", lambda texto: pedido.append(texto) or "")
-    assert pg._faltan_modelos() == []
-    assert "Ollama no esta abierto" in pedido[0]
+@pytest.mark.parametrize("abierto", [True, False])
+def test_ollama_se_abre_solo_y_solo_se_cierra_si_lo_ha_abierto_ella(tmp_path, monkeypatch, abierto):
+    programa = tmp_path / "ollama.exe"
+    programa.write_text("", encoding="utf-8")
+    hecho: List[Any] = []
+    monkeypatch.setattr(pg.shutil, "which", lambda _nombre: None)  # recien instalado no esta en el PATH
+    monkeypatch.setattr(pg, "OLLAMA", (str(tmp_path / "no_esta"), str(programa)))
+    monkeypatch.setattr(pg, "_modelos_de_ollama", lambda: [] if abierto or hecho else None)
+    monkeypatch.setattr(pg, "_lanzar", lambda orden, **_opciones: hecho.append(orden) or "proceso")
+    monkeypatch.setattr(pg, "_cortar", hecho.append)
 
+    with pg._ollama_abierto():
+        assert pg._modelos_de_ollama() == []
+
+    assert hecho == ([] if abierto else [[str(programa), "serve"], "proceso"])
+
+
+def test_sin_ollama_se_dice_en_vez_de_pedir_que_se_abra(monkeypatch):
     monkeypatch.setattr(pg, "_modelos_de_ollama", lambda: None)
-    assert ["Ollama no contesta" in aviso for aviso in pg._faltan_modelos()] == [True]
+    assert ["Ollama no esta instalado" in aviso for aviso in pg._faltan_modelos()] == [True]
 
 
 PERMISOS = "accessibility DISPONIBLE\nautomation NO_VERIFICADO se vera al usarla\n"
@@ -381,22 +476,7 @@ def test_los_permisos_que_macos_no_dice_no_impiden_seguir(prueba, monkeypatch, c
         return codigo
 
     monkeypatch.setattr(pg, "ejecutar", mirar)
-    monkeypatch.setattr(pg, "preguntar", lambda _texto: "")
     assert pg.paso_permisos(prueba)[0] == estado
-
-
-@pytest.mark.parametrize("respuesta, es", [
-    ("", True), ("si", True), ("S\u00ed.", True), ("vale", True), ("OK!", True),
-    ("no", False), ("se abrieron dos", False), (pg.NADIE, False),
-])
-def test_un_si_se_entiende_de_varias_formas(respuesta, es):
-    assert pg.es_si(respuesta) is es
-
-
-def test_sin_teclado_nadie_ha_dicho_que_si(monkeypatch):
-    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    assert pg.preguntar("Ha pasado eso?") == pg.NADIE
-    assert pg.confirma("Lo instalo?") is False
 
 
 def test_no_se_queda_ninguna_prueba_fuera_ni_se_pasa_dos_veces():
@@ -508,15 +588,23 @@ def test_el_resultado_empieza_por_el_resumen_y_los_fallos(prueba):
 
 
 class _Git:
-    """Anota las ordenes; ``codigos`` dice cuales fallan."""
+    """Anota las ordenes. ``codigos`` dice con que acaba cada una; el ultimo se repite."""
 
     def __init__(self) -> None:
         self.hechas: List[Any] = []
-        self.codigos: Dict[str, Any] = {}
+        self.codigos: Dict[str, List[int]] = {}
+        self.mezcla_a_medias = False
 
     def __call__(self, *argumentos: str) -> Any:
+        if argumentos[-1] == "MERGE_HEAD":
+            return (0 if self.mezcla_a_medias else 128), ""
         self.hechas.append(argumentos)
-        return self.codigos.get(argumentos[0], 0), "motivo"
+        codigos = self.codigos.get(argumentos[0], [0])
+        return (codigos.pop(0) if len(codigos) > 1 else codigos[0]), "motivo"
+
+    @property
+    def nombres(self) -> List[str]:
+        return [orden[0] for orden in self.hechas]
 
 
 @pytest.fixture
@@ -528,22 +616,58 @@ def git(monkeypatch) -> _Git:
 
 def test_solo_se_sube_el_resultado_y_sin_forzar(git):
     assert pg.subir() is True
-    assert [orden[0] for orden in git.hechas] == ["diff", "rm", "add", "commit", "push"]
+    assert git.nombres == ["add", "commit", "push", "diff"]
     # No la carpeta entera: puede haber dentro algo sin tapar, y el repositorio es publico.
-    assert git.hechas[2] == ("add", "-A", "--", "resultado_prueba_global/resultado_%s_*.txt" % pg.SISTEMA)
+    solo_esto = "resultado_prueba_global/resultado_%s_*.txt" % pg.SISTEMA
+    assert git.hechas[0] == ("add", "-A", "--", solo_esto) and git.hechas[1][-2:] == ("--", solo_esto)
     assert not any("force" in parte or parte == "-f" for orden in git.hechas for parte in orden)
-    assert "--cached" in git.hechas[1]
 
 
-@pytest.mark.parametrize("falla, ultima", [("diff", "diff"), ("commit", "commit"), ("push", "push")])
-def test_si_git_no_puede_se_dice_y_no_se_insiste(git, falla, ultima):
-    git.codigos[falla] = 1
+def test_si_github_va_por_delante_se_junta_y_se_vuelve_a_subir(git):
+    git.codigos["diff"] = [1, 0]
+    assert pg.subir() is True
+    assert git.nombres == ["add", "commit", "push", "diff", "fetch", "rev-parse", "merge", "push", "diff"]
+
+
+def test_un_resultado_que_no_ha_llegado_no_se_da_por_subido(git, capsys):
+    git.codigos["diff"] = [1]
     assert pg.subir() is False
-    assert git.hechas[-1][0] == ultima
+    assert git.nombres.count("push") == 3
+    assert "motivo" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("codigo, dicho", [(1, "cambios preparados"), (129, "git no funciona"), (None, "git no funciona")])
-def test_un_git_que_no_funciona_no_se_confunde_con_cambios_preparados(git, capsys, codigo, dicho):
-    git.codigos["diff"] = codigo
-    assert pg.subir() is False
-    assert dicho in capsys.readouterr().out
+def test_lo_que_estorba_para_actualizar_se_guarda_aparte(git):
+    git.codigos.update({"merge": [1, 0, 0], "diff": [1]})
+    assert pg._traer_lo_nuevo() is True
+    assert git.nombres == ["fetch", "rev-parse", "merge", "merge", "diff", "stash", "merge"]
+
+
+@pytest.mark.parametrize("codigos, nombres", [
+    ({"fetch": [1]}, ["fetch"]),  # sin red
+    ({"rev-parse": [128]}, ["fetch", "rev-parse"]),  # rama que no esta en GitHub
+    ({"merge": [1]}, ["fetch", "rev-parse", "merge", "merge", "diff"]),  # choca, y no por cambios sin guardar
+])
+def test_si_no_se_puede_actualizar_no_se_aparta_nada(git, codigos, nombres):
+    git.codigos.update(codigos)
+    assert pg._traer_lo_nuevo() is False
+    assert git.nombres == nombres
+
+
+def test_una_mezcla_del_usuario_a_medias_no_se_deshace(git):
+    git.mezcla_a_medias = True
+    assert pg._traer_lo_nuevo() is False
+    assert "merge" not in git.nombres and "stash" not in git.nombres
+
+
+@pytest.mark.parametrize("ahora, relanzada", [("nueva", True), ("la misma", False)])
+def test_si_baja_otra_version_sigue_con_ella(monkeypatch, ahora, relanzada):
+    versiones, llamadas = ["la misma", ahora], []
+    monkeypatch.setattr(pg, "_version", lambda: versiones.pop(0))
+    monkeypatch.setattr(pg, "_traer_lo_nuevo", lambda: True)
+    monkeypatch.setattr(pg.subprocess, "call", lambda orden: llamadas.append(orden) or 0)
+    if relanzada:
+        with pytest.raises(SystemExit):
+            pg._actualizar()
+    else:
+        pg._actualizar()
+    assert len(llamadas) == int(relanzada)

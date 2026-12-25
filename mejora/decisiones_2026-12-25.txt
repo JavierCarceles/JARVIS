@@ -113,6 +113,12 @@ MAS DECISIONES, POR SI ALGO FALLA Y HAY QUE BUSCAR POR QUE
  - Las capturas temporales van a la carpeta temporal del sistema y el identificador del equipo a data/machine_id.
  - Dos pruebas de verdad (la del ciclo completo y la de Discord) exigian VS Code abierto para empezar. Ya no: siguen comprobando que
    no se ha cerrado ninguno. Si me equivoque: con VS Code cerrado, esas dos no demuestran que se respete.
+ - La prueba global no pregunta nada, como pediste: baja la ultima version, instala lo que falte aceptando por ti las condiciones de
+   winget, abre Ollama si hace falta, comprueba cada orden mirando las ventanas y sube el resultado. Si algo de este equipo estorba para
+   actualizar, lo aparta con git stash. Si me equivoque: puede instalar algo que no querias.
+ - Tres pruebas de verdad fallaban si tenias abierto Chrome, el Bloc de notas o la calculadora. Ahora se saltan y lo dicen: nadie va a
+   cerrarlos a mitad. Si me equivoque: con ellos abiertos, eso se queda sin probar.
+ - El microfono de verdad y como suena la voz no los comprueba la prueba: hace falta alguien que hable y escuche.
  - El resultado de la prueba global lleva el nombre del sistema (resultado_windows_01.txt, resultado_macos_01.txt): uno no pisa al otro.
  - La automejora trabaja en una copia aparte, una unidad cada vez, y solo trae al proyecto lo que pasa sus pruebas.
  - Validar un plan escrito por otro puede dar por bueno el efecto de otra aplicacion; con los planes propios no pasa.
