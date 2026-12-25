@@ -3,11 +3,14 @@
 Prueba global de JARVIS: se abre una vez, lo hace todo sola y sube el resultado a GitHub.
 
 Se abre con doble clic en ``prueba_global.bat`` (Windows) o ``prueba_global.command``
-(macOS). Al principio pide una sola cosa, que se diga una orden en voz alta, y si no hay
-nadie sigue sin ella. Lo demas lo hace sola: baja la ultima version de JARVIS, instala lo que
+(macOS), y no hace falta nadie delante: baja la ultima version de JARVIS, instala lo que
 falte, pasa todas las pruebas, le da ordenes a JARVIS y mira ella misma si han hecho lo que
-debian. Ningun fallo la para: se anota y se sigue. Lo que se cuelga, se corta. Si se cierra a
-medias, al volver a abrirla sigue por donde iba.
+debian. Ningun fallo la para: se anota y se sigue. Lo que se cuelga, se corta.
+
+Al acabar sube el resultado y espera: en cuanto hay correcciones en GitHub vuelve a empezar con
+ellas, las veces que haga falta, hasta que salga todo bien. Cada pasada va en su propio proceso
+y no puede durar mas de ``LIMITE_PASADA``. Si se cierra a medias, al volver a abrirla sigue por
+donde iba.
 
 El resultado queda en ``resultado_prueba_global/``: ``resultado_windows_01.txt`` o
 ``resultado_macos_01.txt`` (resumen, fallos y salidas) y, si no cabe en ``LIMITE_PARTE``,
@@ -59,6 +62,11 @@ MINUTO = 60.0
 LIMITE_GRUPO, LIMITE_VENTANAS, LIMITE_FICHERO = 45 * MINUTO, 45 * MINUTO, 15 * MINUTO
 # Por muchas pruebas que se cuelguen, un paso acaba: lo que quede sin pasar se dice.
 LIMITE_PASO, LIMITE_ORDENES = 120 * MINUTO, 40 * MINUTO
+# Lo que puede durar una pasada entera: despues no empieza mas pasos y, con media hora mas, se corta. Pasadas, las
+# que hagan falta.
+LIMITE_PASADA = 180 * MINUTO
+# Con lo que acaba una pasada que ha llegado al final y deja algo que corregir.
+CON_FALLOS = 3
 # Lo que puede durar una sola prueba. Al pasarse falla ella y siguen las demas (``tests/conftest.py``); si no se deja,
 # un minuto despues pytest escribe donde estaba y se cierra, y su carpeta se repite fichero a fichero.
 COLGADA, COLGADA_VENTANAS = 5 * MINUTO, 10 * MINUTO
@@ -73,8 +81,6 @@ DE_VERDAD = {"JARVIS_TEST_GUI_REAL": "1", "JARVIS_TEST_DESPLIEGUE_REAL": "1"}
 NUNCA = {"test_escaneo_volumenes_locales_completo_entorno_real.py"}
 VOZ_ELEGIDA = RAIZ / "data" / "voice_preference.json"
 MODELOS = ("llama3:latest", "qwen3-vl:8b", "qwen3-vl:8b-instruct")
-# La que se dice en voz alta: es tambien una de las que se dan escritas.
-ORDEN_HABLADA = "abre la calculadora en la pantalla 2"
 # Donde lo deja cada instalacion, por si esta consola se abrio antes de instalarlo.
 OLLAMA = (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
           "/Applications/Ollama.app/Contents/Resources/ollama", "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama")
@@ -241,8 +247,6 @@ def _cortar_y_seguir(proceso: subprocess.Popen) -> None:
         decir("      no se deja cerrar: sigo con lo siguiente")
 
 
-# Asi empieza lo que un programa le dice a quien esta delante; el resto de su salida solo va al fichero.
-PARA_TI = ">>> "
 # pytest escribe el nombre de cada prueba antes de empezarla.
 _UNA_PRUEBA = re.compile(r"(?m)^([^\s:]{1,300}\.py::[^\s\[]{1,300})")
 
@@ -259,27 +263,21 @@ def _prueba_en_marcha(registro: Path) -> str:
 
 
 class _Registro:
-    """La salida de un programa en marcha: cuando ha escrito por ultima vez y que hay que ensenar de ella."""
+    """La salida de un programa en marcha: cuando ha escrito por ultima vez y en que anda."""
 
     def __init__(self, ruta: Path) -> None:
         self.ruta, self.escrito = ruta, time.monotonic()
-        self._leido = self._tamano = 0
+        self._tamano = 0
 
     def mirar(self) -> None:
-        """Apunta si ha escrito algo y saca por pantalla las lineas nuevas que empiezan por ``PARA_TI``."""
+        """Apunta si ha escrito algo desde la ultima vez."""
         try:
-            with open(self.ruta, "rb") as fichero:
-                fichero.seek(self._leido)
-                nuevo = fichero.read()
+            with open(self.ruta, "rb") as fichero:  # abierto: en Windows, el tamano de la carpeta va con retraso
+                tamano = os.fstat(fichero.fileno()).st_size
         except OSError:  # un antivirus que lo esta mirando: ya se vera a la siguiente
             return
-        if self._leido + len(nuevo) != self._tamano:
-            self._tamano, self.escrito = self._leido + len(nuevo), time.monotonic()
-        enteras = nuevo[:nuevo.rfind(b"\n") + 1]
-        self._leido += len(enteras)
-        for linea in enteras.decode("utf-8", "replace").splitlines():
-            if linea.startswith(PARA_TI):
-                decir("   " + linea[len(PARA_TI):])
+        if tamano != self._tamano:
+            self._tamano, self.escrito = tamano, time.monotonic()
 
     def como_va(self, lleva: float) -> str:
         """Cuanto lleva y, si es pytest, que prueba esta pasando y desde cuando."""
@@ -311,7 +309,6 @@ def _espera(proceso: subprocess.Popen, registro: _Registro, limite: float, calla
     except KeyboardInterrupt:
         _cortar(proceso)
         raise
-    registro.mirar()
     return proceso.returncode
 
 
@@ -733,18 +730,6 @@ def _ultimo_resumen(prueba: Prueba, nombre: str, codigo: Optional[int]) -> str:
     return resumen[-1] if resumen else "no ha terminado (codigo %s)" % codigo
 
 
-def paso_tu_voz(prueba: Prueba) -> Veredicto:
-    """Lo unico que se le pide a quien la pasa: una orden en voz alta, una vez."""
-    decir("\a   AHORA TE TOCA A TI, y solo esta vez. Cuando ponga DI AHORA, di en voz alta, como se lo dirias a JARVIS:\n\n"
-          "        %s\n\n"
-          "   No se guarda el sonido. Lo que entienda de esa frase se escribe en el resultado, que es publico; si oye\n"
-          "   otra cosa, no la escribe.\n"
-          "   Si no hay nadie, sigo yo en un par de minutos. Preparo el oido de JARVIS...\n" % ORDEN_HABLADA)
-    codigo = ejecutar(prueba, "03_tu_voz", python("scripts/probar_microfono.py", ORDEN_HABLADA), 6 * MINUTO)
-    estados: Dict[Optional[int], str] = {0: OK, 2: SALTADO}  # 2: no ha hablado nadie
-    return estados.get(codigo, FALLO), _ultimo_resumen(prueba, "03_tu_voz", codigo)
-
-
 def _ordenes() -> List[Orden]:
     editor = "TextEdit" if ES_MAC else "el bloc de notas"
     return [
@@ -755,7 +740,7 @@ def _ordenes() -> List[Orden]:
               lambda _dicho, antes, ahora: 1 <= _cuantas(ahora, EDITOR) == _cuantas(antes, EDITOR), programa=EDITOR),
         Orden("cierra " + editor, "pregunta, digo que si y se cierra",
               lambda _dicho, _antes, ahora: _cuantas(ahora, EDITOR) == 0, contestar=True, programa=EDITOR),
-        Orden(ORDEN_HABLADA, "sale en la segunda pantalla; si no la hay, lo dice",
+        Orden("abre la calculadora en la pantalla 2", "sale en la segunda pantalla; si no la hay, lo dice",
               _en_la_pantalla_2, programa=CALCULADORA),
         Orden("cierra la calculadora", "pregunta, digo que si y se cierra",
               lambda _dicho, _antes, ahora: _cuantas(ahora, CALCULADORA) == 0, contestar=True, programa=CALCULADORA),
@@ -934,8 +919,6 @@ def pasos() -> List[Paso]:
         Paso("dependencias", "Lo que JARVIS necesita",
              "Comprueba los paquetes de Python, Ollama y sus modelos, e instala lo que falte.",
              "2 minutos; si hay que instalar, bastante mas", paso_dependencias),
-        Paso("tu_voz", "Tu voz", "Te pide que digas una orden, una sola vez, y mira si JARVIS la entiende tal cual.",
-             "un minuto", paso_tu_voz),
         Paso("sin_ventanas", "Pruebas que no abren nada", "Pasa todas las pruebas de codigo, carpeta a carpeta.",
              "de 10 a 40 minutos", paso_sin_ventanas),
         Paso("con_ventanas", "Pruebas con ventanas de verdad",
@@ -1031,11 +1014,11 @@ class _Partes:
         self._abrir("")
 
     @staticmethod
-    def _nombre(numero: int) -> str:
+    def nombre(numero: int) -> str:
         return "resultado_%s_%02d.txt" % (SISTEMA, numero)
 
     def _abrir(self, cabecera: str) -> None:
-        self.rutas.append(self.carpeta / self._nombre(len(self.rutas) + 1))
+        self.rutas.append(self.carpeta / self.nombre(len(self.rutas) + 1))
         self._salida = open(self.rutas[-1], "wb")
         self._ocupado = self._salida.write(cabecera.encode("utf-8"))
 
@@ -1043,7 +1026,7 @@ class _Partes:
         datos = linea.encode("utf-8", errors="replace")[: self.limite // 2]
         if self._ocupado + len(datos) > self.limite - self.AVISO:
             anterior = self.rutas[-1].name
-            self._salida.write(("\n[CONTINUA EN %s]\n" % self._nombre(len(self.rutas) + 1)).encode("utf-8"))
+            self._salida.write(("\n[CONTINUA EN %s]\n" % self.nombre(len(self.rutas) + 1)).encode("utf-8"))
             self.cerrar()
             self._abrir("[CONTINUACION DE %s]\n" % anterior)
         self._ocupado += self._salida.write(datos)
@@ -1078,8 +1061,9 @@ def _git(*argumentos: str, **entorno: str) -> Tuple[Optional[int], str]:
 
 
 def _version() -> str:
-    """El codigo que hay ahora: cambia al bajar otra version, pero no al guardar un resultado."""
-    return _git("rev-parse", "HEAD:src", "HEAD:tests", "HEAD:scripts", "HEAD:main.py")[1]
+    """El codigo que hay ahora: cambia al bajar una correccion, pero no al guardar un resultado."""
+    return _git("rev-parse", *("HEAD:" + ruta for ruta in (
+        "src", "tests", "scripts", "main.py", "config", "data", "docs/requirements")))[1]
 
 
 def _traer_lo_nuevo() -> bool:
@@ -1099,17 +1083,6 @@ def _traer_lo_nuevo() -> bool:
         return True
     _git("merge", "--abort")
     return False
-
-
-def _actualizar() -> None:
-    """Baja la ultima version de JARVIS y, si el codigo ha cambiado, sigue con el nuevo."""
-    antes = _version()
-    decir(" Miro si hay una version mas nueva...")
-    if not _traer_lo_nuevo():
-        decir(" No he podido mirarlo: sigo con la que hay.")
-    if _version() != antes:
-        decir(" La hay, y ya esta bajada.")
-        sys.exit(subprocess.call([sys.executable, str(Path(__file__).resolve())]))
 
 
 def _commit_del_resultado(partes: Sequence[Path], indice: str) -> str:
@@ -1132,7 +1105,7 @@ def _commit_del_resultado(partes: Sequence[Path], indice: str) -> str:
     # resultado: se mira antes de subirlo.
     codigo, cambia = _git("diff", "--name-only", "@{u}", nuevo)
     lleva = _git("ls-tree", nuevo, CARPETA.name + "/")[1]
-    bien = (codigo == 0 and all(fnmatchcase(ruta, solo_esto) for ruta in cambia.splitlines())
+    bien = (codigo == 0 and bool(puestos) and all(fnmatchcase(ruta, solo_esto) for ruta in cambia.splitlines())
             and all(puesto in lleva for puesto in puestos))
     return nuevo if bien and re.fullmatch(r"[0-9a-f]{40,64}", nuevo) else ""
 
@@ -1171,29 +1144,22 @@ def _escribir_resultado(prueba: Prueba) -> List[Path]:
     return []
 
 
-def _entregar(partes: Sequence[Path], trabajo: Path) -> None:
+def _entregar(partes: Sequence[Path], trabajo: Path) -> bool:
     """Sube el resultado, borra lo de ``trabajo``, que ya esta en el, y lo deja tambien aqui, en su carpeta."""
-    if not partes or not subir(partes):
-        decir("\n No he podido subir el resultado. No se ha perdido nada: vuelve a abrir este mismo fichero y solo\n"
-              " intentara subirlo otra vez. Esta en %s." % trabajo)
-        return
+    if not subir(partes):
+        decir("\n No he podido subir el resultado: lo intentare otra vez. No se ha perdido nada, esta en %s." % trabajo)
+        return False
     shutil.rmtree(trabajo, ignore_errors=True)
     for suelto in CARPETA.glob(RESULTADOS):
         if _git("ls-files", "--error-unmatch", "--", str(suelto))[0] != 0:
             suelto.unlink(missing_ok=True)  # de una pasada a medias: no dejaria bajar el bueno
     _traer_lo_nuevo()
-    decir("\n RESULTADO SUBIDO A GITHUB. Ya puedes cerrar esta ventana.")
-
-
-def _final(prueba: Prueba) -> None:
-    partes = _escribir_resultado(prueba)
-    titulo("HEMOS TERMINADO")
-    decir(_resumen(prueba))
-    _entregar(partes, prueba.trabajo)
+    decir("\n RESULTADO SUBIDO A GITHUB.")
+    return True
 
 
 def _rescatar() -> bool:
-    """Sube el resultado del 25-12-2026, que se dio por subido sin estarlo y se borro. Dice si lo ha encontrado.
+    """Deja en ``TRABAJO`` el resultado del 25-12-2026, que se dio por subido sin estarlo y se borro. Dice si estaba.
 
     git lo tenia ya guardado en su almacen, aunque ningun commit lo lleve.
     shortcut: solo hace falta una vez, en el PC de Windows; quitarlo cuando ese resultado este en GitHub.
@@ -1212,13 +1178,12 @@ def _rescatar() -> bool:
     if not ya_estaba:
         shutil.rmtree(almacen, ignore_errors=True)
     if not encontrados:
-        decir(" No lo encuentro: hay que pasar la prueba otra vez.")
+        decir(" No lo encuentro: paso la prueba otra vez.")
         return False
     TRABAJO.mkdir(parents=True, exist_ok=True)
-    parte = TRABAJO / ("resultado_%s_01.txt" % SISTEMA)
+    parte = TRABAJO / _Partes.nombre(1)
     # La segunda linea dice cuando empezo: el ultimo.
     parte.write_bytes(max(encontrados, key=lambda texto: texto.split(b"\n", 2)[1]))
-    _entregar([parte], TRABAJO)
     return True
 
 
@@ -1271,7 +1236,92 @@ def _empezar_o_seguir() -> Prueba:
 def _con_el_python_del_proyecto() -> None:
     """Si hay entorno virtual y no se esta usando, se relanza con el: es donde estan los paquetes."""
     if sys.prefix == sys.base_prefix and _interprete() != sys.executable:
-        sys.exit(subprocess.call([_interprete(), str(Path(__file__).resolve())]))
+        sys.exit(subprocess.call([_interprete(), str(Path(__file__).resolve()), *sys.argv[1:]]))
+
+
+def _perfecta(prueba: Prueba) -> bool:
+    """Si ha salido todo bien. La automejora no cuenta: necesita una clave de OpenAI."""
+    return all(prueba.pasos.get(paso.clave, {}).get("estado") == OK for paso in pasos() if paso.clave != "automejora")
+
+
+def _pasada() -> int:
+    """La prueba entera, una vez, con el codigo que hay ahora. Deja el resultado en ``TRABAJO``."""
+    prueba, fin = _empezar_o_seguir(), time.monotonic() + LIMITE_PASADA
+    todos = pasos()
+    for numero, paso in enumerate(todos, 1):
+        if paso.clave in prueba.pasos or time.monotonic() > fin:
+            continue
+        titulo("PASO %d DE %d: %s" % (numero, len(todos), paso.nombre.upper()))
+        decir(" %s Tarda %s.\n" % (paso.que_hace, paso.tarda))
+        hacer(prueba, paso)
+        partes = _escribir_resultado(prueba)  # si se corta, ya hay un resultado que subir
+        if partes and paso.clave in ("sin_ventanas", "con_ventanas"):
+            subir(partes)  # son los largos: asi se puede ir corrigiendo sin esperar al final
+        if paso.clave == "dependencias":
+            _con_el_python_del_proyecto()  # el instalador puede acabar de crear el entorno
+    _escribir_resultado(prueba)
+    titulo("PASADA ACABADA")
+    decir(_resumen(prueba))
+    return 0 if _perfecta(prueba) else CON_FALLOS
+
+
+def _hasta_que_acabe(proceso: subprocess.Popen, limite: float = float("inf")) -> Optional[int]:
+    """Con que codigo acaba, o None si pasa de ``limite``. Ctrl+C no es para este programa, sino para ese."""
+    fin = time.monotonic() + limite
+    while proceso.poll() is None and time.monotonic() < fin:
+        try:
+            time.sleep(1)
+        except KeyboardInterrupt:
+            if not ES_WINDOWS:  # en Windows ya le ha llegado: comparten la consola
+                proceso.send_signal(signal.SIGINT)
+    return proceso.poll()
+
+
+def _lanzar_pasada() -> int:
+    """Una pasada en otro proceso, con limite. Si no llega al final, el resultado dice por que."""
+    with tempfile.TemporaryFile() as errores:
+        proceso = _lanzar([sys.executable, str(Path(__file__).resolve()), "--pasada"], stderr=errores)
+        codigo = _hasta_que_acabe(proceso, LIMITE_PASADA + 30 * MINUTO)
+        if codigo in (0, CON_FALLOS):
+            return codigo
+        if codigo is None:
+            _cortar_y_seguir(proceso)
+        errores.seek(0)
+        motivo = errores.read()[-5000:].decode("utf-8", "replace")
+    TRABAJO.mkdir(parents=True, exist_ok=True)
+    parte = TRABAJO / _Partes.nombre(1)
+    hecho = parte.read_text(encoding="utf-8", errors="replace") if parte.is_file() else ""
+    parte.write_text("%s\nLA PASADA NO HA LLEGADO AL FINAL (%s)\n%s\n\n%s" % (
+        CABECERA, "cortada: se habia colgado" if codigo is None else "codigo %s" % codigo, redactar(motivo), hecho),
+        encoding="utf-8")
+    return CON_FALLOS
+
+
+def _este_programa() -> str:
+    return _git("rev-parse", "HEAD:scripts/prueba_global.py")[1]
+
+
+def _hasta_que_salga_todo() -> None:
+    """Pasa la prueba, sube el resultado y espera correcciones para pasarla otra vez, hasta que no falle nada."""
+    este, ya_hecha = _este_programa(), _rescatar()
+    while True:
+        version = _version()
+        codigo = CON_FALLOS if ya_hecha else _lanzar_pasada()
+        ya_hecha = False
+        while any(TRABAJO.glob(RESULTADOS)) and not _entregar(sorted(TRABAJO.glob(RESULTADOS)), TRABAJO):
+            time.sleep(MINUTO)
+        if codigo == 0:
+            decir("\n TODO HA SALIDO BIEN. No queda nada que corregir.")
+            return
+        decir(" Espero a que haya correcciones en GitHub para empezar otra vez. No tienes que hacer nada.")
+        while not (_traer_lo_nuevo() and _version() != version):
+            time.sleep(MINUTO)
+        decir(" Hay correcciones: empiezo otra vez con ellas.")
+        if _este_programa() != este:
+            # Tambien ha cambiado este programa: sigue el nuevo. Si no llega al final, continua este, que funciona.
+            este = _este_programa()
+            if _hasta_que_acabe(subprocess.Popen([sys.executable, str(Path(__file__).resolve())])) == 0:
+                return
 
 
 def tapar(carpeta: Path) -> None:
@@ -1296,27 +1346,18 @@ def main() -> int:
         signal.signal(colgar, _al_cerrar_la_ventana)
     sys.path.insert(0, str(RAIZ))
     os.chdir(RAIZ)
+    if sys.argv[1:2] == ["--pasada"]:
+        return _pasada()
     titulo("PRUEBA GLOBAL DE JARVIS")
-    decir(" En un par de minutos te pedire una cosa, una sola vez: que digas una orden en voz alta. Despues puedes irte.\n"
-          " Tarda de una a dos horas y al acabar sube el resultado a GitHub.\n"
+    decir(" Puedes irte: lo hace todo sola. Pasa las pruebas, sube el resultado a GitHub, espera las correcciones y vuelve\n"
+          " a empezar con ellas, hasta que salga todo bien.\n"
           " Mientras tanto no uses el ordenador ni bloquees la pantalla: se abriran y cerraran ventanas solas.\n"
-          " Si algo se cuelga, lo corto yo y sigo. Si cierras esta ventana, al volver a abrirla sigue por donde iba.\n")
-    _actualizar()
-    if _rescatar():
-        return 0
-    prueba = _empezar_o_seguir()
+          " Si algo se cuelga, lo corto yo y sigo. Si cierras esta ventana, al volver a abrirla sigue por donde iba.\n\n"
+          " Miro si hay una version mas nueva...")
     _mantener_despierto()
-    todos = pasos()
-    for numero, paso in enumerate(todos, 1):
-        if paso.clave in prueba.pasos:
-            continue
-        titulo("PASO %d DE %d: %s" % (numero, len(todos), paso.nombre.upper()))
-        decir(" %s Tarda %s.\n" % (paso.que_hace, paso.tarda))
-        hacer(prueba, paso)
-        _escribir_resultado(prueba)  # si se corta, ya hay un resultado que mirar
-        if paso.clave == "dependencias":
-            _con_el_python_del_proyecto()  # el instalador puede acabar de crear el entorno
-    _final(prueba)
+    if not _traer_lo_nuevo():
+        decir(" No he podido mirarlo: sigo con la que hay.")
+    _hasta_que_salga_todo()
     return 0
 
 

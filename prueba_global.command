@@ -28,7 +28,5 @@ fi
     else
         echo "No encuentro Python 3.14 (el de macOS es mas antiguo). Instalalo desde https://www.python.org/downloads/macos/"
     fi
-    echo
-    read -r -p "Pulsa Enter para cerrar..." _
     exit
 }

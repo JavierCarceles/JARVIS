@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
@@ -119,9 +120,8 @@ def test_si_no_deja_escribir_el_resultado_se_dice_y_no_se_pierde_nada(prueba, mo
 
     monkeypatch.setattr(pg, "escribir_partes", abierto)
     monkeypatch.setattr(pg.time, "sleep", lambda _segundos: None)
-    monkeypatch.setattr(pg, "subir", lambda _partes: pytest.fail("no hay nada que subir"))
 
-    pg._final(prueba)
+    assert pg._escribir_resultado(prueba) == []
 
     assert "resultado_01.txt en uso" in capsys.readouterr().out
     assert pg.Prueba.recuperar(prueba.trabajo) is not None
@@ -129,13 +129,12 @@ def test_si_no_deja_escribir_el_resultado_se_dice_y_no_se_pierde_nada(prueba, mo
 
 @pytest.mark.parametrize("subido", [True, False])
 def test_lo_hecho_solo_se_borra_cuando_el_resultado_ha_llegado(prueba, monkeypatch, capsys, tmp_path, subido):
-    """Si no se ha podido subir, al volver a abrirla solo queda eso por hacer."""
+    """Si no se ha podido subir, se vuelve a intentar con lo mismo."""
     monkeypatch.setattr(pg, "CARPETA", tmp_path / "vacia")
-    monkeypatch.setattr(pg, "escribir_partes", lambda *_args: [prueba.fichero])
     monkeypatch.setattr(pg, "subir", lambda _partes: subido)
     monkeypatch.setattr(pg, "_traer_lo_nuevo", lambda: True)
 
-    pg._final(prueba)
+    assert pg._entregar([prueba.fichero], prueba.trabajo) is subido
 
     assert prueba.fichero.exists() is not subido
     assert ("SUBIDO A GITHUB" in capsys.readouterr().out) is subido
@@ -148,35 +147,130 @@ def test_el_resultado_del_otro_sistema_no_se_borra(tmp_path):
     assert otro.read_text(encoding="utf-8") == "el de alli"
 
 
-def test_no_pregunta_nada():
-    codigo = (RAIZ / "scripts" / "prueba_global.py").read_text(encoding="utf-8")
-    assert "input(" not in codigo
+@pytest.mark.parametrize("fichero, espera", [
+    ("scripts/prueba_global.py", "input("), ("prueba_global.bat", "pause"), ("prueba_global.command", "read -"),
+])
+def test_no_pregunta_nada_ni_espera_a_que_se_pulse_una_tecla(fichero, espera):
+    assert espera not in (RAIZ / fichero).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Se repite sola hasta que sale todo bien
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sola(monkeypatch, tmp_path) -> Any:
+    """El bucle sin git ni pasadas de verdad. Cada correccion llega a la tercera vez que se mira."""
+    estado = SimpleNamespace(codigos=[], pasadas=[], mirado=0, entregas=[], trabajo=tmp_path / "_trabajo")
+
+    def mirar() -> bool:
+        estado.mirado += 1
+        return True
+
+    def pasada() -> int:
+        estado.pasadas.append(estado.mirado)
+        estado.trabajo.mkdir(exist_ok=True)
+        (estado.trabajo / pg._Partes.nombre(1)).write_text("resultado", encoding="utf-8")
+        return estado.codigos.pop(0)
+
+    monkeypatch.setattr(pg, "TRABAJO", estado.trabajo)
+    monkeypatch.setattr(pg, "_rescatar", lambda: False)
+    monkeypatch.setattr(pg, "_este_programa", lambda: "el mismo")
+    monkeypatch.setattr(pg, "_version", lambda: estado.mirado // 3)
+    monkeypatch.setattr(pg, "_traer_lo_nuevo", mirar)
+    monkeypatch.setattr(pg, "_lanzar_pasada", pasada)
+    monkeypatch.setattr(pg, "_entregar", lambda partes, _trabajo: estado.entregas.append(len(partes)) or True)
+    monkeypatch.setattr(pg.time, "sleep", lambda _segundos: None)
+    return estado
+
+
+def test_repite_con_cada_correccion_hasta_que_sale_todo_bien(sola):
+    sola.codigos = [pg.CON_FALLOS, pg.CON_FALLOS, 0]
+
+    pg._hasta_que_salga_todo()
+
+    assert sola.pasadas == [0, 3, 6]  # ni antes de que llegue la correccion, ni despues de salir todo bien
+    assert sola.entregas == [1, 1, 1]
+
+
+def test_si_no_se_puede_subir_insiste_antes_de_seguir(sola, monkeypatch):
+    intentos = iter([False, False, True])
+    monkeypatch.setattr(pg, "_entregar", lambda _partes, _trabajo: next(intentos))
+    sola.codigos = [0]
+
+    pg._hasta_que_salga_todo()
+
+    assert next(intentos, "ninguno") == "ninguno"
+
+
+def test_un_resultado_rescatado_se_entrega_sin_repetir_la_pasada(sola, monkeypatch):
+    sola.trabajo.mkdir()
+    (sola.trabajo / pg._Partes.nombre(1)).write_text("rescatado", encoding="utf-8")
+    monkeypatch.setattr(pg, "_rescatar", lambda: True)
+    sola.codigos = [0]
+
+    pg._hasta_que_salga_todo()
+
+    assert (sola.entregas, sola.pasadas) == ([1, 1], [3])
+
+
+@pytest.mark.parametrize("acaba, pasadas", [(0, [0]), (1, [0, 3])])
+def test_si_cambia_este_programa_sigue_el_nuevo_y_si_falla_continua_el_de_antes(sola, monkeypatch, acaba, pasadas):
+    """Si el nuevo no arranca y el de antes ya no esta, nadie podria mandar otra correccion."""
+    monkeypatch.setattr(pg, "_este_programa", lambda: "el nuevo" if sola.mirado else "el de antes")
+    monkeypatch.setattr(pg.subprocess, "Popen", lambda orden: orden)
+    monkeypatch.setattr(pg, "_hasta_que_acabe", lambda _proceso: acaba)
+    sola.codigos = [pg.CON_FALLOS, 0]
+
+    pg._hasta_que_salga_todo()
+
+    assert sola.pasadas == pasadas
+
+
+@pytest.mark.parametrize("codigo, dice", [
+    ("import time; time.sleep(120)", "cortada: se habia colgado"),
+    ("raise RuntimeError('no arranca')", "RuntimeError: no arranca"),
+])
+def test_una_pasada_que_no_llega_al_final_deja_dicho_por_que(tmp_path, monkeypatch, codigo, dice):
+    pasada = tmp_path / "pasada.py"
+    pasada.write_text(codigo, encoding="utf-8")
+    monkeypatch.setattr(pg, "__file__", str(pasada))
+    monkeypatch.setattr(pg, "TRABAJO", tmp_path)
+    monkeypatch.setattr(pg, "LIMITE_PASADA", 3 - 30 * pg.MINUTO)
+    hecho = tmp_path / pg._Partes.nombre(1)
+    hecho.write_text("lo que le dio tiempo a hacer", encoding="utf-8")
+
+    assert pg._lanzar_pasada() == pg.CON_FALLOS
+
+    texto = hecho.read_text(encoding="utf-8")
+    assert texto.startswith(pg.CABECERA) and dice in texto and "lo que le dio tiempo a hacer" in texto
+
+
+@pytest.mark.parametrize("limite, estados, codigo, subidas", [
+    (60.0, [pg.OK, pg.OK, pg.BLOQUEADO], 0, 1),  # la automejora no cuenta: necesita una clave de OpenAI
+    (60.0, [pg.FALLO, pg.OK, pg.BLOQUEADO], pg.CON_FALLOS, 1),
+    (-1.0, [pg.OK, pg.OK, pg.OK], pg.CON_FALLOS, 0),  # sin tiempo no empieza ningun paso
+])
+def test_una_pasada_solo_es_perfecta_si_sale_bien_todo(prueba, monkeypatch, limite, estados, codigo, subidas):
+    subido: List[Any] = []
+    monkeypatch.setattr(pg, "LIMITE_PASADA", limite)
+    monkeypatch.setattr(pg, "_empezar_o_seguir", lambda: prueba)
+    monkeypatch.setattr(pg, "subir", subido.append)
+    monkeypatch.setattr(pg, "pasos", lambda: [
+        _paso(lambda _prueba, estado=estado: (estado, "x"), clave)
+        for clave, estado in zip(("equipo", "sin_ventanas", "automejora"), estados)])
+
+    assert pg._pasada() == codigo
+
+    assert len(subido) == subidas  # el paso largo se sube sin esperar al final
+    assert (prueba.trabajo / pg._Partes.nombre(1)).is_file()
 
 
 def test_las_ordenes_que_abren_el_navegador_van_despues_de_las_pruebas_que_lo_necesitan_cerrado():
     claves = [paso.clave for paso in pg.pasos()]
     assert len(set(claves)) == len(claves)
     assert claves.index("dependencias") < claves.index("con_ventanas") < claves.index("ordenes")
-
-
-@pytest.mark.parametrize("codigo, salida, veredicto", [
-    (0, "RESUMEN: pedi 'abre', he oido 'abre'\n", (pg.OK, "pedi 'abre', he oido 'abre'")),
-    (1, "RESUMEN: no puedo usar el microfono: sin permiso\n", (pg.FALLO, "no puedo usar el microfono: sin permiso")),
-    (2, "RESUMEN: no ha hablado nadie\n", (pg.SALTADO, "no ha hablado nadie")),
-    (None, "", (pg.FALLO, "no ha terminado (codigo None)")),
-])
-def test_tu_orden_de_voz_se_pide_al_principio_y_si_no_hay_nadie_se_sigue(
-        prueba, monkeypatch, capsys, codigo, salida, veredicto):
-    def escuchar(_prueba: Any, nombre: str, *_args: Any, **_kwargs: Any) -> Any:
-        (prueba.trabajo / (nombre + ".log")).write_text(salida, encoding="utf-8")
-        return codigo
-
-    monkeypatch.setattr(pg, "ejecutar", escuchar)
-
-    assert pg.paso_tu_voz(prueba) == veredicto
-    assert pg.ORDEN_HABLADA in capsys.readouterr().out
-    claves = [paso.clave for paso in pg.pasos()]
-    assert claves.index("dependencias") < claves.index("tu_voz") < claves.index("sin_ventanas")
 
 
 # ---------------------------------------------------------------------------
@@ -309,12 +403,6 @@ def test_un_programa_que_no_dice_nada_se_corta_y_uno_que_habla_no(prueba):
     habla = "import time\nfor _ in range(12):\n    print('voy'); time.sleep(0.6)"  # mas de lo que se espera a uno callado
     assert pg.ejecutar(prueba, "callado", pg.python("-c", callado), 100.0, 2.0) is None
     assert pg.ejecutar(prueba, "habla", pg.python("-c", habla), 100.0, 5.0) == 0
-
-
-def test_solo_sale_por_pantalla_lo_que_es_para_quien_la_pasa(prueba, capsys):
-    assert pg.ejecutar(prueba, "voz", pg.python("-c", "print('interno'); print('>>> Habla ahora')")) == 0
-    dicho = capsys.readouterr().out
-    assert "Habla ahora" in dicho and "interno" not in dicho
 
 
 def test_ctrl_c_salta_solo_lo_que_estaba_en_marcha(prueba, monkeypatch):
@@ -818,7 +906,7 @@ def test_el_resultado_llega_aunque_git_avise_de_los_finales_de_linea(clon, capsy
     prueba = pg.Prueba(empezada="2026-12-26 10:00", trabajo=pg.TRABAJO)
     prueba.guardar()
 
-    pg._final(prueba)
+    assert pg._entregar(pg._escribir_resultado(prueba), pg.TRABAJO) is True
 
     assert "Empezada: 2026-12-26 10:00" in _en_github(clon)
     assert "SUBIDO A GITHUB" in capsys.readouterr().out
@@ -837,6 +925,7 @@ def test_el_resultado_que_se_perdio_se_rescata_del_almacen_de_git(clon, monkeypa
 
     assert pg._rescatar() is True
 
+    assert pg._entregar(sorted(pg.TRABAJO.iterdir()), pg.TRABAJO) is True
     assert _en_github(clon) == pg.CABECERA + "\nEmpezada: 2026-12-25 18:40\n"
 
 
@@ -861,17 +950,3 @@ def test_una_mezcla_del_usuario_a_medias_no_se_deshace(git):
     git.mezcla_a_medias = True
     assert pg._traer_lo_nuevo() is False
     assert "merge" not in git.nombres and "stash" not in git.nombres
-
-
-@pytest.mark.parametrize("ahora, relanzada", [("nueva", True), ("la misma", False)])
-def test_si_baja_otra_version_sigue_con_ella(monkeypatch, ahora, relanzada):
-    versiones, llamadas = ["la misma", ahora], []
-    monkeypatch.setattr(pg, "_version", lambda: versiones.pop(0))
-    monkeypatch.setattr(pg, "_traer_lo_nuevo", lambda: True)
-    monkeypatch.setattr(pg.subprocess, "call", lambda orden: llamadas.append(orden) or 0)
-    if relanzada:
-        with pytest.raises(SystemExit):
-            pg._actualizar()
-    else:
-        pg._actualizar()
-    assert len(llamadas) == int(relanzada)

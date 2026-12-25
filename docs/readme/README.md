@@ -230,7 +230,6 @@ Herramientas de `scripts/`:
 | `medir_corpus_voz.py`, `registrar_candidatos_inventario.py`, `diagnostico_calibracion_windows.py`, `bbdd_github.py` | Precision de la voz, aplicaciones del ultimo escaneo, estado de la calibracion y copia de la base de inventario (README_DATA y README_TESTS). |
 | `prueba_global.py` | La prueba global, que no pregunta nada (README_TESTS, seccion 16). Se abre con `prueba_global.bat` o `prueba_global.command`. |
 | `probar_voz.py` | JARVIS dice unas frases y las transcribe el mismo, sin altavoces ni microfono: dice si se entiende lo que habla y si entiende las ordenes. |
-| `probar_microfono.py` | Pide que digas una orden por el microfono y ensena que ha oido y que ha entendido, sin ejecutarla ni guardar el sonido. |
 | `cerrar_unidad_windows.ps1` | Lo lanza `cerrar_unidad.bat`: pasa las pruebas en Windows y sube los resultados. |
 
 ## 5. Cerebro, oido, boca y herramientas

@@ -15,13 +15,13 @@ if not defined PYCMD (
 )
 if not defined PYCMD (
     echo No he podido instalar Python 3.14. Descargalo de https://www.python.org/downloads/
-    pause
+    timeout /t 60 /nobreak >nul
     exit /b 1
 )
 
 rem En una sola linea: la prueba puede bajar una version nueva de este fichero, y Windows
 rem lo va leyendo del disco segun lo ejecuta.
-%PYCMD% scripts\prueba_global.py %* & echo. & pause & exit /b
+%PYCMD% scripts\prueba_global.py %* & timeout /t 60 /nobreak >nul & exit /b
 
 :buscar
 if exist "venv\Scripts\python.exe" set PYCMD="venv\Scripts\python.exe"

@@ -118,9 +118,9 @@ MAS DECISIONES, POR SI ALGO FALLA Y HAY QUE BUSCAR POR QUE
    actualizar, lo aparta con git stash. Si me equivoque: puede instalar algo que no querias.
  - Tres pruebas de verdad fallaban si tenias abierto Chrome, el Bloc de notas o la calculadora. Ahora se saltan y lo dicen: nadie va a
    cerrarlos a mitad. Si me equivoque: con ellos abiertos, eso se queda sin probar.
- - Como suena la voz no lo comprueba la prueba: hace falta alguien que escuche. El microfono si: al principio pide que digas una orden,
-   una sola vez, y apunta que ha oido y que ha entendido. Lo que entienda de esa frase va al resultado, que es publico. Si oye otra
-   cosa (la tele, una conversacion) no la escribe, y el sonido no se guarda.
+ - El microfono de verdad y como suena la voz no los comprueba la prueba: hace falta alguien que hable y escuche.
+ - La prueba global se repite sola: sube el resultado, espera correcciones en GitHub y vuelve a empezar, hasta que salga todo bien. Una
+   pasada no puede durar mas de tres horas y media. La automejora no cuenta para que este todo bien: necesita una clave de OpenAI.
  - Una prueba que pasa de 5 minutos (10 si abre ventanas) se da por colgada y cuenta como fallo. Si me equivoque: una lenta pero sana
    saldra mal, y el resultado dira cuanto tardan las mas lentas.
  - "Busca X en internet" (o en Google, o en la web) abre la busqueda en Google sin preguntar al modelo.
