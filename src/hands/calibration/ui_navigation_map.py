@@ -127,6 +127,7 @@ def build_navigation_map(
             "reachable": path is not None,
             "visible_elements": list(state.visible_elements),
             "labels": list(snapshot.get("labels", []) or []),
+            "selected": list(snapshot.get("selected", []) or []),
             "window_client": snapshot.get("window_client"),
             "geometry": {**environment, "client_size": _size_of(snapshot.get("window_client"))},
             "elements": list(snapshot.get("elements", []) or []),
@@ -392,8 +393,11 @@ class UINavigator:
         la hora) las etiquetas ``identificador|nombre`` que DISTINGUEN el
         estado esperado del anterior (``from_state_id``) estan presentes en
         al menos ESTADO_SIMILITUD_MINIMA. Asi "Chat con Lucia" no pasa por
-        "Chat con Manolito" aunque la estructura sea identica.
+        "Chat con Manolito" aunque la estructura sea identica. Si ademas esta
+        elegido el mismo apartado, basta con SAME_PLACE_SIMILARITY.
         """
+        from src.hands.calibration.ui_exploration import SAME_PLACE_SIMILARITY
+
         if observed.state_id == state_id:
             return True, 1.0
         esperadas = set(self._state(state_id).get("labels") or [])
@@ -406,7 +410,9 @@ class UINavigator:
                 esperadas = distintivas
         vistas = self.explorer.state_labels(observed)
         parecido = float(len(esperadas & vistas)) / float(len(esperadas))
-        return parecido >= ESTADO_SIMILITUD_MINIMA, parecido
+        elegidos = set(self._state(state_id).get("selected") or [])
+        mismo_apartado = bool(elegidos) and elegidos == self.explorer.selected_keys(observed)
+        return parecido >= (SAME_PLACE_SIMILARITY if mismo_apartado else ESTADO_SIMILITUD_MINIMA), parecido
 
     def reset_to_root(self) -> Any:
         """Reinicia la aplicacion propia y comprueba que esta en la raiz."""

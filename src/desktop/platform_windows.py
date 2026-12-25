@@ -234,6 +234,9 @@ OVERLAY_MIN_AREA_RATIO = 0.01
 WINDOW_STATE_TIMEOUT = 2.0
 FOREGROUND_TIMEOUT = 1.0
 POLL_INTERVAL = 0.03
+# Un movimiento del raton del usuario que estuviera en cola devuelve el puntero a donde estaba: se vuelve a llevar.
+POINTER_ATTEMPTS = 3
+POINTER_RETRY_SECONDS = 0.02
 
 ScrollAmount_SmallDecrement = 1
 ScrollAmount_NoAmount = 2
@@ -2184,22 +2187,24 @@ class WindowsDesktopAdapter(DesktopPlatformAdapter):
                     "El punto no pertenece a ningun monitor",
                     requested=[target_x, target_y],
                 )
-            if not api.SetCursorPos(target_x, target_y):
-                return self._fail(
-                    operation, PlatformErrorCode.NATIVE_ERROR, "SetCursorPos fallo",
-                    native_error="error %s" % api.last_error(),
-                )
-            position = self._pointer(api)
-            if position is None:
-                return self._fail(
-                    operation, PlatformErrorCode.NATIVE_ERROR,
-                    "No se pudo leer la posicion real tras mover el puntero",
-                )
-            return PlatformResult.success(
-                position,
-                requested=[target_x, target_y],
-                error_px=max(abs(position.x - target_x), abs(position.y - target_y)),
-            )
+            attempt = 0
+            while True:
+                attempt += 1
+                if not api.SetCursorPos(target_x, target_y):
+                    return self._fail(
+                        operation, PlatformErrorCode.NATIVE_ERROR, "SetCursorPos fallo",
+                        native_error="error %s" % api.last_error(),
+                    )
+                position = self._pointer(api)
+                if position is None:
+                    return self._fail(
+                        operation, PlatformErrorCode.NATIVE_ERROR,
+                        "No se pudo leer la posicion real tras mover el puntero",
+                    )
+                error_px = max(abs(position.x - target_x), abs(position.y - target_y))
+                if error_px <= 1 or attempt >= POINTER_ATTEMPTS:
+                    return PlatformResult.success(position, requested=[target_x, target_y], error_px=error_px)
+                time.sleep(POINTER_RETRY_SECONDS)
 
         return self._run(operation, _impl)
 

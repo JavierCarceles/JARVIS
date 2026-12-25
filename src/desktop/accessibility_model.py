@@ -436,6 +436,7 @@ def normalize_uia_element(
             "handle": getattr(element, "handle", 0),
             "parent_handle": getattr(element, "parent_handle", 0),
             "framework_id": str(getattr(element, "framework_id", "") or ""),
+            "is_selected": bool(getattr(element, "is_selected", False)),
         },
     )
 

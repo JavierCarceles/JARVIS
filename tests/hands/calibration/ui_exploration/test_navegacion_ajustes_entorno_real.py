@@ -27,12 +27,38 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import unittest
 from pathlib import Path
 
 from src.desktop.native_imports import is_windows
 
 ACCIONES_DE_NAVEGACION = {"navigate", "select_tab", "open_menu", "expand"}
+
+
+def _sin_textos(dato):
+    """Lo que va entre comillas son textos de la pantalla, y en Configuracion salen el nombre y el correo de la cuenta."""
+    return re.sub(r"'[^'\n]{0,300}'", "'...'", str(dato))
+
+
+def _que_es(ref):
+    return "%s/%s" % (ref.get("native_role"), ref.get("identifier"))
+
+
+def _resumen_del_mapa(mapa):
+    """Pantallas, clics y caminos repetidos, sin los nombres de lo pulsado."""
+    lineas = []
+    for state_id, estado in mapa["states"].items():
+        camino = " -> ".join(_que_es(paso["element_ref"]) for paso in estado["path_from_root"] or [])
+        lineas.append("  estado %s prof=%d camino=[%s] elementos=%d elegidos=%d" % (
+            state_id[:8], estado["depth"], camino, len(estado["elements"]), len(estado.get("selected") or [])))
+    for transicion in mapa["transitions"]:
+        lineas.append("  %s -> vuelta %s (%s)" % (
+            _que_es(transicion["element_ref"]), transicion["return_action"], transicion["verified_return"]))
+    for state_id, visto in ((mapa.get("path_verification") or {}).get("states") or {}).items():
+        lineas.append("  camino a %s: %s, parecido %s" % (
+            state_id[:8], _sin_textos(visto["reason"]) or "bien", [paso["similarity"] for paso in visto["steps"]]))
+    return "\n".join(lineas)
 
 
 class TestNavegacionAjustesEntornoReal(unittest.TestCase):
@@ -54,10 +80,10 @@ class TestNavegacionAjustesEntornoReal(unittest.TestCase):
         ruta = cls.exploracion.get("ui_map_path")
         cls.mapa = json.loads(Path(ruta).read_text(encoding="utf-8")) if ruta and Path(ruta).exists() else None
         print("\n[NAVEGACION AJUSTES] etapa_fallida=%s error=%s tiempos=%s" % (
-            cls.report.stage_failed, cls.report.error, (cls.report.metrics or {}).get("timings")))
+            cls.report.stage_failed, _sin_textos(cls.report.error), (cls.report.metrics or {}).get("timings")))
         metricas = cls.report.metrics or {}
         # Por que la deteccion no da controles: ventana elegida y que aporto cada fuente.
-        print("[NAVEGACION AJUSTES] deteccion: %s" % {
+        print("[NAVEGACION AJUSTES] deteccion: %s" % ({
             "ventana": cls.report.window,
             "contenido_alojado": metricas.get("hosted_content"),
             "nodos_arbol": metricas.get("tree_nodes"),
@@ -65,20 +91,18 @@ class TestNavegacionAjustesEntornoReal(unittest.TestCase):
             "deteccion_visual": metricas.get("visual_detection"),
             "qwen3vl": metricas.get("qwen3vl"),
             "puerta": {"aceptados": metricas.get("gate_accepted"), "rechazados": metricas.get("gate_rejected")},
-            "avisos": cls.report.warnings,
-        })
-        print("[NAVEGACION AJUSTES] exploracion: %s" % {
-            k: cls.exploracion.get(k) for k in ("states", "transitions", "actions_performed", "elapsed_seconds",
-                                                 "aborted", "abort_reason", "path_verification", "ui_map_path")})
+            "avisos": [_sin_textos(aviso) for aviso in cls.report.warnings],
+        },))
+        print("[NAVEGACION AJUSTES] exploracion: %s motivo=%s" % (
+            {k: cls.exploracion.get(k) for k in ("states", "transitions", "actions_performed", "elapsed_seconds",
+                                                 "aborted", "path_verification", "ui_map_path")},
+            _sin_textos(cls.exploracion.get("abort_reason"))))
         if cls.mapa:
-            for state_id, estado in cls.mapa["states"].items():
-                camino = " -> ".join(p["element_ref"].get("name", "?") for p in (estado["path_from_root"] or []))
-                print("  estado %s prof=%d camino=[%s] elementos=%d"
-                      % (state_id[:8], estado["depth"], camino, len(estado["elements"])))
+            print(_resumen_del_mapa(cls.mapa))
 
     def test_01_calibracion_y_exploracion(self):
-        self.assertTrue(self.report.success, "%s: %s" % (self.report.stage_failed, self.report.error))
-        self.assertFalse(self.exploracion.get("aborted"), self.exploracion.get("abort_reason"))
+        self.assertTrue(self.report.success, "%s: %s" % (self.report.stage_failed, _sin_textos(self.report.error)))
+        self.assertFalse(self.exploracion.get("aborted"), _sin_textos(self.exploracion.get("abort_reason")))
         self.assertIsNotNone(self.mapa, "debe guardarse el mapa JSON")
         self.assertGreaterEqual(len(self.mapa["states"]), 3)
 
@@ -86,16 +110,17 @@ class TestNavegacionAjustesEntornoReal(unittest.TestCase):
         self.assertIsNotNone(self.mapa)
         self.assertTrue(self.mapa["transitions"])
         for transicion in self.mapa["transitions"]:
-            self.assertIn(transicion["action"], ACCIONES_DE_NAVEGACION, transicion)
+            cual = _que_es(transicion["element_ref"])
+            self.assertIn(transicion["action"], ACCIONES_DE_NAVEGACION, cual)
             evidencia = transicion["evidence"]
             if transicion["action"] != "expand":
-                self.assertEqual(evidencia.get("method"), "click", transicion)
-                self.assertTrue(evidencia.get("pointer_ok"), transicion)
+                self.assertEqual(evidencia.get("method"), "click", cual)
+                self.assertTrue(evidencia.get("pointer_ok"), cual)
 
     def test_03_caminos_reproducidos_con_coordenadas_guardadas(self):
         verificacion = self.exploracion.get("path_verification")
         self.assertIsNotNone(verificacion, "la profundidad completa debe reproducir los caminos")
-        self.assertEqual(verificacion["failed"], 0, self.mapa.get("path_verification") if self.mapa else None)
+        self.assertEqual(verificacion["failed"], 0, verificacion)
         self.assertGreater(verificacion["ok"], 0)
 
     def test_04_elementos_con_coordenadas(self):

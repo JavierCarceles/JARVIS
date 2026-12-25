@@ -56,6 +56,9 @@ CONTROL_PATTERNS = (
     "LegacyIAccessible",
 )
 
+# Propiedad de UIA (UIA_SelectionItemIsSelectedPropertyId): si el elemento esta elegido.
+SELECTION_ITEM_IS_SELECTED = 30079
+
 # Patrones que indican capacidad de interaccion/actionable
 ACTIONABLE_PATTERNS = {
     "Invoke",
@@ -374,6 +377,7 @@ class UIAutomationElement:
     patterns: List[str] = field(default_factory=list)
     depth: int = 0
     source: str = "uia"
+    is_selected: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -386,6 +390,7 @@ class UIAutomationElement:
             "process_id": self.process_id,
             "runtime_id": list(self.runtime_id),
             "is_enabled": self.is_enabled,
+            "is_selected": self.is_selected,
             "is_offscreen": self.is_offscreen,
             "visible": self.visible,
             "handle": self.handle,
@@ -776,6 +781,7 @@ class UIAutomationAdapter:
             patterns=list(patterns),
             depth=depth,
             source="uia",
+            is_selected=_is_selected(getattr(info, "element", None), patterns),
         )
 
     def _read_offscreen(self, info: UIAElementInfo) -> bool:
@@ -996,6 +1002,7 @@ class UIAutomationAdapter:
             patterns=list(patterns),
             depth=depth,
             source="com",
+            is_selected=_is_selected(elem, patterns),
         )
 
     def _collect_patterns_com(self, elem: Any) -> List[str]:
@@ -1027,6 +1034,16 @@ class UIAutomationAdapter:
             return str(value or "")
         except Exception:
             return ""
+
+
+def _is_selected(element: Any, patterns: List[str]) -> bool:
+    """Si es la pestana, el apartado o el elemento de lista elegido ahora. Solo lee: no ejecuta nada."""
+    if "SelectionItem" not in patterns:
+        return False
+    try:
+        return bool(element.GetCurrentPropertyValue(SELECTION_ITEM_IS_SELECTED))
+    except Exception:
+        return False
 
 
 def _pattern_id(pattern_name: str) -> Optional[int]:

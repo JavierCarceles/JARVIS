@@ -261,7 +261,8 @@ class TestMouseCoordinateTransformEntornoReal(unittest.TestCase):
             )
             self.assertTrue(
                 verification.ok,
-                "Puntero no verificado en %s: %s" % (monitor.display_id, verification.reason),
+                "Puntero no verificado en %s: %s (pedido %s, quedo en %s)" % (
+                    monitor.display_id, verification.reason, target, verification.actual),
             )
             self.assertIsNotNone(verification.error_px, "error_px no medido en %s" % monitor.display_id)
             self.assertLessEqual(

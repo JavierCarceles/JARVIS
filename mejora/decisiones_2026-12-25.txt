@@ -36,6 +36,10 @@ LO QUE CAMBIA PARA TI AL USARLO
  - "Abre Chrome en la otra pantalla" y "en la segunda" valen: es la pantalla 2.
  - La voz dice los numeros (antes se los saltaba), la enie y la jota, con la zeta y las erres del espanol, y pone el acento donde va: lo
    ponia al principio de cada palabra. Suena distinto: eso no lo he podido escuchar, solo se mide si JARVIS se entiende a si mismo.
+   Comparado en Windows con los sonidos mas parecidos del ingles: 0,96 frente a 0,84 de parecido. Se quedan los del espanol.
+ - Configuracion de Windows cambia las tarjetas de su portada cada vez que se carga. JARVIS sabe ahora que apartado esta elegido y con eso
+   reconoce la pantalla: vuelve con un clic en vez de probarlos todos. Lo que ya esta elegido no se pulsa.
+ - Si el raton no llega a donde se le manda, se vuelve a llevar hasta tres veces antes de darlo por fallido.
  - Tienes 60 segundos para contestar una pregunta desde que termina de decirla. Si en vez de contestar das otra orden ("abre Chrome",
    "no, mejor abre Chrome"), olvida la pregunta y hace la orden.
  - A "que hora es" y "que dia es hoy" contesta con la hora del ordenador: antes se la inventaba. "Busca gatos" abre la busqueda en

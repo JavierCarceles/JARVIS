@@ -54,6 +54,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
+from copy import copy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Deque, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
@@ -163,6 +164,9 @@ TITLE_BAR_SUBROLES = frozenset({"AXCloseButton", "AXMinimizeButton", "AXZoomButt
 
 # Cuantas veces ``settle_timeout`` se espera a que acabe de cargar un estado al que se vuelve.
 LOADING_PATIENCE = 5
+# Parecido que basta si sigue elegido el mismo apartado: la portada de Configuracion cambia sus tarjetas cada vez que se
+# carga (0,79 medido). Sin esa prueba se exige ``return_similarity``.
+SAME_PLACE_SIMILARITY = 0.6
 
 # Boton atras de la aplicacion, por su etiqueta o su identificador normalizados.
 BACK_LABELS = frozenset({"atras", "volver", "volver atras", "ir atras", "regresar", "back", "go back"})
@@ -1019,6 +1023,8 @@ class DeepUIExplorer:
         self._pointer_verifier = pointer_verifier
         self._last_evidence: Dict[str, Any] = {}
         self._resets = 0
+        # Id de lo observado -> id del estado que es: el mismo o, si solo ha cambiado su contenido, el del conocido.
+        self._known_as: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Control externo
@@ -1106,7 +1112,7 @@ class DeepUIExplorer:
             window_ids=frozenset(window_ids),
             trees=trees,
             signature=signature,
-            state_id=state_id,
+            state_id=self._known_as.get(state_id, state_id),
             window_fingerprint=window_fp,
             tree_hash=tree_hash,
             foreground_pid=foreground_pid,
@@ -1127,13 +1133,22 @@ class DeepUIExplorer:
             previous = current
         return previous
 
-    def _observe_back(self, expected: _ObservedState) -> _ObservedState:
-        """Observa si se ha vuelto a ``expected``. Si lo que se ve es suyo pero falta algo, es que aun esta cargando: espera."""
-        deadline = time.monotonic() + LOADING_PATIENCE * max(0.0, float(self.budget.settle_timeout))
+    def _loading_deadline(self) -> float:
+        return time.monotonic() + LOADING_PATIENCE * max(0.0, float(self.budget.settle_timeout))
+
+    def _observe_back(self, expected: _ObservedState, by_section: bool = False) -> _ObservedState:
+        """Observa si se ha vuelto a ``expected``. Si lo que se ve es suyo pero falta algo, es que aun esta cargando: espera.
+
+        ``by_section``: se ha pulsado un apartado y basta con estar en el mismo sitio (ver ``_same_place``).
+        """
+        reached = self._same_place if by_section else self._returned
+        deadline = self._loading_deadline()
         while True:
             current = self._observe()
-            if self._returned(expected, current) or time.monotonic() >= deadline:
+            if reached(expected, current) or time.monotonic() >= deadline:
                 return current
+            if by_section and self._same_section(expected, current):
+                continue
             strange = len(current.signature - expected.signature)
             if strange > (1.0 - float(self.budget.return_similarity)) * len(expected.signature):
                 return current  # hay cosas que no son de ese estado: es otro
@@ -1350,14 +1365,47 @@ class DeepUIExplorer:
         result = self.adapter.press_keys(["escape"])
         return bool(result.ok)
 
-    def _returned(self, expected: _ObservedState, current: _ObservedState) -> bool:
+    def selected_keys(self, observed: _ObservedState) -> Set[str]:
+        """Apartados, pestanas y elementos de lista elegidos: dicen donde se esta aunque cambie el contenido."""
+        return {
+            self.element_key(node, observed.tree_for(node))
+            for node in observed.nodes() if (node.raw or {}).get("is_selected")
+        }
+
+    def _same_section(self, expected: _ObservedState, current: _ObservedState) -> bool:
+        chosen = self.selected_keys(expected)
+        return bool(chosen) and chosen == self.selected_keys(current)
+
+    def _same_place(self, expected: _ObservedState, current: _ObservedState) -> bool:
+        """``expected``, aunque parte de su contenido sea otro. Solo tras volver a el: un menu abierto encima tambien lo cumple."""
+        return self._returned(
+            expected, current, SAME_PLACE_SIMILARITY if self._same_section(expected, current) else None)
+
+    def _recognized(self, observed: _ObservedState, state_id: str) -> _ObservedState:
+        """Lo observado es ``state_id``: lleva ese id, tambien cuando se vuelva a ver igual."""
+        if observed.state_id == state_id:
+            return observed
+        self._known_as.setdefault(observed.state_id, state_id)
+        known = copy(observed)  # la observacion tambien puede ser la de despues del clic, que conserva su id
+        known.state_id = state_id
+        return known
+
+    @staticmethod
+    def _already_there(node: AccessibilityNode, action: str) -> bool:
+        """El apartado o la pestana donde ya se esta: pulsarlo no lleva a otro sitio y puede recargar la pagina."""
+        return action in (ACTION_NAVIGATE, ACTION_SELECT_TAB) and bool((node.raw or {}).get("is_selected"))
+
+    def _returned(
+        self, expected: _ObservedState, current: _ObservedState, similarity: Optional[float] = None
+    ) -> bool:
         # Mismo numero de ventanas y misma presencia de la principal (los ids
         # cambian si la aplicacion se reinicio para volver a la raiz).
         if len(current.window_ids) != len(expected.window_ids) or current.main_present != expected.main_present:
             return False
         if current.state_id == expected.state_id:
             return True
-        return _similarity(current.signature, expected.signature) >= float(self.budget.return_similarity)
+        needed = float(self.budget.return_similarity) if similarity is None else similarity
+        return _similarity(current.signature, expected.signature) >= needed
 
     def _return_to(
         self,
@@ -1407,8 +1455,9 @@ class DeepUIExplorer:
                 ok = self._press_back(current)
             if not ok:
                 continue
-            current = self._observe_back(expected)
-            if self._returned(expected, current):
+            by_section = method == RETURN_SELECT_PREVIOUS_TAB
+            current = self._observe_back(expected, by_section)
+            if self._same_place(expected, current) if by_section else self._returned(expected, current):
                 return True, method, current
         return False, "+".join(attempts) or "none", current
 
@@ -1458,14 +1507,17 @@ class DeepUIExplorer:
             and n.node_id != selected.node_id
             and n.native_role in roles
         ]
+        # El que estaba elegido antes, el primero: suele bastar con pulsar ese.
+        chosen = self.selected_keys(expected)
+        siblings.sort(key=lambda n: self.element_key(n, tree) not in chosen)
         for sibling in siblings:
             allowed, _ = self.policy.is_allowed(sibling, action)
             if not allowed:
                 continue
             ref = element_reference(sibling, tree)
             self._perform(sibling, action)
-            observed = self._observe_back(expected)
-            if self._returned(expected, observed):
+            observed = self._observe_back(expected, by_section=True)
+            if self._same_place(expected, observed):
                 return True
             relocated = self._locate(observed, ref)
             if relocated is None:
@@ -1651,6 +1703,7 @@ class DeepUIExplorer:
             # estados con la misma estructura y distinto contenido ("Chat con
             # Manolito" frente a "Chat con Lucia").
             "labels": sorted(self.state_labels(observed)),
+            "selected": sorted(self.selected_keys(observed)),
             "window_client": list(client) if client is not None else None,
             "windows": len(observed.window_ids),
             "elements": elements,
@@ -1684,12 +1737,16 @@ class DeepUIExplorer:
         window_id, pid = outcome
         self._main_window_id = int(window_id)
         self._pid = int(pid) if pid else None
-        observed = self._observe_back(root)
-        if observed.state_id != root.state_id and not self._returned(root, observed):
-            raise ExplorationAbort(
-                "tras reiniciar, la aplicacion no esta en el estado raiz (%s)" % _difference(root.signature, observed.signature))
+        deadline = self._loading_deadline()
+        observed = self._observe()
+        while not self._same_place(root, observed):
+            if time.monotonic() >= deadline:
+                raise ExplorationAbort("tras reiniciar, la aplicacion no esta en el estado raiz (elegidos %d y %d; %s)" % (
+                    len(self.selected_keys(root)), len(self.selected_keys(observed)),
+                    _difference(root.signature, observed.signature)))
+            observed = self._observe()
         self._baseline_windows = observed.window_ids
-        return observed
+        return self._recognized(observed, root.state_id)
 
     def explore(
         self,
@@ -1722,6 +1779,7 @@ class DeepUIExplorer:
         self._started_at = time.monotonic()
         self._actions = 0
         self._elapsed_before = 0.0
+        self._known_as.clear()
 
         state_map = UIStateMap(self.app_id)
         result = ExplorationResult(state_map=state_map)
@@ -1766,6 +1824,7 @@ class DeepUIExplorer:
             state_map.add_state(self._state_node(root, 0))
             state_map.root_state_id = root.state_id
             frontier.append([])
+        self._known_as.update((state_id, state_id) for state_id in state_map.states)
         self._record_physical(result, root, 0)
         self._resets = 0
 
@@ -1812,7 +1871,7 @@ class DeepUIExplorer:
                         interrupted = True
                         break
                     action = self.policy.candidate_action(node)
-                    if action is None:
+                    if action is None or self._already_there(node, action):
                         continue
                     tree = current.tree_for(node)
                     ref = element_reference(node, tree)
@@ -1867,6 +1926,7 @@ class DeepUIExplorer:
                         result.no_effect.append({"element_ref": ref, "action": action, "evidence": evidence})
 
                     is_new = state_map.add_state(self._state_node(after, depth + 1))
+                    self._known_as.setdefault(after.state_id, after.state_id)
                     if after.state_id != current.state_id:
                         self._record_physical(result, after, depth + 1)
                     ok, method, back = self._return_to(current, ref, action, after)
@@ -1901,7 +1961,8 @@ class DeepUIExplorer:
                             "no se pudo volver al estado anterior tras %s sobre %r"
                             % (action, ref.get("name") or ref.get("identifier"))
                         )
-                    current = back
+                    # Es el mismo estado aunque haya cambiado algo (la hora, una tarjeta): si no, los caminos se cortan.
+                    current = self._recognized(back, current.state_id)
                     if after.state_id not in result.visited:
                         result.visited.append(after.state_id)
                     if mode == "branch" and self._target_visible(after, target_ref):
