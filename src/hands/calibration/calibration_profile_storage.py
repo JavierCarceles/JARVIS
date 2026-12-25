@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.core.log import get_logger
 
@@ -526,7 +526,10 @@ class CalibrationProfileStore:
         if self._conn is None:
             # Conexion propia en modo autocommit: las transacciones se abren y
             # cierran explicitamente (BEGIN IMMEDIATE / COMMIT / ROLLBACK).
-            conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=10.0)
+            # check_same_thread: el almacen es uno por proceso y cada accion corre en un
+            # hilo nuevo; el candado de la clase ya ordena los accesos.
+            conn = sqlite3.connect(
+                str(self.db_path), isolation_level=None, timeout=10.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=10000")
@@ -868,6 +871,13 @@ class CalibrationProfileStore:
             p for p in self.list_profiles(app_id)
             if p.is_active and p.status == CalibrationState.VALIDADO
         ]
+
+    def calibrated_app_ids(self) -> List[str]:
+        """Aplicaciones con un perfil VALIDADO activo en este equipo."""
+        return sorted({
+            p.app_id for p in self.list_profiles()
+            if p.is_active and p.status == CalibrationState.VALIDADO
+        })
 
     def get_control(self, app_id: str, control_id: str) -> Optional[CalibratedControlRecord]:
         """Control del perfil activo mas reciente de la aplicacion."""

@@ -10,23 +10,41 @@ Implementa:
 - Manejo avanzado de cache para rendimiento
 """
 
+import copy
 import json
 import os
+import re
 import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Dict, Optional, Union, Tuple
+from typing import Any, List, Dict, Optional, Union
 from enum import Enum
 from dataclasses import dataclass, asdict, field
 from abc import ABC, abstractmethod
-from collections import defaultdict
 import threading
 
+from urllib.parse import urlsplit
+
+from src.core.atomic_write import replace_file
 from src.core.log import get_logger
 from src.core.config import get_project_root
 
 logger = get_logger(__name__)
+
+SEED_CATALOG_NAME = "catalogo_inicial.json"
+
+# Usuario unico de JARVIS: con el se guardan y se leen las preferencias.
+DEFAULT_USER_ID = "default_user"
+MAX_CONVERSATIONAL_RECORDS = 1000
+# "escribe mi clave es 1234", "teclea...", "dicta...": desde el verbo hasta el final.
+_DICTATION = re.compile(r"\b(escr[i\u00ed]b\w+|tecle\w+|d[i\u00ed]ct\w+)\s.+", re.IGNORECASE | re.DOTALL)
+
+
+def without_dictation(sentence: str) -> str:
+    """La frase sin lo que se dicta, que puede ser privado: no se guarda ni va al registro."""
+    return _DICTATION.sub(r"\1 ...", str(sentence or ""))
 
 
 def _es_entidad_recuperable(valor: Any) -> bool:
@@ -113,7 +131,9 @@ class Entity:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Entity":
         """Crea desde diccionario."""
-        data = data.copy()
+        # Copia completa: la entidad no comparte ``properties`` ni ``aliases``
+        # con el diccionario de origen (que suele ser la cache de memoria).
+        data = copy.deepcopy(data)
         if "created_at" not in data:
             data["created_at"] = datetime.now().isoformat()
         if "updated_at" not in data:
@@ -129,11 +149,12 @@ class Entity:
     def matches_query(self, query: str) -> bool:
         """Verifica si la entidad coincide con una busqueda."""
         query_lower = query.lower()
+        # Un registro con ``name``, ``aliases`` o ``properties`` nulos no rompe la busqueda.
         return (
-            query_lower in self.name.lower()
-            or any(query_lower in alias.lower() for alias in self.aliases)
-            or any(query_lower in tag.lower() for tag in self.tags)
-            or any(query_lower in str(v).lower() for v in self.properties.values())
+            query_lower in str(self.name or "").lower()
+            or any(query_lower in str(alias).lower() for alias in self.aliases or [])
+            or any(query_lower in str(tag).lower() for tag in self.tags or [])
+            or any(query_lower in str(v).lower() for v in (self.properties or {}).values())
         )
 
 
@@ -392,7 +413,13 @@ class JSONStorage(MemoryStorage):
     def __init__(self, base_path: Union[str, Path]):
         self.base_path = Path(base_path)
 
-        if self.base_path.is_file():
+        # Una ruta de fichero indica su carpeta, exista ya o no: tomarla por
+        # carpeta creaba ``data/prediction_memory.json/`` en un equipo limpio y la
+        # memoria predictiva ya no podia guardarse. Una carpeta creada asi antes
+        # se sigue usando: puede tener el historial.
+        if self.base_path.is_file() or (
+            self.base_path.suffix.lower() == ".json" and not self.base_path.is_dir()
+        ):
             self.base_path = self.base_path.parent
 
         self.base_path.mkdir(parents=True, exist_ok=True)
@@ -421,26 +448,77 @@ class JSONStorage(MemoryStorage):
             file_path.parent.mkdir(parents=True, exist_ok=True)
 
             existing_data = self._load_existing_data(file_path)
+            if existing_data is None and not self._keep_unreadable_copy(file_path):
+                logger.error(f"Error guardando {memory_type.value} en {file_path}: "
+                    "el fichero actual es ilegible y no se pudo copiar aparte")
+                return False
             processed_data = self._process_data_for_save(
                 data,
                 existing_data,
                 memory_type,
             )
-
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    processed_data,
-                    f,
-                    ensure_ascii=False,
-                    indent=2,
-                    default=str,
-                )
-
+            self._write_json_atomic(file_path, processed_data)
             return True
 
         except Exception as e:
             logger.error(f"Error guardando {memory_type.value} en {file_path}: {e}")
             return False
+
+    def replace(self, data: Any, memory_type: MemoryType) -> bool:
+        """Escribe ``data`` tal cual, sin fusionarlo con lo guardado.
+
+        ``save`` anade a las listas y actualiza los diccionarios existentes; esto
+        sustituye el contenido (vaciar una memoria).
+        """
+        file_path = self.get_file_path(memory_type)
+        try:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            self._write_json_atomic(file_path, data)
+            return True
+        except Exception as e:
+            logger.error(f"Error guardando {memory_type.value} en {file_path}: {e}")
+            return False
+
+    @staticmethod
+    def _write_json_atomic(file_path: Path, data: Any) -> None:
+        """Escribe en un temporal del mismo directorio y lo cambia por ``file_path``.
+
+        Una interrupcion a mitad deja el fichero anterior intacto, nunca uno
+        truncado. Si algo falla, el temporal se borra y la excepcion sigue.
+        """
+        tmp_path = file_path.with_name(f"{file_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    data,
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                    default=str,
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            replace_file(tmp_path, file_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _keep_unreadable_copy(file_path: Path) -> bool:
+        """Antes de escribir sobre un fichero ilegible se guarda una copia exacta.
+
+        Devuelve False solo si habia contenido y no se pudo copiar: entonces no
+        se debe escribir encima (se perderia sin remedio).
+        """
+        if not file_path.exists():
+            return True
+        contenido = file_path.read_bytes()
+        if not contenido.strip():
+            return True
+        return MemoryManager._respaldar_fichero_corrupto(file_path, contenido) is not None
 
     def _load_existing_data(self, file_path: Path) -> Any:
         """Carga datos existentes del archivo."""
@@ -450,7 +528,8 @@ class JSONStorage(MemoryStorage):
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # Bytes que no son UTF-8 tambien son un fichero ilegible: se aparta su copia y se sigue.
             return None
 
     def _process_data_for_save(
@@ -477,7 +556,8 @@ class JSONStorage(MemoryStorage):
                     ]
                 )
 
-            return existing_data
+            # Son frases del usuario y el fichero se reescribe entero cada vez: solo las ultimas.
+            return existing_data[-MAX_CONVERSATIONAL_RECORDS:]
 
         elif memory_type == MemoryType.ENTITIES:
             if not isinstance(existing_data, list):
@@ -625,10 +705,27 @@ class JSONStorage(MemoryStorage):
         return self.get_file_path(memory_type).exists()
 
 
+def _seed_entities() -> List[Dict[str, Any]]:
+    """Aplicaciones, paginas y streamers que JARVIS conoce sin que nadie se los ensene.
+
+    ``data/knowledge/catalogo_inicial.json`` viaja con el codigo y solo se lee:
+    lo que el usuario cambia se guarda en ``data/memory/entities.json`` y manda.
+    """
+    path = get_project_root() / "data" / "knowledge" / SEED_CATALOG_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("No se pudo leer el catalogo inicial %s: %s", path.name, exc)
+        return []
+    return [entity for entity in data if isinstance(entity, dict) and entity.get("id")] if isinstance(data, list) else []
+
+
 class MemoryManager:
     """Gestor de memoria mejorado con cache y soporte completo para arquitectura."""
 
     def __init__(self, storage_path: Optional[Union[str, Path]] = None):
+        # La semilla completa el catalogo del usuario, no un almacen con ruta propia.
+        self._seed = _seed_entities() if storage_path is None else []
         if storage_path is None:
             storage_path = get_project_root() / "data" / "memory"
 
@@ -642,12 +739,7 @@ class MemoryManager:
     def _warm_cache(self) -> None:
         """Inicializa el cache con datos frecuentes."""
         try:
-            entities_data = self.storage.load(MemoryType.ENTITIES)
-            self._update_cache(
-                "entities",
-                entities_data if entities_data is not None else [],
-                MemoryType.ENTITIES,
-            )
+            self._entities_data()
 
             world_state_data = self.storage.load(MemoryType.STATE)
             self._update_cache(
@@ -764,7 +856,7 @@ class MemoryManager:
             if result:
                 self._update_cache(
                     "entities",
-                    existing_entities,
+                    self._with_seed(existing_entities),
                     MemoryType.ENTITIES,
                 )
 
@@ -798,7 +890,7 @@ class MemoryManager:
         Escribe la lista de entidades de forma atomica en `file_path`.
 
         Serializa a un archivo temporal en el mismo directorio y lo reemplaza
-        con `os.replace` (atomico en el mismo volumen), de modo que una
+        con `replace_file` (atomico en el mismo volumen), de modo que una
         interrupcion no deje `entities.json` truncado ni corrupto. Retorna True
         si se escribio correctamente, False en caso de error.
         """
@@ -820,7 +912,7 @@ class MemoryManager:
                     )
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp_nombre, file_path)
+                replace_file(tmp_nombre, file_path)
                 return True
             except Exception:
                 try:
@@ -832,22 +924,25 @@ class MemoryManager:
             logger.error(f"Error en save_entity escribiendo entidades de forma atomica en {file_path}: {e}")
             return False
 
+    def _with_seed(self, entities: Any) -> Any:
+        """``entities`` mas las del catalogo inicial cuyo id no este guardado."""
+        if not self._seed or not isinstance(entities, list):
+            return entities
+        saved = {entity.get("id") for entity in entities if isinstance(entity, dict)}
+        return entities + [entity for entity in self._seed if entity["id"] not in saved]
+
+    def _entities_data(self) -> Any:
+        """Entidades guardadas y las del catalogo inicial que falten, desde la cache si esta fresca."""
+        cached_data = self._get_from_cache("entities", MemoryType.ENTITIES)
+        if cached_data is not None:
+            return cached_data
+        entities_data = self._with_seed(self.storage.load(MemoryType.ENTITIES))
+        self._update_cache("entities", entities_data if entities_data is not None else [], MemoryType.ENTITIES)
+        return entities_data
+
     def get_entity(self, entity_id: str) -> Optional[Entity]:
         """Obtiene una entidad por su ID."""
-        cached_data = self._get_from_cache(
-            "entities",
-            MemoryType.ENTITIES,
-        )
-
-        if cached_data:
-            entities_data = cached_data
-        else:
-            entities_data = self.storage.load(MemoryType.ENTITIES)
-            self._update_cache(
-                "entities",
-                entities_data,
-                MemoryType.ENTITIES,
-            )
+        entities_data = self._entities_data()
 
         if not isinstance(entities_data, list):
             return None
@@ -865,20 +960,7 @@ class MemoryManager:
     def get_entities_by_type(self, entity_type: str) -> List[Entity]:
         """Obtiene todas las entidades de un tipo especifico."""
         try:
-            cached_data = self._get_from_cache(
-                "entities",
-                MemoryType.ENTITIES,
-            )
-
-            if cached_data:
-                entities_data = cached_data
-            else:
-                entities_data = self.storage.load(MemoryType.ENTITIES)
-                self._update_cache(
-                    "entities",
-                    entities_data,
-                    MemoryType.ENTITIES,
-                )
+            entities_data = self._entities_data()
 
             if not isinstance(entities_data, list):
                 logger.warning(f"Datos de entidades no son una lista (tipo={type(entities_data).__name__}), "
@@ -910,20 +992,7 @@ class MemoryManager:
         entity_type: Optional[str] = None,
     ) -> List[Entity]:
         """Busca entidades por texto en nombre, aliases, tags y propiedades."""
-        cached_data = self._get_from_cache(
-            "entities",
-            MemoryType.ENTITIES,
-        )
-
-        if cached_data:
-            entities_data = cached_data
-        else:
-            entities_data = self.storage.load(MemoryType.ENTITIES)
-            self._update_cache(
-                "entities",
-                entities_data,
-                MemoryType.ENTITIES,
-            )
+        entities_data = self._entities_data()
 
         if not isinstance(entities_data, list):
             return []
@@ -958,20 +1027,7 @@ class MemoryManager:
         property_value: Any,
     ) -> List[Entity]:
         """Busca entidades por propiedad especifica."""
-        cached_data = self._get_from_cache(
-            "entities",
-            MemoryType.ENTITIES,
-        )
-
-        if cached_data:
-            entities_data = cached_data
-        else:
-            entities_data = self.storage.load(MemoryType.ENTITIES)
-            self._update_cache(
-                "entities",
-                entities_data,
-                MemoryType.ENTITIES,
-            )
+        entities_data = self._entities_data()
 
         if not isinstance(entities_data, list):
             return []
@@ -979,10 +1035,11 @@ class MemoryManager:
         entities = []
 
         for entity_data in entities_data:
+            properties = entity_data.get("properties") if isinstance(entity_data, dict) else None
             if (
-                isinstance(entity_data, dict)
-                and property_name in entity_data.get("properties", {})
-                and entity_data["properties"][property_name] == property_value
+                isinstance(properties, dict)
+                and property_name in properties
+                and properties[property_name] == property_value
             ):
                 try:
                     entities.append(Entity.from_dict(entity_data))
@@ -1009,7 +1066,7 @@ class MemoryManager:
 
             memory = ConversationalMemory(
                 id=memory_id,
-                message=message,
+                message=without_dictation(message),
                 response=response,
                 timestamp=datetime.now().isoformat(),
                 context=context,
@@ -1074,11 +1131,13 @@ class MemoryManager:
                 MemoryType.STATE,
             )
 
-            self._update_cache(
-                "world_state",
-                world_state.to_dict(),
-                MemoryType.STATE,
-            )
+            if result:
+                # Sin guardar no se cachea: se veria durante minutos un estado que no esta en disco.
+                self._update_cache(
+                    "world_state",
+                    world_state.to_dict(),
+                    MemoryType.STATE,
+                )
 
             return result
 
@@ -1088,16 +1147,18 @@ class MemoryManager:
 
     def get_world_state(self) -> WorldState:
         """Obtiene el estado actual del mundo."""
-        cached_data = self._get_from_cache(
-            "world_state",
-            MemoryType.STATE,
-        )
-
-        if cached_data:
-            return WorldState.from_dict(cached_data)
-
         try:
+            cached_data = self._get_from_cache(
+                "world_state",
+                MemoryType.STATE,
+            )
+
+            if cached_data:
+                return WorldState.from_dict(cached_data)
+
             state_data = self.storage.load(MemoryType.STATE)
+            if not state_data:
+                return self._empty_world_state()  # todavia no se ha guardado ninguno
             world_state = WorldState.from_dict(state_data)
 
             self._update_cache(
@@ -1110,16 +1171,19 @@ class MemoryManager:
 
         except Exception as e:
             logger.error(f"Error en get_world_state: {e}")
+            return self._empty_world_state()
 
-            return WorldState(
-                timestamp=time.time(),
-                applications={},
-                ui_elements={},
-                system_info={},
-                constraints=[],
-                last_actions=[],
-                active_goals=[],
-            )
+    @staticmethod
+    def _empty_world_state() -> WorldState:
+        return WorldState(
+            timestamp=time.time(),
+            applications={},
+            ui_elements={},
+            system_info={},
+            constraints=[],
+            last_actions=[],
+            active_goals=[],
+        )
 
     def update_world_state(self, key: str, value: Any) -> bool:
         """Actualiza una propiedad del estado del mundo."""
@@ -1211,15 +1275,10 @@ class MemoryManager:
     ) -> bool:
         """Guarda un registro de ejecucion."""
         try:
-            executions = self.storage.load(MemoryType.EXECUTIONS)
-
-            if not isinstance(executions, list):
-                executions = []
-
-            executions.append(record.to_dict())
-
+            # ``save`` anade el registro a la lista guardada; pasarle la lista
+            # entera la duplicaba en cada llamada.
             return self.storage.save(
-                executions,
+                record,
                 MemoryType.EXECUTIONS,
             )
 
@@ -1290,12 +1349,19 @@ class MemoryManager:
         self,
         memory_type: Optional[MemoryType] = None,
     ) -> bool:
-        """Limpia la memoria especificada o toda la memoria."""
+        """Vacia la memoria indicada o, sin argumento, toda menos el catalogo.
+
+        ``entities.json`` es el catalogo de entidades y aplicaciones: no tiene
+        contrato de borrado y nunca se vacia desde aqui.
+        """
         try:
+            if memory_type == MemoryType.ENTITIES:
+                logger.warning("clear_memory no vacia el catalogo de entidades")
+                return False
             if memory_type:
                 default_value = self.storage._get_default_value(memory_type)
 
-                result = self.storage.save(
+                result = self.storage.replace(
                     default_value,
                     memory_type,
                 )
@@ -1312,16 +1378,16 @@ class MemoryManager:
 
                 return result
 
+            cleared = True
             for mem_type in MemoryType:
-                self.storage.save(
-                    self.storage._get_default_value(mem_type),
-                    mem_type,
-                )
+                if mem_type != MemoryType.ENTITIES:
+                    # Se vacian todas aunque una falle.
+                    cleared = self.storage.replace(self.storage._get_default_value(mem_type), mem_type) and cleared
 
             with self.cache_lock:
                 self.cache.clear()
 
-            return True
+            return cleared
 
         except Exception as e:
             logger.error(f"Error en clear_memory: {e}")
@@ -1378,12 +1444,8 @@ class MemoryManager:
                 f"{preference.preference_key}"
             )
 
-            if preference_key in preferences_data:
-                existing_pref = UserPreference.from_dict(
-                    preferences_data[preference_key]
-                )
-                preference.usage_count = existing_pref.usage_count + 1
-
+            # ``usage_count`` lo lleva quien actualiza o aprende: aqui no se toca
+            # (antes se sumaba un uso tambien al guardar un fallo).
             preference.updated_at = datetime.now().isoformat()
             preferences_data[preference_key] = preference.to_dict()
 
@@ -1392,11 +1454,13 @@ class MemoryManager:
                 MemoryType.PREFERENCES,
             )
 
-            self._update_cache(
-                "preferences",
-                preferences_data,
-                MemoryType.PREFERENCES,
-            )
+            # La cache solo refleja lo que quedo en disco.
+            if result:
+                self._update_cache(
+                    "preferences",
+                    preferences_data,
+                    MemoryType.PREFERENCES,
+                )
 
             return result
 
@@ -1468,17 +1532,15 @@ class MemoryManager:
 
             preferences = []
 
-            for key, pref_data in preferences_data.items():
-                if key.startswith(f"{user_id}_"):
-                    preference = UserPreference.from_dict(pref_data)
-
-                    if (
-                        preference_type
-                        and preference.preference_type != preference_type
-                    ):
-                        continue
-
-                    preferences.append(preference)
+            for pref_data in preferences_data.values():
+                preference = UserPreference.from_dict(pref_data)
+                # Por el campo, no por el prefijo de la clave: "default" no es
+                # "default_user".
+                if preference.user_id != user_id:
+                    continue
+                if preference_type and preference.preference_type != preference_type:
+                    continue
+                preferences.append(preference)
 
             preferences.sort(
                 key=lambda p: (p.usage_count, p.updated_at),
@@ -1563,9 +1625,11 @@ class MemoryManager:
                     )
                     existing_pref.usage_count += 1
                 else:
+                    # Un fallo pesa mas que un acierto: la preferencia deja de
+                    # usarse hasta que varios aciertos la recuperen (5.6.6).
                     existing_pref.confidence = max(
                         0.1,
-                        existing_pref.confidence - 0.1,
+                        existing_pref.confidence - 0.3,
                     )
 
                 existing_pref.updated_at = datetime.now().isoformat()
@@ -1611,11 +1675,13 @@ class MemoryManager:
                 MemoryType.RELATIONSHIPS,
             )
 
-            self._update_cache(
-                "entity_attributes",
-                attributes_data,
-                MemoryType.RELATIONSHIPS,
-            )
+            # La cache solo refleja lo que quedo en disco.
+            if result:
+                self._update_cache(
+                    "entity_attributes",
+                    attributes_data,
+                    MemoryType.RELATIONSHIPS,
+                )
 
             return result
 
@@ -1685,9 +1751,10 @@ class MemoryManager:
 
             attributes = []
 
-            for key, attr_data in attributes_data.items():
-                if key.startswith(f"attr_{entity_id}_"):
-                    attribute = EntityAttribute.from_dict(attr_data)
+            for attr_data in attributes_data.values():
+                attribute = EntityAttribute.from_dict(attr_data)
+                # Por el campo, no por el prefijo de la clave ("app" no es "app_chrome").
+                if attribute.entity_id == entity_id:
                     attributes.append(attribute)
 
             attributes.sort(
@@ -1888,42 +1955,26 @@ def update_learning_stats(
 
 def resolve_entity_to_url(entity: Entity) -> Optional[str]:
     """Resuelve una entidad a una URL."""
+    # Solo la URL guardada en la entidad y solo si es http(s) valida: no se
+    # fabrica ninguna a partir del nombre (abriria una pagina no verificada).
+    properties = getattr(entity, "properties", None)
+    return valid_http_url(properties.get("url")) if isinstance(properties, dict) else None
+
+
+def valid_http_url(value: Any) -> Optional[str]:
+    """``value`` si es una URL http o https con dominio y sin espacios; si no, None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or any(character.isspace() for character in text):
+        return None
     try:
-        if "url" in entity.properties:
-            return entity.properties["url"]
-
-        if entity.type == "application" and "url" in entity.properties:
-            return entity.properties["url"]
-
-        if entity.type == "streamer":
-            platform = entity.properties.get("platform", "twitch")
-            streamer_name = entity.name.lower().replace(" ", "")
-
-            if platform == "twitch":
-                return f"https://www.twitch.tv/{streamer_name}"
-
-            elif platform == "youtube":
-                return f"https://www.youtube.com/@{streamer_name}"
-
-            elif platform == "tiktok":
-                return f"https://www.tiktok.com/@{streamer_name}"
-
-        if entity.type == "platform":
-            platform_urls = {
-                "twitch": "https://www.twitch.tv",
-                "youtube": "https://www.youtube.com",
-                "tiktok": "https://www.tiktok.com",
-                "twitter": "https://twitter.com",
-                "instagram": "https://instagram.com",
-            }
-
-            return platform_urls.get(entity.name.lower())
-
+        parts = urlsplit(text)
+    except ValueError:
         return None
-
-    except Exception as e:
-        logger.error(f"Error en resolve_entity_to_url: {e}")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
         return None
+    return text
 
 
 def get_entity_attributes(entity: Entity) -> Dict[str, Any]:
@@ -2099,7 +2150,7 @@ def verify_entity_integrity(
         ):
             url = entity.properties["url"]
 
-            if not url.startswith(("http://", "https://")):
+            if valid_http_url(url) is None:
                 verification_result["warnings"].append(f"URL no parece v\u00e1lida: {url}")
                 verification_result["score"] -= 15
 

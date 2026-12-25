@@ -75,3 +75,17 @@ def test_sin_fichero_y_nivel_invalido(tmp_path):
     consola = [h for h in _handlers_propios() if not isinstance(h, logging.FileHandler)]
     assert len(consola) == 1
     assert consola[0].level == logging.INFO
+
+
+def test_la_conversacion_se_ve_en_consola_aunque_el_nivel_sea_warning(tmp_path, capsys):
+    """Sin voz, lo que JARVIS responde solo se ve en la consola (``config.json`` la deja en WARNING)."""
+    setup_logging(level="WARNING", log_file=tmp_path / "jarvis.log")
+    get_logger("jarvis").info("JARVIS: Hola")
+    get_logger("jarvis").debug("detalle de main")
+    get_logger("src.brain.llm").info("detalle del cerebro")
+    get_logger("src.brain.llm").warning("aviso del cerebro")
+
+    salida = capsys.readouterr().out
+    assert "JARVIS: Hola" in salida
+    assert "aviso del cerebro" in salida
+    assert "detalle" not in salida

@@ -19,6 +19,8 @@ Configuracion (una sola vez, al arrancar; la hace ``main.py``)::
 ``setup_logging`` lee la seccion ``logging`` de ``config/config.json``:
 
 - ``level``: nivel minimo que se muestra en la consola (DEBUG, INFO, WARNING...).
+  Los mensajes INFO de ``main.py`` (logger ``jarvis``: lo que se ha oido y lo
+  que JARVIS responde) se muestran siempre: sin voz son la unica respuesta.
 - ``log_file``: fichero donde se guarda todo desde DEBUG (por defecto
   ``logs/jarvis.log``, relativo a la raiz del proyecto). Rota al llegar a 5 MB
   y conserva 5 copias.
@@ -52,6 +54,8 @@ NOISY_LIBRARIES = (
 )
 
 _HANDLER_MARK = "_jarvis_handler"
+# Logger de main.py: lo que se oye y lo que se responde.
+CONVERSATION_LOGGER = "jarvis"
 
 
 class _ShortNameFilter(logging.Filter):
@@ -61,6 +65,19 @@ class _ShortNameFilter(logging.Filter):
         if record.name.startswith("src."):
             record.name = record.name[4:]
         return True
+
+
+class _ConsoleFilter(logging.Filter):
+    """Deja pasar a la consola lo que llega al nivel pedido y la conversacion de ``main.py``."""
+
+    def __init__(self, level: int) -> None:
+        super().__init__()
+        self.level = level
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= self.level or (
+            record.name == CONVERSATION_LOGGER and record.levelno >= logging.INFO
+        )
 
 
 def get_logger(name: Optional[str] = None) -> logging.Logger:
@@ -114,7 +131,8 @@ def setup_logging(
     short_names = _ShortNameFilter()
     if console:
         console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setLevel(console_level)
+        console_handler.setLevel(min(console_level, logging.INFO))
+        console_handler.addFilter(_ConsoleFilter(console_level))
         console_handler.setFormatter(logging.Formatter(CONSOLE_FORMAT, CONSOLE_DATEFMT))
         console_handler.addFilter(short_names)
         setattr(console_handler, _HANDLER_MARK, True)

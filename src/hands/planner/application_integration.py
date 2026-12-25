@@ -10,26 +10,20 @@ from __future__ import annotations
 
 import copy
 import math
-import re
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-try:  # Convencion de imports del proyecto cuando la raiz esta en sys.path.
-    from src.core.log import get_logger
-except ImportError:  # Compatibilidad al importar como paquete ``src``.
-    from src.core.log import get_logger
-
-try:
-    from src.hands.planner.node import Node, NodeType
-except ImportError:
-    from src.hands.planner.node import Node, NodeType
-
-try:
-    from src.memory.storage import get_memory_manager
-except ImportError:
-    from src.memory.storage import get_memory_manager
+from src.core.log import get_logger
+from src.hands.planner.node import Node, NodeType, application_state_key
+from src.memory.storage import get_memory_manager
 
 logger = get_logger(__name__)
+
+# Motivos por los que una capacidad no se puede ejecutar ahora, haya ventana o
+# no (codigos de ``planning_capabilities``).
+UNEXECUTABLE_REASONS = frozenset({"action_missing", "permission_missing", "os_capability_unavailable"})
+# Capacidad -> estado de la aplicacion que deja si el catalogo no declara efectos.
+_DEFAULT_CAPABILITY_STATE = {"open": ("open",), "close": ("closed",)}
 
 
 class ApplicationKnowledgeIntegrator:
@@ -116,14 +110,12 @@ class ApplicationKnowledgeIntegrator:
 
     @staticmethod
     def _normalize_name(value: Any) -> str:
-        """Normaliza un nombre para IDs y claves de estado deterministas."""
-        raw = str(value or "").strip().lower()
-        if not raw:
-            return ""
-        # Los signos separadores se convierten en guiones bajos; se conservan
-        # caracteres alfanumericos Unicode para no inutilizar nombres localizados.
-        text = re.sub(r"[^\w]+", "_", raw, flags=re.UNICODE)
-        return re.sub(r"_+", "_", text).strip("_")
+        """Normaliza un nombre para IDs y claves de estado deterministas.
+
+        Es la misma clave que usan el objetivo y el ejecutor para el estado de
+        una aplicacion (``application_state_key``).
+        """
+        return application_state_key(value)
 
     @classmethod
     def _capability_value(cls, capability: Any) -> str:
@@ -374,9 +366,11 @@ class ApplicationKnowledgeIntegrator:
         )
 
         # Las condiciones declarativas hacen referencia a claves de estado; la
-        # lista dependencies se reserva a IDs reales de nodos.
+        # lista dependencies se reserva a IDs reales de nodos. Toda capacidad
+        # exige la aplicacion abierta menos la de abrirla: con esa condicion
+        # ademas de "<app>_closed" nunca se podia cumplir.
         app_open_key = f"{app_key}_open"
-        if app_open_key not in preconditions:
+        if capability_key != "open" and app_open_key not in preconditions:
             preconditions.append(app_open_key)
 
         for element_name in required_ui_elements:
@@ -419,9 +413,11 @@ class ApplicationKnowledgeIntegrator:
             description=str(self._get_value(capability_def, "description", "") or ""),
             parameters=parameters,
             preconditions=preconditions,
+            # Abrir y cerrar dejan un hecho aunque el catalogo no lo declare; sin
+            # el, ningun plan podia demostrar que cumple el objetivo.
             effects=self._normalized_conditions(
                 self._get_value(capability_def, "effects", [])
-            ),
+            ) or [f"{app_key}_{state}" for state in _DEFAULT_CAPABILITY_STATE.get(capability_key, ())],
             cost=self._safe_cost(self._get_value(capability_def, "cost", 1.0)),
             dependencies=[],
             application=app_name,
@@ -470,7 +466,7 @@ class ApplicationKnowledgeIntegrator:
 
         element_type = self._get_value(element, "type", "unknown") if element is not None else "unknown"
         screen = self._get_value(element, "screen") if element is not None else None
-        calibrated = self._is_element_calibrated(element)
+        calibrated = self._is_element_calibrated(element, app_name)
         capability_value = self._capability_value(
             self._get_value(capability_def, "capability", capability_def)
         )
@@ -513,51 +509,40 @@ class ApplicationKnowledgeIntegrator:
         )
 
     @classmethod
-    def _is_element_calibrated(cls, element: Any) -> bool:
+    def _is_element_calibrated(cls, element: Any, app_name: str = "") -> bool:
         """Comprueba si un elemento UI tiene coordenadas calibradas.
 
-        El conocimiento declarativo (``UIElement`` / dict de knowledge) no
-        almacena coordenadas; la calibracion se consulta en tiempo de
-        ejecucion al ``CoordinateManager``. Si el elemento es ``None`` se
-        devuelve ``False``.
+        Vale lo que diga el propio elemento (dicts heredados con su bandera) y,
+        si no lo dice, lo que tenga el ``CoordinateManager`` para
+        ``<aplicacion>.<elemento>``: el conocimiento declarativo no guarda
+        coordenadas. Sin elemento o sin aplicacion que consultar es ``False``.
         """
         if element is None:
             return False
+        if cls._declares_calibration(element):
+            return True
+        element_name = cls._get_value(element, "name")
+        if not element_name or not app_name:
+            return False
+        try:
+            from src.hands.calibration.coordinate_manager import get_coordinate_manager
 
-        # Compatibilidad con dicts legacy que aun pueden exponer una
-        # bandera de calibracion directamente.
+            return bool(get_coordinate_manager().has_resource(f"{app_name}.{element_name}"))
+        except Exception:
+            return False
+
+    @classmethod
+    def _declares_calibration(cls, element: Any) -> bool:
+        """True si el elemento trae su propia bandera de calibracion a verdadero."""
         calibrated = cls._get_value(element, "is_calibrated")
         try:
             if callable(calibrated):
                 return bool(calibrated())
             if calibrated is not None:
                 return bool(calibrated)
-            legacy_calibrated = cls._get_value(element, "calibrated")
-            if legacy_calibrated is not None:
-                return bool(legacy_calibrated)
+            return bool(cls._get_value(element, "calibrated"))
         except Exception:
             return False
-
-        # Si el elemento no expone una bandera de calibracion, consultar
-        # el CoordinateManager mediante el resource_id canonico
-        # "{app_key}.{element_name}".
-        element_name = cls._get_value(element, "name")
-        if element_name is None:
-            return False
-        try:
-            from src.hands.calibration.coordinate_manager import get_coordinate_manager
-            coord_manager = get_coordinate_manager()
-            if coord_manager is None:
-                return False
-            # El resource_id depende del nombre normalizado de la app y del
-            # elemento; se pasa element_name tal cual para que coincida con la
-            # clave usada en _process_ui_knowledge.
-            resource = coord_manager.get_ui_resource(element_name)
-            if resource is not None and resource.is_usable:
-                return True
-        except Exception:
-            return False
-        return False
 
     def _validate_node_references(self, nodes: Sequence[Node]) -> None:
         """Comprueba las relaciones jerarquicas creadas durante la conversion."""
@@ -875,6 +860,88 @@ class ApplicationKnowledgeIntegrator:
             logger.warning("[APP-INTEGRATION] No se pudieron evaluar capacidades de %s: %s", app_name, exc)
             return []
         return [exposure.to_dict() for exposure in exposures]
+
+    def get_capability_exposures(
+        self,
+        app_name: str,
+        window_id: Optional[int] = None,
+        service: Any = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Estado de planificacion de cada capacidad declarada de ``app_name``.
+
+        Clave: la capacidad; valor: ``CapabilityExposure.to_dict()`` (soportada o
+        no, con el motivo). Vacio si no se pudo evaluar.
+        """
+        try:
+            exposures = self._planning_service(service).exposed_capabilities(app_name, window_id)
+        except Exception as exc:
+            logger.warning("[APP-INTEGRATION] No se pudieron evaluar capacidades de %s: %s", app_name, exc)
+            return {}
+        return {self._capability_value(exposure.capability): exposure.to_dict() for exposure in exposures}
+
+    def get_ui_relation(
+        self,
+        app_name: str,
+        window_id: Optional[int] = None,
+        service: Any = None,
+    ) -> Dict[str, Any]:
+        """Elementos observados de ``app_name`` con la accion que los pulsa y a donde llevan."""
+        try:
+            return dict(self._planning_service(service).ui_relation(app_name, window_id))
+        except Exception as exc:
+            logger.warning("[APP-INTEGRATION] No se pudo relacionar la interfaz de %s: %s", app_name, exc)
+            return {}
+
+    def split_plannable_nodes(
+        self,
+        nodes: Dict[str, Node],
+        window_id: Optional[int] = None,
+        service: Any = None,
+    ) -> Tuple[Dict[str, Node], List[Dict[str, Any]]]:
+        """Separa los nodos con los que se puede planificar de las capacidades sin soporte real.
+
+        Una capacidad de aplicacion con accion registrada y SO disponible sale
+        como COPIA que lleva en ``metadata`` la accion real y sus parametros (el
+        catalogo declarativo no se toca). Las que solo dependen de la ventana
+        actual (elementos calibrados) se conservan: eso se comprueba al
+        ejecutar. Devuelve ``(nodos, capacidades_que_faltan)``.
+        """
+        usable: Dict[str, Node] = {}
+        missing: List[Dict[str, Any]] = []
+        by_app: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for node_id, node in nodes.items():
+            metadata = getattr(node, "metadata", None)
+            if not isinstance(metadata, dict) or metadata.get("source") != "application_knowledge" \
+                    or "capability" not in metadata:
+                usable[node_id] = node
+                continue
+            app_name = str(metadata.get("application") or "")
+            if app_name not in by_app:
+                by_app[app_name] = self.get_capability_exposures(app_name, window_id, service)
+            capability = self._capability_value(metadata.get("capability"))
+            exposure = by_app[app_name].get(capability) or {}
+            if exposure.get("supported"):
+                usable[node_id] = self._with_real_action(node, exposure)
+            elif exposure.get("reason_code") in UNEXECUTABLE_REASONS:
+                missing.append({
+                    "node_id": node_id, "application": app_name, "capability": capability,
+                    "reason_code": exposure.get("reason_code"), "reason": exposure.get("reason"),
+                })
+            else:
+                # Sin evaluacion, o pendiente solo de la ventana actual.
+                usable[node_id] = node
+        return usable, missing
+
+    @staticmethod
+    def _with_real_action(node: Node, exposure: Dict[str, Any]) -> Node:
+        clone = copy.copy(node)
+        clone.metadata = {
+            **node.metadata,
+            "plannable": True,
+            "action": exposure.get("action_name"),
+            "action_parameters": dict(exposure.get("action_parameters") or {}),
+        }
+        return clone
 
     def explain_missing_capability(
         self,

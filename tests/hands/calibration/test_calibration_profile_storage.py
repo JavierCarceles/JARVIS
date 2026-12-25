@@ -478,6 +478,21 @@ class TestAlmacenPerfilesSQLite:
         finally:
             store.close()
 
+    def test_aplicaciones_calibradas_son_las_que_tienen_un_perfil_validado_activo(self, tmp_path: Path):
+        store = _abrir_store(tmp_path / "inventario.sqlite3")
+        try:
+            assert store.calibrated_app_ids() == []
+
+            store.save_profile(_profile())
+            store.save_profile(_profile())  # segunda calibracion de la misma aplicacion
+            store.save_profile(_profile(app_id="app_calculadora", controls=[_control(app_id="app_calculadora")]))
+            store.save_profile(_profile(
+                app_id="app_paint", status=CalibrationState.PENDIENTE, controls=[_control(app_id="app_paint")]))
+
+            assert store.calibrated_app_ids() == [APP, "app_calculadora"]
+        finally:
+            store.close()
+
     def test_perfil_no_valido_queda_inactivo_y_no_desactiva_al_valido(
         self, tmp_path: Path
     ):
@@ -985,10 +1000,13 @@ class TestSeparacionConocimientoCoordenadas:
     def test_entities_json_no_contiene_datos_fisicos_ni_coordenadas(self) -> None:
         from src.core.config import get_project_root
 
-        ruta = get_project_root() / "data" / "memory" / "entities.json"
-        assert ruta.exists(), f"Falta el catalogo global: {ruta}"
-        with ruta.open("r", encoding="utf-8") as f:
-            entidades = json.load(f)
-        assert isinstance(entidades, list) and len(entidades) >= 1
-        for indice, entidad in enumerate(entidades):
-            self._rechaza_datos_fisicos(entidad, f"entidades[{indice}]")
+        datos = get_project_root() / "data"
+        inicial, del_equipo = datos / "knowledge" / "catalogo_inicial.json", datos / "memory" / "entities.json"
+        assert inicial.exists(), f"Falta el catalogo inicial: {inicial}"
+        for ruta in (inicial, del_equipo):
+            if not ruta.exists():
+                continue  # el del equipo se crea al usar JARVIS
+            entidades = json.loads(ruta.read_text(encoding="utf-8"))
+            assert isinstance(entidades, list) and len(entidades) >= 1
+            for indice, entidad in enumerate(entidades):
+                self._rechaza_datos_fisicos(entidad, f"{ruta.name}[{indice}]")

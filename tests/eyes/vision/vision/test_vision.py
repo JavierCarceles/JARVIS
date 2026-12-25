@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 
+from src.memory.storage import MemoryManager
 from src.eyes.vision.vision import (
     DEFAULT_VISION_MODEL,
     MODEL_IMAGE_MAX_PIXELS,
@@ -866,6 +867,36 @@ class TestVisionAnalyzeScreenForWorldState:
         ws = self.vision.analyze_screen_for_world_state()
         assert "chrome" in ws.applications
         assert ws.system_info["focused_application"] == "chrome"
+
+    @patch("src.eyes.vision.vision.ollama")
+    def test_lo_que_se_ve_no_borra_lo_ya_guardado(self, mock_ollama, tmp_path):
+        """El almacen sustituye el estado entero: perdia el punto de reanudacion y los fallos."""
+        memoria = MemoryManager(tmp_path)
+        memoria.update_world_state("last_execution", {"node_id": "paso-2", "plan_id": "p"})
+        memoria.update_world_state("app_spotify", {"last_action_failed": True})
+        self.vision.memory_manager = memoria
+        mock_ollama.chat.return_value = {"message": {"content": json_dumps({
+            "applications": [{"name": "chrome", "state": "active"}], "focused_application": "chrome"})}}
+
+        self.vision.analyze_screen_for_world_state()
+
+        guardado = MemoryManager(tmp_path).get_world_state()
+        assert guardado.system_info["last_execution"]["node_id"] == "paso-2"
+        assert guardado.applications["spotify"] == {"last_action_failed": True}
+        assert guardado.applications["chrome"]["state"] == "active"
+        assert guardado.system_info["focused_application"] == "chrome"
+
+    @patch("src.eyes.vision.vision.ollama")
+    def test_las_capturas_propias_se_borran_y_las_ajenas_no(self, mock_ollama, tmp_path):
+        propia, ajena = tmp_path / "temp_monitor_1_5.png", tmp_path / "foto.png"
+        for ruta in (propia, ajena):
+            ruta.write_bytes(b"png")
+        mock_ollama.chat.return_value = {"message": {"content": "{}"}}
+        self.vision.screen_capture.capture_monitor = MagicMock(side_effect=[str(propia), str(ajena)])
+        with patch.object(self.vision, "_get_available_monitor_numbers", return_value=[1, 2]):
+            self.vision.analyze_screen_for_world_state()
+        assert not propia.exists()
+        assert ajena.exists()
 
     @patch("src.eyes.vision.vision.ollama")
     def test_analyze_no_screenshot(self, mock_ollama):

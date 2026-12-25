@@ -17,6 +17,7 @@ externo.
 from __future__ import annotations
 
 import importlib.util
+import queue
 import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -177,18 +178,20 @@ def test_evento_tiene_campos_esperados():
 # de eventos sin depender del paquete watchdog real.
 # ---------------------------------------------------------------------------
 
-def test_start_con_simulador_inicia_y_registra_ruta(monkeypatch: pytest.MonkeyPatch):
+def test_start_con_simulador_inicia_y_registra_ruta(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     """Con watchdog simulado disponible, start() inicia el observador y
     programa la ruta dada."""
     _simular_watchdog_disponible(monkeypatch)
     eventos = []
     observador = FileSystemObserver(lambda e: eventos.append(e))
-    observador.start("C:/Carpeta/Observada", recursive=True)
+    observador.start(str(tmp_path), recursive=True)
 
     assert observador.is_running is True
     assert len(observador._observer.scheduled) == 1  # type: ignore[attr-defined]
     handler, ruta, recursive = observador._observer.scheduled[0]  # type: ignore[attr-defined]
-    assert ruta.replace("\\", "/") == "C:/Carpeta/Observada"
+    assert Path(ruta) == tmp_path
     assert recursive is True
     # El handler programado traduce eventos al callback del observador.
     handler.on_created(_FakeEvent("C:/Carpeta/x.txt"))
@@ -202,6 +205,46 @@ def test_start_con_simulador_inicia_y_registra_ruta(monkeypatch: pytest.MonkeyPa
     assert observador._observer is None
     assert falso_observer.stopped is True  # type: ignore[attr-defined]
     assert falso_observer.joined is True  # type: ignore[attr-defined]
+
+
+def test_start_sobre_ruta_inexistente_lo_dice_y_no_arranca(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Una ruta que no existe se rechaza antes de llegar a watchdog."""
+    _simular_watchdog_disponible(monkeypatch)
+    observador = FileSystemObserver(lambda evento: None)
+
+    with pytest.raises(FileNotFoundError):
+        observador.start(str(tmp_path / "no_existe"))
+
+    assert observador.is_running is False
+
+
+def test_error_interno_de_watchdog_se_traduce_y_no_deja_restos(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """watchdog deja escapar queue.Empty al no poder vigilar (ERR-0054): el
+    consumidor recibe ObserverUnavailableError y el observador queda parado."""
+    creados = []
+
+    class _ObserverQueFalla(_FakeObserver):
+        def __init__(self) -> None:
+            super().__init__()
+            creados.append(self)
+
+        def start(self) -> None:
+            raise queue.Empty
+
+    _simular_watchdog_disponible(monkeypatch)
+    monkeypatch.setattr(fobs, "_WatchdogObserver", _ObserverQueFalla)
+    observador = FileSystemObserver(lambda evento: None)
+
+    with pytest.raises(ObserverUnavailableError):
+        observador.start(str(tmp_path))
+
+    assert observador.is_running is False
+    assert observador._observer is None
+    assert creados[0].stopped is True
 
 
 def test_handler_traduce_eventos_a_FileSystemChangeEvent(monkeypatch: pytest.MonkeyPatch):

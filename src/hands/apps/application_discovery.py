@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from src.core.log import get_logger
+from src.core.operation_errors import redact_text
 from src.hands.apps.aplicaciones_integradas_windows import VariantesBusqueda, variantes_para
 from src.hands.apps.application_launch_classifier import (
     CONFIANZA_ALTA,
@@ -741,14 +742,17 @@ class RegistroMinimoAplicacion:
         """
         Convierte el registro en un diccionario compatible con `Entity` de
         `src.memory.storage`, listo para persistir en `entities.json`.
+
+        Ese catalogo viaja por git a otros equipos: no lleva la ruta de este
+        (sigue en la SQLite local) ni la carpeta del usuario en la evidencia.
         """
         properties: dict[str, Any] = {
-            PROP_RUTA_ABSOLUTA_OBSERVADA: self.ruta_absoluta_observada,
+            PROP_RUTA_ABSOLUTA_OBSERVADA: None,
             PROP_TIPO_LANZAMIENTO_NATIVO: self.tipo_lanzamiento_nativo,
             PROP_ESTADO_DISPONIBLE: self.estado_disponible,
             PROP_FECHA_OBSERVACION: self.fecha_observacion,
             PROP_FUENTE_OBSERVACION: self.fuente_observacion,
-            PROP_EVIDENCIA_OBSERVACION: list(self.evidencia_observacion),
+            PROP_EVIDENCIA_OBSERVACION: [redact_text(str(dato)) for dato in self.evidencia_observacion],
             PROP_CAPACIDADES_VERIFICADAS: list(self.capacidades_verificadas),
             PROP_CAPACIDADES_NO_VERIFICADAS: list(self.capacidades_no_verificadas),
         }

@@ -149,7 +149,7 @@ class TestEjecutableDisponible:
 
 
 class TestAccesoDirectoNoVerificado:
-    """acceso_directo: no verificado (adapter soporta .lnk, 0 candidatos)."""
+    """acceso_directo: el adaptador soporta .lnk; los candidatos los pone el registro del inventario."""
 
     def test_adaptador_soporta_lnk_real(self):
         lnk = _buscar_lnk_real()
@@ -159,9 +159,10 @@ class TestAccesoDirectoNoVerificado:
         assert res["valid"] is True, res.get("reason")
         assert res["launch_type"] == LaunchType.ACCESO_DIRECTO.value, res
 
-    def test_no_hay_candidato_registrado_acceso_directo(self):
+    def test_los_candidatos_registrados_como_acceso_directo_lo_son(self):
+        """Ninguno hasta ejecutar scripts/registrar_candidatos_inventario.py; despues, los del menu Inicio."""
         filas = _leer_candidatos_por_tipo(LaunchType.ACCESO_DIRECTO.value)
-        assert len(filas) == 0, f"candidatos acceso_directo inesperados={filas}"
+        assert [fila["name"] for fila in filas if not str(fila["absolute_path"]).casefold().endswith(".lnk")] == []
 
 
 class TestUriAplicacionNoVerificado:
@@ -262,7 +263,7 @@ class TestMatrizClasificacionFinal:
 
         assert set(matriz.keys()) == LaunchType.valores_admitidos(), matriz
         assert matriz["ejecutable"] == "disponible", matriz
-        assert matriz["acceso_directo"] == "no_verificado", matriz
+        assert matriz["acceso_directo"] in ("disponible", "no_verificado"), matriz  # segun se hayan registrado
         assert matriz["uri_aplicacion"] == "no_verificado", matriz
         assert matriz["paquete"] == "no_verificado", matriz
         if _es_windows():

@@ -127,8 +127,8 @@ def _liberar_gui_lock():
 #      y la ventana quedaba HUERFANA, acumulandose en ejecuciones sucesivas.
 #
 # Solucion: estado compartido a nivel de modulo. La primera clase que entra
-# en setUpClass abre UNA sola ventana (tras limpiar huorfanas previas) y el
-# resto de clases de la sesion la REUSAN. La ventana se cierra al salir del
+# en setUpClass abre UNA sola ventana (las que ya hubiera son del usuario y no
+# se tocan) y el resto de clases de la sesion la REUSAN. La ventana se cierra al salir del
 # proceso de pytest (atexit), no en cada tearDownClass, de modo que:
 #   - Ejecutar los 3 tests en un comando: exactamente 1 ventana, compartida.
 #   - Ejecutar un test solo (proceso aparte): 1 ventana, cerrada al salir.
@@ -141,6 +141,9 @@ _SHARED_NOTEPAD = {
     "hwnd": None,
     "pid": None,
     "proc": None,
+    # El proceso ya tenia ventanas del usuario (el Bloc de notas de Windows 11 usa uno
+    # solo para todas): se cierra la ventana propia y el proceso no se termina.
+    "proceso_ajeno": False,
 }
 _ATEXIT_REGISTERED = False
 
@@ -187,7 +190,8 @@ def _cerrar_notepad_compartido():
     if hwnd is not None:
         _post_message(hwnd, WM_CLOSE)
         time.sleep(0.3)
-    _taskkill_pid(pid)
+    if not state["proceso_ajeno"]:
+        _taskkill_pid(pid)
     if proc is not None:
         try:
             proc.kill()
@@ -201,36 +205,6 @@ def _cerrar_notepad_compartido():
     state["pid"] = None
     state["proc"] = None
     _ATEXIT_REGISTERED = False
-
-
-def _cerrar_huorfanas_notepad():
-    """Cierra cualquier ventana de Notepad dejada por ejecuciones previas
-    fallidas, para empezar cada sesion de tests desde cero (0 ventanas)."""
-    user32 = ctypes.windll.user32
-    hwnds = []
-
-    def callback(hwnd, _):
-        try:
-            length = user32.GetWindowTextLengthW(ctypes.c_void_p(hwnd))
-            if length == 0:
-                return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, length + 1)
-            if "notepad" in buf.value.lower() or "bloc de notas" in buf.value.lower():
-                pid = ctypes.c_ulong()
-                user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
-                hwnds.append((int(hwnd), int(pid.value)))
-        except Exception:
-            pass
-        return True
-
-    CBFUNC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    user32.EnumWindows(CBFUNC(callback), 0)
-    for hwnd, pid in hwnds:
-        _post_message(hwnd, WM_CLOSE)
-        _taskkill_pid(pid)
-    if hwnds:
-        time.sleep(0.5)
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +524,33 @@ class TestVisualUIDetectorFusionUnit(unittest.TestCase):
         self.assertEqual(resultado.duplicates_removed, 1)
         self.assertGreaterEqual(len(resultado.candidates[0].disagreements), 1)
 
+    def _boton(self, nombre, izquierda, automation_id=None):
+        """Boton de barra de 30 px de ancho en ``izquierda``."""
+        elem = _uia_element(automation_id=nombre if automation_id is None else automation_id, name=nombre,
+                            bbox=(izquierda, 100, izquierda + 30, 130), patterns=["Invoke"], handle=izquierda)
+        return _uia_candidate(elem, window_handle=1, process_id=100)
+
+    def test_los_botones_de_una_barra_no_se_juntan(self):
+        """Estan a menos de 45 px y se llaman parecido: antes la barra entera acababa en un candidato."""
+        botones = [self._boton("Vista", 100), self._boton("Vista previa", 134), self._boton("Vista web", 168),
+                   self._boton("Elemento", 300, "fila"), self._boton("Elemento", 340, "fila")]
+        resultado = self.fusion.fuse(botones, window_handle=1, process_id=100)
+        self.assertEqual(resultado.candidate_count, 5)
+        self.assertEqual([c.bbox for c in resultado.candidates], [b.bbox for b in botones])
+
+    def test_un_texto_se_une_a_su_control_y_no_al_de_al_lado(self):
+        guardar, abrir = self._boton("Guardar", 134), self._boton("Abrir", 100)
+        texto = DetectedCandidate(
+            source=SOURCE_PADDLEOCR, confidence=0.8, bbox=[136, 105, 170, 125], center=[153, 115], screen=0,
+            element=UIElementData(name="Guardar", type="text", text="Guardar", bbox=[136, 105, 170, 125]),
+            window_handle=1, process_id=100, raw={"text": "Guardar"})
+        resultado = self.fusion.fuse([abrir, guardar, texto], window_handle=1, process_id=100)
+        self.assertEqual(resultado.candidate_count, 2)
+        con_texto = [c for c in resultado.candidates if any(s.source == SOURCE_PADDLEOCR for s in c.sources)]
+        self.assertEqual(len(con_texto), 1)
+        # La geometria es la del control, no la suma de las dos cajas.
+        self.assertEqual(con_texto[0].bbox, [134, 100, 164, 130])
+
     def test_serializable_a_diccionario(self):
         """El resultado completo es serializable a diccionario plano."""
         elem = _uia_element(automation_id="btn1", name="Aceptar",
@@ -724,8 +725,8 @@ class TestGuiBase(unittest.TestCase):
         """Abre UNA sola ventana de Notepad compartida por sesion de pytest.
 
         Si otra clase de tests de la misma sesion ya abrio la ventana, la
-        reusa y no lanza una nueva Notepad. La primera clase limpia ventanas
-        huorfanas previas y lanza notepad.exe.
+        reusa y no lanza una nueva Notepad. La primera clase lanza notepad.exe
+        y toma la ventana NUEVA: las que ya estaban son del usuario.
 
         Nota clave: subprocess.Popen(["notepad.exe"]).pid es el PID del
         LANZADOR (proceso corto), no el del proceso que mantiene la ventana.
@@ -746,10 +747,9 @@ class TestGuiBase(unittest.TestCase):
             )
             return
 
-        # Primera clase de la sesion: partir de cero (sin ventanas huorfanas).
-        _cerrar_huorfanas_notepad()
-
         user32 = ctypes.windll.user32
+        # Ni se cierran ni se usan: pueden tener trabajo sin guardar.
+        del_usuario = cls._enumerar_ventanas_notepad(user32, None)
         monitors = cls._screen_manager.monitors
         secundario = None
         for m in monitors:
@@ -766,12 +766,16 @@ class TestGuiBase(unittest.TestCase):
         # Notepad puede tardar un instante en crear la ventana; reintentar.
         for _intento in range(30):
             time.sleep(0.2)
-            found = cls._enumerar_ventanas_notepad(user32, None)
+            previas = {ventana[0] for ventana in del_usuario}
+            found = [v for v in cls._enumerar_ventanas_notepad(user32, None) if v[0] not in previas]
             if found:
                 hwnd, pid, _title = found[0]
                 break
+        if hwnd is None and del_usuario:
+            raise unittest.SkipTest("cierra tu Bloc de notas: no se pudo abrir una ventana propia")
         if hwnd is None:
-            cls.fail("No se encontro la ventana de Notepad creada")
+            raise AssertionError("No se encontro la ventana de Notepad creada")
+        state["proceso_ajeno"] = pid in {ventana[1] for ventana in del_usuario}
 
         # Guardar en el estado compartido y en la clase.
         state["hwnd"] = hwnd

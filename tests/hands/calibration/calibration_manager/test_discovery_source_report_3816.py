@@ -78,7 +78,7 @@ class TestDiscoverySourceReport3816:
         assert isinstance(datos["error"], str) and datos["error"]
 
     def test_fuente_app_paths_inaccesible_reporta_ok_falso_con_error(self):
-        import winreg
+        winreg = pytest.importorskip("winreg", reason="el registro solo existe en Windows")
 
         manager = _make_manager()
         with patch.object(

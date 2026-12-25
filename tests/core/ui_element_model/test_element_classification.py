@@ -72,6 +72,14 @@ class TestClassifyElement(unittest.TestCase):
             ElementClassification.UIA_ACTIONABLE,
         )
 
+    def test_una_pestana_o_un_elemento_de_lista_son_uia_actionable(self):
+        """Solo dicen que se pueden seleccionar; "Selection" es de la lista que los contiene."""
+        e = UIElementData(type="button", name="Avisos")
+        self.assertEqual(
+            classify_element(e, **self._uia(patterns=["SelectionItem"])),
+            ElementClassification.UIA_ACTIONABLE,
+        )
+
     def test_boton_con_varios_patrones_uno_actionable_es_uia_actionable(self):
         e = UIElementData(type="button", name="Aceptar")
         self.assertEqual(

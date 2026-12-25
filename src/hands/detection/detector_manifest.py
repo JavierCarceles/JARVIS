@@ -126,19 +126,18 @@ PADDLEOCR_LANG = "en"
 # Rutas estandar donde pueden encontrarse pesos de PaddleOCR (sin pedir al
 # usuario que las pase explicitamente). Busca directorios de modelo oficiales
 # de PaddleX/PaddleOCR en el perfil de usuario y en la cache de HuggingFace.
+_HOME = os.path.expanduser("~")
 _PADDLEOCR_STANDARD_DIRS = [
-    os.path.expanduser(r"~\AppData\Local\paddlex\official_models"),
-    os.path.expanduser(r"~\.paddlex\official_models"),
-    os.path.expanduser(r"~\AppData\Roaming\paddlex\official_models"),
+    os.path.join(_HOME, *parts, "official_models")
+    for parts in (("AppData", "Local", "paddlex"), (".paddlex",), ("AppData", "Roaming", "paddlex"))
 ]
 
 # Rutas estandar donde puede encontrarse el modelo OmniParser icon_detect_v3.
 # HF almacena los archivos bajo snapshots/<hash>/icon_detect_v3/model.pt
 # y tambien puede haber copias en blobs/.
 _OMNIPARSER_STANDARD_DIRS = [
-    os.path.expanduser(r"~\.cache\huggingface\hub\models--microsoft--OmniParser-v2.0"),
-    os.path.expanduser(r"~\AppData\Local\huggingface\hub\models--microsoft--OmniParser-v2.0"),
-    os.path.expanduser(r"~\AppData\Roaming\huggingface\hub\models--microsoft--OmniParser-v2.0"),
+    os.path.join(_HOME, *parts, "huggingface", "hub", "models--microsoft--OmniParser-v2.0")
+    for parts in ((".cache",), ("AppData", "Local"), ("AppData", "Roaming"))
 ]
 
 
@@ -353,7 +352,7 @@ def _check_uia() -> DetectorManifestEntry:
             "max_depth": 60,
             "max_elements": 2000,
             "actionable_patterns": sorted([
-                "Invoke", "Value", "Toggle", "Selection", "ExpandCollapse",
+                "Invoke", "Value", "Toggle", "Selection", "SelectionItem", "ExpandCollapse",
                 "Scroll", "Window", "Transform",
             ]),
         },

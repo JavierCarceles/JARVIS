@@ -17,6 +17,9 @@ como una linea JSON al fichero de la variable de entorno
   {"tipo": "contacto_seleccionado", "contacto": "Manolito"},
   {"tipo": "mensaje_enviado", "contacto": "Manolito", "texto": "hola"},
   {"tipo": "pestana", "pestana": "Avisos"}, {"tipo": "borrado"}.
+
+``JARVIS_CHAT_FIXTURE_CONTACTOS`` (nombres separados por comas) cambia la lista de
+contactos: simula el contenido que llega despues de calibrar.
 """
 
 from __future__ import annotations
@@ -42,7 +45,8 @@ from PySide6.QtWidgets import (
 
 TITULO = "JARVIS Chat Fixture"
 ENV_EVENTOS = "JARVIS_CHAT_FIXTURE_EVENTOS"
-CONTACTOS = ("Manolito", "Lucia", "Pedro")
+ENV_CONTACTOS = "JARVIS_CHAT_FIXTURE_CONTACTOS"
+CONTACTOS = tuple(os.environ.get(ENV_CONTACTOS, "Manolito,Lucia,Pedro").split(","))
 
 
 def registrar_evento(evento: Dict[str, Any], ruta: Optional[str] = None) -> None:

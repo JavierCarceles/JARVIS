@@ -26,7 +26,7 @@ from src.core.log import get_logger
 logger = get_logger(__name__)
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import lazy_module as _lazy_module
 
 if _sys.platform == "win32":
     import pyautogui
@@ -242,9 +242,8 @@ def imprimir_resultados(
 def _load_json(ruta_json: Path) -> Dict[str, object]:
     """Carga el JSON existente o crea una estructura raiz vacia."""
     if not ruta_json.exists():
-        raise FileNotFoundError(
-            f"No se encontro el archivo de coordenadas: {ruta_json}"
-        )
+        # Es un fichero de cada equipo: la primera calibracion lo crea.
+        return {}
     with ruta_json.open("r", encoding="utf-8") as file:
         data = json.load(file)
     if not isinstance(data, dict):
@@ -339,8 +338,8 @@ def gestionar_json(
         )
         return True
     except Exception as exc:
-        logger.debug("gestionar_json: %s", exc)
-        logger.debug("gestionar_json: %s", exc)
+        # Con los puntos ya capturados, que no se guarden tiene que verse.
+        logger.error("[RIOT-CALIBRATOR] No se pudo guardar la calibracion en %s: %s", ruta_json, exc)
         return False
 
 

@@ -74,7 +74,7 @@ class Heuristic:
             self.max_cache_size = self._DEFAULT_CACHE_SIZE
         self.heuristic_cache: "OrderedDict[str, float]" = OrderedDict()
 
-        logger.info(f"Heuristica inicializada: {self.heuristic_type.value} (peso: {self.weight})")
+        logger.debug("Heuristica inicializada: %s (peso: %s)", self.heuristic_type.value, self.weight)
 
     # ======================================================================
     # CONFIGURACION / CACHE
@@ -805,8 +805,8 @@ class Heuristic:
 
     def clear_cache(self) -> None:
         """Limpia la cache de estimaciones heuristicas."""
+        # Se llama con cada nodo y arista del grafo: sin log, que eran cientos de lineas por orden.
         self.heuristic_cache.clear()
-        logger.info("[HEURISTIC] Cache de heuristicas limpiada")
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """Devuelve estadisticas y configuracion de la cache."""

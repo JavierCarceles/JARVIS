@@ -280,7 +280,7 @@ class TestAutoRegistroEstadoDisponible:
         assert entidad is not None
         props = entidad.properties or {}
         assert props.get("estado_disponible") == "available"
-        assert props.get("ruta_absoluta_observada") == str(exe)
+        assert props.get("ruta_absoluta_observada") is None  # el catalogo viaja por git
 
     def test_estado_no_disponible_cuando_destino_no_observable(self, tmp_path):
         """Destino sin archivo existente: no se registra porque no hay
@@ -632,7 +632,7 @@ class TestAutoRegistroIntegracionRealNotepad:
         assert "System32" not in entidad.id
         assert "Windows" not in entidad.id
         props = entidad.properties or {}
-        assert props.get("ruta_absoluta_observada") == notepad
+        assert props.get("ruta_absoluta_observada") is None
         assert props.get("estado_disponible") == "available"
         assert "notepad" in entidad.aliases
         assert "bloc de notas" in entidad.aliases

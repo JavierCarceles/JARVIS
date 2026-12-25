@@ -117,16 +117,9 @@ class TestInventarioRealLocalizaCandidatoInocuo:
         assert os.path.isfile(DESTINO_AUTORIZADO), DESTINO_AUTORIZADO
 
     def test_no_esta_registrada_previamente(self):
+        # Solo el catalogo: entre los candidatos del inventario si puede estar
+        # (los registra scripts/registrar_candidatos_inventario.py).
         assert _catalogo_global_no_registra(CANDIDATO_NOMBRE)
-        conn = sqlite3.connect(str(PROD_DB))
-        try:
-            cur = conn.execute(
-                "SELECT COUNT(*) FROM application_candidates WHERE name=?",
-                (CANDIDATO_NOMBRE,),
-            )
-            assert cur.fetchone()[0] == 0
-        finally:
-            conn.close()
 
 
 class TestPreflightRealAutorizaSinLanzar:

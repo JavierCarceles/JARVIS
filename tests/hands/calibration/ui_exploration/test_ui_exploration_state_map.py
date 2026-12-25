@@ -18,6 +18,7 @@ Cubre:
 Todos los tests son deterministas, sin interaccion GUI ni SO real.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -1199,6 +1200,19 @@ class TestRecuperacionExploracion:
         assert 200 not in adapter.cierres
         assert 100 not in resultado.closed_windows
         assert 100 not in adapter.cierres
+
+    def test_una_ventana_que_no_ha_abierto_la_exploracion_no_se_cierra(self):
+        """Varias aplicaciones de la Store comparten proceso: la que abre el usuario mientras tanto no se toca."""
+        adapter = _AdapterRecuperacion(ventanas_base=[100])
+        explorador = self._explorador(adapter)
+        explorador._main_window_id = 100
+        explorador._opened_windows = {300}
+
+        cerradas = explorador._close_new_windows(
+            SimpleNamespace(window_ids=frozenset({100, 300, 500})), frozenset({100}))
+
+        assert cerradas == [300]
+        assert adapter.cierres == [300]
 
     def test_recuperacion_registra_estado_y_acciones(self):
         adapter = _AdapterRecuperacion(ventanas_base=[100, 200], ventana_nueva=300, fallar_colapso=True)

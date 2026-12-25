@@ -37,6 +37,8 @@ from typing import Optional, Set
 
 # Procesos auxiliares (powershell, tasklist...) sin consola visible: una
 # consola nueva puede quitar el primer plano a la ventana de la aplicacion.
+# Contestan en la pagina de codigos de la consola (cp850), no en la de Python: con
+# ``errors="replace"`` una tilde de la cabecera no deja sin leer nombres y PID, que son ASCII.
 _SIN_VENTANA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -46,6 +48,7 @@ def obtener_pids_por_nombre(nombre_ejecutable: str) -> Set[int]:
         ["tasklist", "/FI", f"IMAGENAME eq {nombre_ejecutable}"],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         creationflags=_SIN_VENTANA,
     )
@@ -102,6 +105,7 @@ def cerrar_proceso_por_pid(pid: int, timeout_segundos: float = 10.0) -> bool:
         ["taskkill", "/PID", str(int(pid)), "/F"],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         creationflags=_SIN_VENTANA,
     )
@@ -140,6 +144,7 @@ def _pid_esta_vivo(pid: int) -> bool:
         ["tasklist", "/FI", f"PID eq {pid}"],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         creationflags=_SIN_VENTANA,
     )

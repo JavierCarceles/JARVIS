@@ -1,0 +1,14 @@
+{
+  "proveedor": {
+    "modelo": "",
+    "razonamiento": "medium",
+    "max_tokens_operacion": 200000,
+    "max_tokens_solicitud": 120000
+  },
+  "asistente": {
+    "extension": "supercomplete.vscode-supercomplete",
+    "version": "",
+    "sha256": "",
+    "comando_chat_nuevo": ""
+  }
+}

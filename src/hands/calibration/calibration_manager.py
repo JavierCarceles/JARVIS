@@ -33,7 +33,7 @@ if _sys.platform == "win32":
 else:
     gw = _lazy_module("pygetwindow")  # import nativo perezoso fuera de Windows
 
-from src.core.config import get_calibration_config, get_macros_coords_path
+from src.core.config import get_calibration_config
 from src.core.log import get_logger
 from src.desktop.screen_manager import get_monitor_info, get_screen_manager
 from src.hands.apps.application_preflight import get_application_preflight
@@ -219,6 +219,22 @@ class CalibrationManager:
         "explorer", "cmd", "command_prompt",
     }
 
+    # Consolas: se descubren y se abren, pero no se calibran (lo que se escribe en ellas se ejecuta).
+    CONSOLE_EXACT_NAMES = {
+        "cmd", "command_prompt", "simbolo_del_sistema", "windows_terminal", "terminal",
+        "powershell", "windows_powershell", "pwsh", "iterm", "iterm2",
+    }
+    CONSOLE_NAME_PREFIXES = ("powershell_", "windows_powershell_", "windows_terminal_")
+
+    # Herramientas de macOS equivalentes a las administrativas de Windows de mas abajo.
+    MACOS_SENSITIVE_NAMES = {
+        "keychain_access", "acceso_a_llaveros", "passwords", "contrasenas",
+        "activity_monitor", "monitor_de_actividad", "disk_utility", "utilidad_de_discos",
+        "migration_assistant", "asistente_de_migracion", "boot_camp_assistant", "asistente_boot_camp",
+        "directory_utility", "utilidad_de_directorios", "screen_sharing", "compartir_pantalla",
+        "script_editor", "editor_de_scripts", "automator",
+    }
+
     IGNORED_EXACT_NAMES = {
         "help", "ayuda", "documentation", "documentacion", "documentaci\u00f3n", "more", "more...", ".lnk",
     }
@@ -328,11 +344,16 @@ class CalibrationManager:
         "goggalaxy://opengameview/", "battlenet://",
     )
 
+    # Otros nombres de la misma aplicacion. Se compara el nombre entero: "Notepad++", "Paint.NET"
+    # y "Knowledge Base" llevan dentro el de otra ("notepad", "paint", "edge") y no son ella.
     STORAGE_NAME_ALIASES = {
         "google_chrome": "chrome", "microsoft_edge": "edge", "mozilla_firefox": "firefox",
-        "bloc_de_notas": "notepad", "calculadora": "calculator", "microsoft_paint": "paint",
-        "explorador_de_archivos": "explorer", "explorador": "explorer", "command_prompt": "cmd",
-        "symbol_of_the_system": "cmd",
+        "spotify_music": "spotify", "bloc_de_notas": "notepad", "windows_notepad": "notepad",
+        "calculadora": "calculator", "calculadora_de_windows": "calculator", "windows_calculator": "calculator",
+        "microsoft_paint": "paint", "ms_paint": "paint", "mspaint": "paint",
+        "explorador_de_archivos": "explorer", "explorador_de_windows": "explorer", "explorador": "explorer",
+        "file_explorer": "explorer", "windows_explorer": "explorer",
+        "command_prompt": "cmd", "simbolo_del_sistema": "cmd", "symbol_of_the_system": "cmd",
     }
 
     VSCODE_EXACT_NAMES = {"visual studio code", "visual studio code insiders", "vs code", "code insiders"}
@@ -396,14 +417,6 @@ class CalibrationManager:
     # ========================================================================
     # REGISTRO / CAPACIDADES
     # ========================================================================
-
-    def register_calibrator(self, application_name: str, calibrator: Any) -> None:
-        key = self._get_storage_application_key(application_name)
-        if not key:
-            raise ValueError("Nombre de aplicacion vacio")
-        if calibrator is None:
-            raise ValueError("El calibrador no puede ser None")
-        self.calibrators[key] = calibrator
 
     def get_available_applications(self) -> List[str]:
         discovered = self.discover_applications()
@@ -610,6 +623,9 @@ $result | ConvertTo-Json -Compress -Depth 4
     def discover_applications(self) -> List[Dict[str, str]]:
         """Descubre aplicaciones GUI sin limitarse a una lista de apps conocidas."""
         logger.info(r"[CALIBRATION-MANAGER] Descubriendo aplicaciones instaladas...")
+        if _sys.platform == "darwin":
+            # En macOS no hay PowerShell ni menu Inicio: se leen los bundles .app.
+            return self._discover_macos_applications()
         self._load_application_installation_metadata()
 
         applications: List[Dict[str, str]] = []
@@ -690,6 +706,28 @@ $result | ConvertTo-Json -Compress -Depth 4
             add_application(name, app_id, path, arguments)
 
         applications.sort(key=lambda item: (item["name"].casefold(), item.get("app_id", "").casefold()))
+        logger.info(f"Procesadas {len(applications)} aplicaciones GUI")
+        return applications
+
+    def _discover_macos_applications(self, boundary: Any = None) -> List[Dict[str, str]]:
+        """Aplicaciones de macOS: bundles ``.app`` del primer nivel de las carpetas de aplicaciones.
+
+        Nombre e identificador son los del lanzador de macOS
+        (``bundle_identity``). Pasan el mismo filtro que en Windows y cada
+        aplicacion sale una sola vez.
+        """
+        from src.hands.apps.launch_macos import MacLaunchBoundary, bundle_identity
+
+        boundary = boundary or MacLaunchBoundary()
+        found: Dict[str, Dict[str, str]] = {}
+        for bundle in boundary.list_application_bundles():
+            identity = bundle_identity(bundle, boundary)
+            name, app_id = identity["bundle_name"].strip(), identity["bundle_id"].strip()
+            key = self._get_storage_application_key(name)
+            if not key or key in found or self._should_ignore_application(name, app_id):
+                continue
+            found[key] = {"name": name, "app_id": app_id, "path": str(bundle), "source": "bundle"}
+        applications = sorted(found.values(), key=lambda item: item["name"].casefold())
         logger.info(f"Procesadas {len(applications)} aplicaciones GUI")
         return applications
 
@@ -873,7 +911,7 @@ $result | ConvertTo-Json -Compress -Depth 4
             try:
                 result = subprocess.run(
                     ["tasklist", "/FO", "CSV", "/NH"],
-                    capture_output=True, text=True, check=False, timeout=15,
+                    capture_output=True, text=True, errors="replace", check=False, timeout=15,
                     creationflags=_SIN_VENTANA,
                 )
                 if result.returncode == 0 and result.stdout.strip():
@@ -957,7 +995,7 @@ $result | ConvertTo-Json -Compress -Depth 4
             return True
         if any(self._normalize_application_name(x) in normalized_name for x in self.VSCODE_NAME_PARTS):
             return True
-        if "visualstudiocode" in normalized_id or normalized_id in {"code", "code_insiders"}:
+        if "visualstudiocode" in normalized_id or "vscode" in normalized_id or normalized_id in {"code", "code_insiders"}:
             return True
         for item in self._get_application_metadata(name, app_id):
             executable = self._normalize_executable_name(item.get("path", ""))
@@ -1016,6 +1054,8 @@ $result | ConvertTo-Json -Compress -Depth 4
     def _is_elevation_risk_application(self, name: str, app_id: str = "") -> bool:
         normalized = self._normalize_application_name(name)
         exact = {self._normalize_application_name(x) for x in self.ELEVATION_RISK_EXACT_NAMES}
+        if normalized in self.MACOS_SENSITIVE_NAMES:
+            return True
         if normalized in exact or any(self._normalize_application_name(x) in normalized for x in self.ELEVATION_RISK_NAME_PARTS):
             return True
         normalized_id = self._normalize_application_name(app_id)
@@ -1034,6 +1074,12 @@ $result | ConvertTo-Json -Compress -Depth 4
         if re.fullmatch(r"python_\d+(?:_\d+)?(?:_64_bit)?", normalized_name):
             return True
         return any(token in normalized_name for token in ("manuals", "module_docs", "documentation", "native_tools_command_prompt", "cross_tools_command_prompt")) or normalized_name.endswith("_powershell") or normalized_name.endswith("_command_prompt")
+
+    @classmethod
+    def _is_console_application(cls, name: str) -> bool:
+        """True si el nombre es de una consola o terminal."""
+        normalized = cls._normalize_application_name(name)
+        return normalized in cls.CONSOLE_EXACT_NAMES or normalized.startswith(cls.CONSOLE_NAME_PREFIXES)
 
     def _should_ignore_application(self, name: str, app_id: str = "") -> bool:
         normalized_name = self._normalize_application_name(name)
@@ -2761,12 +2807,16 @@ $result | ConvertTo-Json -Compress -Depth 4
     # ========================================================================
 
     def is_application_calibrated(self, application: Any) -> bool:
-        """True si existe un perfil local VALIDADO para este equipo (SQLite por
-        ``machine_id``). Como compatibilidad de solo lectura, tambien acepta
-        coordenadas heredadas de ``macros_coords.json``."""
-        app_key = self._get_storage_application_key(str(application.get("name", "")) if isinstance(application, dict) else str(application))
-        if not app_key:
+        """True si existe un perfil local VALIDADO para este equipo (SQLite por ``machine_id``).
+
+        Las coordenadas heredadas de ``macros_coords.json`` no cuentan: no dicen
+        de que equipo ni de que ventana son, y con ellas una aplicacion se daba
+        por calibrada sin haberse calibrado aqui.
+        """
+        app_info = self._pipeline_application(application)
+        if app_info is None:
             return False
+        app_key = app_info["app_key"]
         try:
             pipeline = self.get_calibration_pipeline()
             profile = pipeline.store.get_active_profile(app_key)
@@ -2775,145 +2825,7 @@ $result | ConvertTo-Json -Compress -Depth 4
                 return True
         except Exception as exc:
             logger.debug("CalibrationManager.is_application_calibrated (perfil local): %s", exc)
-        try:
-            path = get_macros_coords_path()
-            if not path.exists():
-                return False
-            with open(path, "r", encoding="utf-8") as file:
-                data = json.load(file)
-            calibraciones = data.get("calibraciones", {}) if isinstance(data, dict) else {}
-            app_data = calibraciones.get(app_key, {}) if isinstance(calibraciones, dict) else {}
-            if not isinstance(app_data, dict) or not app_data:
-                return False
-            for coords in app_data.values():
-                if not isinstance(coords, dict):
-                    continue
-                for key, value in coords.items():
-                    if isinstance(key, str) and re.fullmatch(r"s\d+", key.casefold()) and isinstance(value, list) and len(value) >= 2:
-                        try:
-                            int(value[0]); int(value[1]); return True
-                        except (TypeError, ValueError):
-                            pass
-            return False
-        except Exception as exc:
-            logger.debug("CalibrationManager.is_application_calibrated: %s", exc)
-            return False
-
-    def _get_registered_calibrator(self, application_name: str) -> Any:
-        return self.calibrators.get(
-            self._get_storage_application_key(application_name)
-        )
-
-    @staticmethod
-    def _instantiate_registered_calibrator(entry: Any) -> Any:
-        return entry() if isinstance(entry, type) else entry
-
-    @staticmethod
-    def _invoke_registered_calibrator(calibrator: Any, monitor_number: int) -> Any:
-        """Ejecuta una API de calibrador registrado sin acoplar el gestor a una app."""
-        import inspect
-
-        for method_name in (
-            "calibrate",
-            "calibrate_application",
-            "calibrate_app",
-            "calibrate_chrome",
-        ):
-            method = getattr(calibrator, method_name, None)
-            if not callable(method):
-                continue
-            try:
-                parameters = inspect.signature(method).parameters
-                if "screen_number" in parameters:
-                    return method(screen_number=monitor_number)
-                if "monitor_num" in parameters:
-                    return method(monitor_num=monitor_number)
-                if "monitor_number" in parameters:
-                    return method(monitor_number=monitor_number)
-                if "screen" in parameters:
-                    return method(screen=monitor_number)
-                return method(monitor_number)
-            except (TypeError, ValueError):
-                continue
-        raise AttributeError(
-            "El calibrador registrado no expone una API compatible"
-        )
-
-    def _normalize_registered_result(
-        self,
-        application_name: str,
-        screen_number: int,
-        raw_result: Any,
-    ) -> CalibrationResult:
-        if isinstance(raw_result, CalibrationResult):
-            return raw_result
-        app_type = self._get_application_type(application_name)
-        if not isinstance(raw_result, dict):
-            return CalibrationResult(
-                application_name,
-                app_type,
-                screen_number,
-                False,
-                0,
-                error="El calibrador registrado devolvi\u00f3 un resultado inv\u00e1lido",
-            )
-        actual_screen = int(
-            raw_result.get(
-                "screen_number", raw_result.get("monitor", screen_number)
-            )
-            or screen_number
-        )
-        success = bool(raw_result.get("success", False))
-        data = raw_result.get("calibration_data")
-        if not isinstance(data, dict):
-            elements = raw_result.get("elements")
-            if isinstance(elements, list):
-                data = {"elements": elements}
-            else:
-                app_key = self._get_storage_application_key(application_name)
-                nested = raw_result.get(app_key)
-                data = nested if isinstance(nested, dict) else raw_result
-        count = int(
-            raw_result.get(
-                "elements_count", raw_result.get("total_elements", 0)
-            )
-            or 0
-        )
-        error = raw_result.get("error") or raw_result.get("error_message")
-        return CalibrationResult(
-            application_name,
-            app_type,
-            actual_screen,
-            success,
-            count,
-            error=str(error) if error else None,
-            calibration_data=data,
-        )
-
-    def _calibrate_registered_application(
-        self, application_name: str, screen_number: int
-    ) -> Optional[CalibrationResult]:
-        entry = self._get_registered_calibrator(application_name)
-        if entry is None:
-            return None
-        try:
-            calibrator = self._instantiate_registered_calibrator(entry)
-            raw_result = self._invoke_registered_calibrator(
-                calibrator, screen_number
-            )
-            return self._normalize_registered_result(
-                application_name, screen_number, raw_result
-            )
-        except Exception as exc:
-            logger.error(r"[CALIBRATION-MANAGER] Error en calibrador registrado de %s monitor %s: %s", application_name, screen_number, exc)
-            return CalibrationResult(
-                application_name,
-                self._get_application_type(application_name),
-                screen_number,
-                False,
-                0,
-                error=str(exc),
-            )
+        return False
 
     # ========================================================================
     # CALIBRACION (PIPELINE UNICO)
@@ -2940,10 +2852,23 @@ $result | ConvertTo-Json -Compress -Depth 4
         """Inyecta el pipeline (pruebas o configuraciones alternativas)."""
         self._calibration_pipeline = pipeline
 
+    def cancel_calibration(self) -> None:
+        """Pide detener la calibracion en curso (``UICalibrationPipeline.cancel``)."""
+        cancel = getattr(self._calibration_pipeline, "cancel", None)
+        if callable(cancel):
+            cancel()
+
     def _calibration_policy_check(self, application: Dict[str, Any]) -> CalibrationPreflightResult:
         """Filtros propios de calibracion sobre nombre/identificador (sin lanzar nada)."""
         name = str(application.get("name", "")).strip()
         app_id = str(application.get("app_id", "")).strip()
+        # ``calibration.enabled`` de config.json no lo leia nadie. ``is False``:
+        # una configuracion ausente o incompleta no desactiva la calibracion.
+        if getattr(getattr(self, "calibration_config", None), "enabled", True) is False:
+            return CalibrationPreflightResult(
+                False, name, app_id, "La calibraci\u00f3n est\u00e1 desactivada en la configuraci\u00f3n",
+                {"enabled": False},
+            )
         if not name:
             return CalibrationPreflightResult(False, name, app_id, "Nombre de aplicacion vacio")
         if self._should_ignore_application(name, app_id):
@@ -2953,6 +2878,9 @@ $result | ConvertTo-Json -Compress -Depth 4
         if self._is_game_application(name, app_id):
             return CalibrationPreflightResult(False, name, app_id,
                                               "La aplicaci\u00f3n est\u00e1 clasificada como juego", {"game": True})
+        if self._is_console_application(name):
+            return CalibrationPreflightResult(False, name, app_id,
+                                              "Las consolas no se calibran", {"console": True})
         return CalibrationPreflightResult(True, name, app_id, checks={"internal_filters": True},
                                           source="calibration_policy")
 
@@ -2966,11 +2894,24 @@ $result | ConvertTo-Json -Compress -Depth 4
             app_id = ""
         if not name:
             return None
+        # Con el nombre del catalogo: "navegador chrome" se guarda donde luego se busca Google Chrome.
+        known = str(getattr(self._catalog_entry(name), "name", None) or name)
         return {
             "name": name,
             "app_id": app_id,
-            "app_key": self._get_storage_application_key(name) or name,
+            "app_key": self._get_storage_application_key(known) or name,
         }
+
+    @staticmethod
+    def _catalog_entry(name: str) -> Any:
+        """La aplicacion del catalogo a la que se llama asi; None si no esta."""
+        try:
+            from src.hands.apps.applications_core import get_application_manager
+
+            return get_application_manager().get_application(name)
+        except Exception as exc:
+            logger.debug("CalibrationManager._catalog_entry(%s): %s", name, exc)
+            return None
 
     def calibrate_application(
         self, application: Any, screen_number: Optional[int] = None
@@ -2995,16 +2936,45 @@ $result | ConvertTo-Json -Compress -Depth 4
         screen_number: Optional[int] = None,
         branch_ref: Any = None,
         policy: str = "product",
+        exploration_level: Optional[str] = None,
     ) -> CalibrationResult:
         """Calibracion en profundidad: superficie + exploracion segura de menus,
         pestanas y dialogos no destructivos ("calibra X a fondo").
 
         Con ``branch_ref`` (nombre o referencia logica de un elemento) solo se
         explora la rama necesaria para hacerlo visible (peticion del Planner).
+        ``exploration_level``: "segura" (por defecto), "navegacion" o "amplia".
         """
         depth = "branch" if branch_ref else "deep"
         return self._run_calibration_pipeline(
-            application, screen_number, depth=depth, branch_ref=branch_ref, policy=policy
+            application, screen_number, depth=depth, branch_ref=branch_ref, policy=policy,
+            exploration_level=exploration_level,
+        )
+
+    def activate_application_element(
+        self, application: Any, element: str, choice: Optional[int] = None, allow_text: bool = False
+    ) -> Any:
+        """Pulsa un elemento de una aplicacion calibrada a fondo (``MapInteraction``).
+
+        Usa el lanzador, el adaptador y el equipo del pipeline unico de
+        calibracion: no abre ni pulsa por ninguna otra via. Devuelve un
+        ``MapActionResult``.
+        """
+        from src.hands.calibration.ui_map_actions import MapInteraction
+
+        pipeline = self.get_calibration_pipeline()
+        options: Dict[str, Any] = {}
+        if getattr(pipeline, "navigation_containers", None) is not None:
+            options["navigation_containers"] = pipeline.navigation_containers
+        interaction = MapInteraction(
+            launcher=pipeline.launcher,
+            adapter=pipeline.adapter,
+            machine_id=str(getattr(getattr(pipeline, "store", None), "machine_id", "") or ""),
+            launch_timeout=float(getattr(pipeline, "launch_timeout", 15.0)),
+            **options,
+        )
+        return interaction.activate(
+            self._pipeline_application(application) or {"name": ""}, element, choice=choice, allow_text=allow_text,
         )
 
     def _run_calibration_pipeline(
@@ -3014,6 +2984,7 @@ $result | ConvertTo-Json -Compress -Depth 4
         depth: str,
         branch_ref: Any = None,
         policy: str = "product",
+        exploration_level: Optional[str] = None,
     ) -> CalibrationResult:
         app_info = self._pipeline_application(application)
         if app_info is None:
@@ -3023,6 +2994,13 @@ $result | ConvertTo-Json -Compress -Depth 4
             )
         app_name = app_info["name"]
         app_type = self._get_application_type(app_name)
+        from src.hands.apps.platform_launch import hosted_in_browser
+
+        if hosted_in_browser(self._catalog_entry(app_name)):
+            return CalibrationResult(
+                app_name, app_type, int(screen_number or 0), False, 0,
+                error=f"{app_name} es una p\u00e1gina web: no tiene ventana propia que calibrar",
+            )
         monitor_reference: Any = None
         if screen_number is not None:
             try:
@@ -3037,6 +3015,7 @@ $result | ConvertTo-Json -Compress -Depth 4
                 policy=policy,
                 depth=depth,
                 branch_ref=branch_ref,
+                exploration_level=exploration_level,
             )
         except Exception as exc:
             logger.error(r"[CALIBRATION-MANAGER] Error en el pipeline de calibracion de %s: %s", app_name, exc)
@@ -3094,6 +3073,7 @@ $result | ConvertTo-Json -Compress -Depth 4
             "calibrated": [], "skipped": [], "failed": [], "total_elements": 0, "results": {},
         }
         if not discovered:
+            report["error"] = "No se encontraron aplicaciones para calibrar"
             return report
 
         configured_max = int(getattr(self.calibration_config, "max_applications", 0) or 0)
@@ -3130,119 +3110,6 @@ $result | ConvertTo-Json -Compress -Depth 4
     # ========================================================================
     # RESULTADOS / PERSISTENCIA
     # ========================================================================
-
-    def _extract_element_center(self, element: Dict[str, Any]) -> Optional[Tuple[int, int]]:
-        for key in ("center", "absolute"):
-            value = element.get(key)
-            if key == "center" and isinstance(value, (list, tuple)) and len(value) >= 2:
-                try:
-                    return int(round(float(value[0]))), int(round(float(value[1])))
-                except (TypeError, ValueError):
-                    pass
-            if key == "absolute" and isinstance(value, dict):
-                try:
-                    return int(round(float(value["x"]))), int(round(float(value["y"])))
-                except (KeyError, TypeError, ValueError):
-                    pass
-        bbox = element.get("bbox")
-        if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
-            try:
-                return int(round((float(bbox[0]) + float(bbox[2])) / 2.0)), int(round((float(bbox[1]) + float(bbox[3])) / 2.0))
-            except (TypeError, ValueError):
-                pass
-        return None
-
-    def _build_application_coordinates(self, application_results: List[CalibrationResult]) -> Dict[str, Dict[str, List[int]]]:
-        coordinates: Dict[str, Dict[str, List[int]]] = {}
-        for result in application_results:
-            if not result.success or not result.calibration_data:
-                continue
-            elements = result.calibration_data.get("elements", [])
-            if not isinstance(elements, list):
-                continue
-            monitor = get_monitor_info(result.screen_number)
-            screen_key = f"s{int(result.screen_number)}"
-            for element in elements:
-                if not isinstance(element, dict):
-                    continue
-                name = self._normalize_element_name(element.get("name") or element.get("text"))
-                center = self._extract_element_center(element)
-                if not name or center is None:
-                    continue
-                x, y = center
-                if monitor is not None and not monitor.contains_point(x, y):
-                    continue
-                coordinates.setdefault(name, {})[screen_key] = [int(x), int(y)]
-        return coordinates
-
-    def _save_application_calibration(self, application_name: str, calibration_results: List[CalibrationResult]) -> None:
-        coordinates = self._build_application_coordinates(calibration_results)
-        self._save_coordinate_map(application_name, coordinates)
-
-    def _save_coordinate_map(self, application_name: str, coordinates: Dict[str, Dict[str, List[int]]]) -> None:
-        if not coordinates:
-            return
-        path = get_macros_coords_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.exists():
-                try:
-                    with open(path, "r", encoding="utf-8") as file:
-                        data = json.load(file)
-                    if not isinstance(data, dict):
-                        data = {}
-                except (json.JSONDecodeError, OSError):
-                    data = {}
-            else:
-                data = {}
-            macros = data.get("macros", {})
-            if not isinstance(macros, dict):
-                macros = {}
-            calibraciones = data.get("calibraciones", {})
-            if not isinstance(calibraciones, dict):
-                calibraciones = {}
-            app_key = self._get_storage_application_key(application_name)
-            existing = calibraciones.get(app_key, {})
-            if not isinstance(existing, dict):
-                existing = {}
-            merged: Dict[str, Dict[str, List[int]]] = {}
-            for element_name, coords in existing.items():
-                if not isinstance(coords, dict):
-                    continue
-                normalized_name = self._normalize_element_name(element_name)
-                if not normalized_name:
-                    continue
-                copied: Dict[str, List[int]] = {}
-                for screen_key, coordinate in coords.items():
-                    if not isinstance(screen_key, str) or not re.fullmatch(r"s\d+", screen_key.casefold()):
-                        continue
-                    if not isinstance(coordinate, (list, tuple)) or len(coordinate) < 2:
-                        continue
-                    try:
-                        copied[screen_key.casefold()] = [int(coordinate[0]), int(coordinate[1])]
-                    except (TypeError, ValueError):
-                        pass
-                if copied:
-                    merged[normalized_name] = copied
-            for element_name, coords in coordinates.items():
-                if not isinstance(coords, dict):
-                    continue
-                target = merged.setdefault(element_name, {})
-                for screen_key, coordinate in coords.items():
-                    if isinstance(screen_key, str) and re.fullmatch(r"s\d+", screen_key.casefold()) and isinstance(coordinate, (list, tuple)) and len(coordinate) >= 2:
-                        try:
-                            target[screen_key.casefold()] = [int(coordinate[0]), int(coordinate[1])]
-                        except (TypeError, ValueError):
-                            pass
-            calibraciones[app_key] = merged
-            data["macros"] = macros
-            data["calibraciones"] = calibraciones
-            temp = path.with_suffix(".json.tmp")
-            with open(temp, "w", encoding="utf-8") as file:
-                json.dump(data, file, indent=2, ensure_ascii=False)
-            temp.replace(path)
-        except Exception as exc:
-            logger.debug("CalibrationManager._save_coordinate_map: %s", exc)
 
     # ========================================================================
     # RESOLUCION / NOMBRES
@@ -3309,30 +3176,12 @@ $result | ConvertTo-Json -Compress -Depth 4
 
     @classmethod
     def _get_storage_application_key(cls, application_name: str) -> str:
-        normalized = cls._normalize_application_name(application_name)
-        if not normalized:
-            return ""
-        if normalized in cls.STORAGE_NAME_ALIASES:
-            return cls.STORAGE_NAME_ALIASES[normalized]
-        if "chrome" in normalized:
-            return "chrome"
-        if "edge" in normalized:
-            return "edge"
-        if "firefox" in normalized:
-            return "firefox"
-        if "spotify" in normalized:
-            return "spotify"
-        if "notepad" in normalized or "bloc_de_notas" in normalized:
-            return "notepad"
-        if "calculator" in normalized or "calculadora" in normalized:
-            return "calculator"
-        if "paint" in normalized:
-            return "paint"
-        if "explorer" in normalized or "explorador" in normalized:
-            return "explorer"
-        if normalized in {"cmd", "command_prompt"} or "simbolo_del_sistema" in normalized:
-            return "cmd"
-        return normalized
+        """Clave con la que se guarda la calibracion de una aplicacion, se la llame como se la llame."""
+        # Normalizar quita los signos, y "Notepad++" se quedaria en "notepad".
+        normalized = cls._normalize_application_name(str(application_name or "").replace("+", "plus"))
+        # "Calibra el Discord": el articulo no es parte del nombre.
+        normalized = re.sub(r"^(?:el|la|los|las)_(?=.)", "", normalized)
+        return cls.STORAGE_NAME_ALIASES.get(normalized, normalized)
 
     @staticmethod
     def _normalize_application_name(name: str) -> str:
@@ -3347,31 +3196,6 @@ $result | ConvertTo-Json -Compress -Depth 4
             return ""
         normalized = unicodedata.normalize("NFKD", str(name).strip()).encode("ascii", "ignore").decode("ascii").casefold()
         return re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
-
-    # ========================================================================
-    # UTILIDADES / LEGACY
-    # ========================================================================
-
-    def get_calibration_statistics(self) -> Dict[str, Any]:
-        path = get_macros_coords_path()
-        total_elements = 0
-        apps: List[str] = []
-        try:
-            if path.exists():
-                with open(path, "r", encoding="utf-8") as file:
-                    data = json.load(file)
-                calibraciones = data.get("calibraciones", {}) if isinstance(data, dict) else {}
-                if isinstance(calibraciones, dict):
-                    apps = list(calibraciones.keys())
-                    total_elements = sum(len(value) for value in calibraciones.values() if isinstance(value, dict))
-        except Exception:
-            pass
-        return {
-            "total_elements": total_elements,
-            "calibrated_applications": apps,
-            "available_applications": len(self.discover_applications()),
-            "monitors_detected": len(getattr(self.screen_manager, "monitors", []) or []),
-        }
 
     # ========================================================================
     # REQUISITOS DE CALIBRACION (FASE 3.5) CONECTADOS AL DESCUBRIMIENTO
@@ -3392,7 +3216,7 @@ $result | ConvertTo-Json -Compress -Depth 4
         catalogo global sin modificarlo. Si no se pasa app_manager se usa el
         gestor global de aplicaciones.
         Resultado (3.5.1.3): si la aplicacion ya esta calibrada segun
-        CalibrationManager.is_application_calibrated (macros_coords.json).
+        CalibrationManager.is_application_calibrated (perfil local validado).
 
         Cada entrada devuelve:
         - name: nombre de la aplicacion.

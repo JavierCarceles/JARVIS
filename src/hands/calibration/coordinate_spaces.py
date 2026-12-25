@@ -825,8 +825,13 @@ class PointerVerifier:
                 if isinstance(node_box, Rect) and node_box.is_valid():
                     expected_rect = expected_box.to_rect()
                     inter = node_box.intersection_area(expected_rect)
-                    smaller = min(node_box.area, expected_rect.area)
-                    element_ok = bool(smaller > 0 and inter / smaller >= 0.5)
+                    if node_box.contains_rect(expected_rect) and node_box.iou(expected_rect) < 0.5:
+                        # Un contenedor (el panel, la pagina entera) no dice si el control
+                        # sigue ahi: ni se confirma ni se descarta.
+                        element_ok = None
+                    else:
+                        smaller = min(node_box.area, expected_rect.area)
+                        element_ok = bool(smaller > 0 and inter / smaller >= 0.5)
                     element_detail = {
                         "element_box": node_box.to_dict(),
                         "element_role": getattr(element.value, "native_role", ""),

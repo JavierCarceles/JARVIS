@@ -37,8 +37,7 @@ if str(RAIZ) not in sys.path:
 
 
 def _mostrar_informe(informe: dict) -> None:
-    print("")
-    print(f"Equipo (machine_id): {informe.get('machine_id')}")
+    # Sin el identificador del equipo: esta salida acaba en ficheros que se suben.
     volumenes = informe.get("volumenes") or {}
     if not volumenes:
         print("No hay volumenes montados que procesar.")

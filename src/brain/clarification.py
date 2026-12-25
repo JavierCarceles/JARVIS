@@ -22,7 +22,7 @@ import time
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.core.log import get_logger
 
@@ -31,21 +31,51 @@ logger = get_logger(__name__)
 # Vocabulario de main.py (prediccion aceptada), sin acentos.
 CONFIRMATION_WORDS = ("si", "claro", "ok", "vale", "dale", "hazlo")
 REJECTION_WORDS = ("no", "nop", "negativo")
+# Rechaza todos los candidatos, aunque dentro lleve un ordinal: "ninguno de los dos".
+NONE_WORDS = ("ninguno", "ninguna")
 CANCEL_WORDS = ("cancela", "cancelar", "cancelalo", "olvidalo", "olvida", "anula", "anulalo", "dejalo")
 ORDINALS = {
     "primera": 0, "primero": 0, "uno": 0, "1": 0,
     "segunda": 1, "segundo": 1, "dos": 1, "2": 1,
     "tercera": 2, "tercero": 2, "tres": 2, "3": 2,
+    "cuarta": 3, "cuarto": 3, "cuatro": 3, "4": 3,
+    "quinta": 4, "quinto": 4, "cinco": 4, "5": 4,
 }
-# Etiquetas de ActionInfo que exigen confirmacion. Hoy ninguna accion
-# registrada las declara: solo ``requires_elevation`` provoca confirmacion.
+# Lo que se dice al usuario cuando una solicitud termina sin reanudar nada.
+OUTCOME_MESSAGES = {
+    "rejected": "De acuerdo, no hago nada.",
+    "corrected": "De acuerdo, no hago nada.",
+    "cancelled": "Cancelado.",
+    "exhausted": "No te he entendido; no hago nada.",
+    "expired": "La pregunta ha caducado; repite la orden, por favor.",
+}
+# Etiquetas de ActionInfo que exigen confirmacion. Las llevan las acciones que
+# pueden perder trabajo sin guardar: ``close_application`` y ``close_window``.
 CONFIRMATION_TAGS = frozenset({"requires_confirmation", "destructive"})
 
-DEFAULT_TTL_SECONDS = 30.0
+# Desde que se ha terminado de decir la pregunta hasta que llega la respuesta ya
+# transcrita: en un equipo sin grafica, solo transcribirla puede tardar 20 segundos.
+DEFAULT_TTL_SECONDS = 60.0
 DEFAULT_MAX_ATTEMPTS = 2
 # Una respuesta sin vocabulario conocido y con mas palabras se trata como una
 # peticion nueva (fuera de contexto) y no como respuesta.
 NEW_REQUEST_MIN_WORDS = 4
+# Verbos con los que empieza una orden (sin acentos): con uno de ellos y algo detras, tambien una
+# frase corta ("abre chrome") es una peticion nueva y no una respuesta que no se ha entendido.
+ORDER_VERBS = frozenset({
+    "abre", "abrir", "inicia", "iniciar", "lanza", "lanzar", "cierra", "cerrar", "busca", "buscar", "pon", "poner",
+    "reproduce", "reproducir", "escribe", "escribir", "pulsa", "pulsar", "copia", "copiar", "pega", "pegar",
+    "mueve", "mover", "maximiza", "maximizar", "minimiza", "minimizar", "navega", "navegar", "calibra", "calibrar",
+    "captura", "capturar", "activa", "activar", "desactiva", "desactivar", "sube", "subir", "baja", "bajar",
+})
+# Lo que se dice delante de la orden al rechazar la pregunta: "no, mejor abre Chrome".
+_BEFORE_AN_ORDER = frozenset(REJECTION_WORDS) | {"mejor", "pues", "jarvis"}
+# Lo unico que puede ir entre un "no" y el candidato que se propone: "no, mejor la segunda". Con
+# cualquier otra cosa en medio se esta rechazando: "no quiero Spotify".
+_BEFORE_A_NAME = frozenset({"el", "la", "los", "las", "mejor", "pues"})
+# Hablan de los candidatos sin nombrar uno: "abre el otro" no es una orden nueva.
+_REFERENCES = frozenset({"otro", "otra", "este", "esta", "ese", "esa", "aquel", "aquella"})
+_LAST_WORDS = ("ultimo", "ultima")
 
 
 def normalize_answer(text: Optional[str]) -> str:
@@ -56,12 +86,25 @@ def normalize_answer(text: Optional[str]) -> str:
     return " ".join(value.split())
 
 
+def is_affirmative(text: Optional[str]) -> bool:
+    """La respuesta acepta (si, vale, hazlo...) por palabras completas: "sigue" no es "si"."""
+    tokens = set(normalize_answer(text).split())
+    return bool(tokens & set(CONFIRMATION_WORDS)) and not tokens & set(REJECTION_WORDS)
+
+
 def _name_of(candidate: Any) -> str:
+    if isinstance(candidate, dict):
+        return str(candidate.get("name") or "").strip()
     for attr in ("name", "display_name", "app_name"):
         value = getattr(candidate, attr, None)
         if isinstance(value, str) and value.strip():
             return value.strip()
     return str(candidate).strip()
+
+
+def _question_for(names: Sequence[str]) -> str:
+    listed = " o ".join(names) if len(names) <= 2 else ", ".join(names[:-1]) + " o " + names[-1]
+    return "Te refieres a %s?" % listed
 
 
 @dataclass
@@ -110,11 +153,16 @@ class ClarificationRequest:
 
 @dataclass
 class AnswerInterpretation:
-    """``kind``: accept | reject | cancel | choice | silence | ambiguous | new_request."""
+    """``kind``: accept | reject | cancel | choice | correction | silence | ambiguous | new_request.
+
+    ``correction``: lo dicho tras el rechazo de una confirmacion ("no, Spotify") o
+    la orden que se da al rechazar la pregunta ("no, abre Chrome").
+    """
 
     kind: str
     choice: Optional[str] = None
     normalized: str = ""
+    correction: str = ""
 
 
 @dataclass
@@ -122,10 +170,11 @@ class ClarificationOutcome:
     """
     Resultado de ``ClarificationChannel.respond``.
 
-    ``status``: resolved (aclaracion elegida o confirmacion aceptada), rejected,
+    ``status``: resolved (aclaracion elegida o confirmacion aceptada), corrected
+    (confirmacion rechazada con otra propuesta: "no, Spotify"), rejected,
     cancelled, reask, exhausted, expired, replaced_by_new_request, no_pending.
-    ``resume`` solo viene con ``resolved``; el canal ya no guarda la solicitud,
-    por lo que no se puede resolver dos veces (4.5.7.6).
+    ``resume`` solo viene con ``resolved`` y ``corrected``; el canal ya no guarda
+    la solicitud, por lo que no se puede resolver dos veces (4.5.7.6).
     """
 
     status: str
@@ -133,6 +182,7 @@ class ClarificationOutcome:
     choice: Optional[str] = None
     question: Optional[str] = None
     resume: Optional[Dict[str, Any]] = None
+    correction: Optional[str] = None
 
     @property
     def should_resume(self) -> bool:
@@ -161,14 +211,99 @@ def clarification_from_resolution(
     names = names[: max(1, int(max_candidates))]
     if not names:
         return None
-    text = question or "Te refieres a %s?" % (" o ".join(names) if len(names) <= 2 else ", ".join(names[:-1]) + " o " + names[-1])
     return ClarificationRequest(
         kind="clarification",
         reason=str(getattr(resolution, "ambiguity_reason", None) or "resolucion ambigua"),
-        question=text,
+        question=question or _question_for(names),
         candidates=names,
         resume=dict(resume or {}),
     )
+
+
+def clarification_from_action_error(
+    action_name: str,
+    parameters: Optional[Dict[str, Any]],
+    choice_parameter: Optional[str],
+    error: Any,
+    max_candidates: int = len(set(ORDINALS.values())),
+) -> Optional[ClarificationRequest]:
+    """
+    Aclaracion desde el error estructurado de una accion (``OperationError`` con
+    ``needs_clarification`` y ``candidates``): al responder se repite la accion
+    con el candidato elegido en ``choice_parameter``. None si no hay entre que elegir.
+    """
+    if error is None or not getattr(error, "needs_clarification", False) or not choice_parameter:
+        return None
+    names = list(dict.fromkeys(str(c).strip() for c in (getattr(error, "candidates", None) or []) if str(c).strip()))
+    names = names[: max(1, int(max_candidates))]
+    if len(names) < 2:
+        return None
+    return ClarificationRequest(
+        kind="clarification",
+        reason=str(getattr(error, "code", None) or "varios candidatos"),
+        question=_question_for(names),
+        candidates=names,
+        resume={"action": action_name, "parameters": dict(parameters or {}), "choice_parameter": choice_parameter},
+    )
+
+
+def clarification_from_action_result(
+    action_name: str, parameters: Optional[Dict[str, Any]], result: Any
+) -> Optional[ClarificationRequest]:
+    """
+    Solicitud que deja pendiente una accion que pregunta en su resultado
+    (``activar_elemento_aplicacion``): con ``candidates`` se repite con
+    ``choice`` = numero del elegido; con ``needs_text_permission`` se repite con
+    ``allow_text=True`` si el usuario acepta; con ``needs_calibration`` se
+    ofrece calibrar a fondo la aplicacion. None si el resultado no pregunta.
+    """
+    if isinstance(result, dict) and result.get("needs_calibration"):
+        application = str((parameters or {}).get("app_name") or "").strip()
+        if application:
+            return ClarificationRequest(
+                kind="confirmation", reason="calibrar a fondo la aplicacion",
+                question="Para eso antes tengo que calibrar a fondo %s. \u00bfLa calibro ahora?" % application,
+                resume={"action": "calibrar_aplicacion_profunda", "parameters": {"app_name": application}},
+            )
+    if not isinstance(result, dict) or not result.get("question"):
+        return None
+    question = str(result["question"])
+    names = [name for name in (_name_of(c) for c in result.get("candidates") or []) if name]
+    if len(names) >= 2:
+        # Los repetidos llevan su numero ("Lucia 1", "Lucia 2"): es lo que
+        # distingue la respuesta, igual que en la pregunta.
+        labels = ["%s %d" % (name, index) if names.count(name) > 1 else name for index, name in enumerate(names, 1)]
+        return ClarificationRequest(
+            kind="clarification", reason=str(result.get("reason") or "varios candidatos"),
+            question=question, candidates=labels,
+            resume={"action": action_name, "parameters": dict(parameters or {}),
+                    "choice_parameter": "choice", "choice_index": True},
+        )
+    if result.get("needs_text_permission"):
+        return ClarificationRequest(
+            kind="confirmation", reason="escribir en el buscador de la aplicacion", question=question,
+            resume={"action": action_name, "parameters": dict(parameters or {}, allow_text=True)},
+        )
+    return None
+
+
+def ask_after_action(
+    action_name: str,
+    parameters: Optional[Dict[str, Any]],
+    result: Any = None,
+    error: Any = None,
+    choice_parameter: Optional[str] = None,
+) -> Optional[str]:
+    """Deja pendiente en el canal lo que pregunte el resultado o el error de una
+    accion y devuelve la pregunta; None si no pregunta nada."""
+    if error is not None:
+        request = clarification_from_action_error(action_name, parameters, choice_parameter, error)
+    else:
+        request = clarification_from_action_result(action_name, parameters, result)
+    if request is None:
+        return None
+    get_clarification_channel().ask(request)
+    return request.question
 
 
 def confirmation_reason(action_info: Any = None, preflight: Any = None) -> Optional[str]:
@@ -205,6 +340,59 @@ def confirmation_for_action(
     )
 
 
+def _new_order(text: Optional[str]) -> str:
+    """La orden que se da en vez de contestar, sin el rechazo de delante; "" si no hay ninguna."""
+    words = str(text or "").split()
+    while words and normalize_answer(words[0]) in _BEFORE_AN_ORDER:
+        words.pop(0)
+    # Un verbo solo ("cierra") no es una orden entera: puede ser un si.
+    return " ".join(words) if len(words) > 1 and normalize_answer(words[0]) in ORDER_VERBS else ""
+
+
+def _refers_to(candidates: Sequence[str], order: str) -> bool:
+    """La orden habla de los candidatos de la pregunta sin elegir uno: "abre el otro", "abre el 2022"."""
+    said = set(normalize_answer(order).split()[1:])
+    names = {word for name in candidates for word in normalize_answer(name).split() if len(word) > 3 or word.isdigit()}
+    return bool(said & (_REFERENCES | names))
+
+
+def _candidate_mentions(candidates: Sequence[str], normalized: str) -> List[Tuple[str, str]]:
+    """Candidatos que nombra la respuesta, cada uno con el texto que lo nombra.
+
+    "visual studio code" contiene "visual studio": gana el nombre mas largo. Los
+    ordinales ("la segunda", "2") solo cuentan si no se dijo ningun nombre, para
+    que "TeamSpeak 3" no elija ademas el tercer candidato.
+    """
+    padded = " %s " % normalized
+    named = [(name, normalize_answer(name)) for name in candidates]
+    named = [(name, norm) for name, norm in named if norm and " %s " % norm in padded]
+    named = [
+        (name, norm) for name, norm in named
+        if not any(other != norm and " %s " % norm in " %s " % other for _, other in named)
+    ]
+    if named:
+        return named
+    by_ordinal: Dict[str, str] = {}
+    for token in normalized.split():
+        index = len(candidates) - 1 if token in _LAST_WORDS else ORDINALS.get(token)
+        if index is not None and index < len(candidates):
+            by_ordinal.setdefault(candidates[index], token)
+    return list(by_ordinal.items())
+
+
+def _chosen(normalized: str, mention: str) -> bool:
+    """El unico candidato nombrado se elige, salvo que se rechace: "Spotify no", "no quiero Spotify".
+
+    "No, Spotify" y "no, mejor la segunda" lo proponen; un "no" que forma parte
+    del propio nombre no es un rechazo.
+    """
+    before, _, after = (" %s " % normalized).partition(" %s " % mention)
+    words = before.split()
+    rejections = [index for index, word in enumerate(words) if word in REJECTION_WORDS]
+    between = words[rejections[-1] + 1:] if rejections else []
+    return set(between) <= _BEFORE_A_NAME and not set(after.split()) & set(REJECTION_WORDS)
+
+
 def interpret_answer(request: ClarificationRequest, text: Optional[str]) -> AnswerInterpretation:
     """Interpreta la respuesta del usuario (4.5.7.5) sin conjeturas."""
     normalized = normalize_answer(text)
@@ -216,41 +404,36 @@ def interpret_answer(request: ClarificationRequest, text: Optional[str]) -> Answ
         return AnswerInterpretation("cancel", normalized=normalized)
     confirm = bool(token_set & set(CONFIRMATION_WORDS))
     reject = bool(token_set & set(REJECTION_WORDS))
+    order = "" if confirm else _new_order(text)
+    if order and _refers_to(request.candidates, order):
+        order = ""
 
     if request.kind == "clarification":
-        padded = f" {normalized} "
-        matches = [
-            name for name in request.candidates
-            if normalize_answer(name) and f" {normalize_answer(name)} " in padded
-        ]
-        # "visual studio code" contiene "visual studio": gana el nombre mas largo.
-        matches = [
-            name for name in matches
-            if not any(
-                other != name and f" {normalize_answer(name)} " in f" {normalize_answer(other)} "
-                for other in matches
-            )
-        ]
-        ordinal = [ORDINALS[t] for t in tokens if t in ORDINALS and ORDINALS[t] < len(request.candidates)]
-        for index in ordinal:
-            if request.candidates[index] not in matches:
-                matches.append(request.candidates[index])
-        if len(matches) == 1 and not reject:
-            return AnswerInterpretation("choice", choice=matches[0], normalized=normalized)
-        if len(matches) > 1:
+        if token_set & set(NONE_WORDS):
+            return AnswerInterpretation("reject", normalized=normalized)
+        mentions = _candidate_mentions(request.candidates, normalized)
+        if len(mentions) == 1 and _chosen(normalized, mentions[0][1]):
+            return AnswerInterpretation("choice", choice=mentions[0][0], normalized=normalized)
+        if len(mentions) > 1:
             return AnswerInterpretation("ambiguous", normalized=normalized)
         if confirm and not reject and len(request.candidates) == 1:
             return AnswerInterpretation("choice", choice=request.candidates[0], normalized=normalized)
-        if reject and not confirm and not matches:
+        if reject and not confirm and not mentions and not order:
             return AnswerInterpretation("reject", normalized=normalized)
     else:
         if confirm and not reject:
             return AnswerInterpretation("accept", normalized=normalized)
-        if reject and not confirm:
-            return AnswerInterpretation("reject", normalized=normalized)
+        if reject and not confirm and not order:
+            # "no, Spotify": lo que sigue al rechazo es la propuesta del usuario.
+            rest = " ".join(t for t in tokens if t not in REJECTION_WORDS)
+            return AnswerInterpretation("correction" if rest else "reject", normalized=normalized, correction=rest)
         if confirm and reject:
             return AnswerInterpretation("ambiguous", normalized=normalized)
 
+    if order:
+        # ``correction`` solo si delante de la orden habia algo que quitar ("no", "mejor").
+        return AnswerInterpretation(
+            "new_request", normalized=normalized, correction=order if order != str(text).strip() else "")
     if len(tokens) >= NEW_REQUEST_MIN_WORDS and not confirm and not reject:
         return AnswerInterpretation("new_request", normalized=normalized)
     return AnswerInterpretation("ambiguous", normalized=normalized)
@@ -273,6 +456,19 @@ class ClarificationChannel:
         self._clock = clock
         self._pending: Optional[ClarificationRequest] = None
         self._lock = threading.RLock()
+        # Confirmaciones aceptadas y aun sin usar: clave -> instante en que caducan.
+        self._approved: Dict[str, float] = {}
+
+    def consume_confirmation(self, key: str) -> bool:
+        """True, una sola vez, si el usuario acaba de aceptar la confirmacion ``key``.
+
+        La clave la pone quien pregunta en ``resume["confirmation_key"]``. Al
+        aceptar queda anotada el tiempo que dura una pregunta; se gasta al
+        consultarla, asi que repetir la accion vuelve a preguntar.
+        """
+        with self._lock:
+            expires = self._approved.pop(str(key), None)
+            return expires is not None and self._clock() < expires
 
     def _persist(self, request: Optional[ClarificationRequest]) -> None:
         """Refleja la solicitud pendiente en la memoria de conversacion existente."""
@@ -301,6 +497,12 @@ class ClarificationChannel:
             self._persist(request)
             return previous
 
+    def restart_clock(self) -> None:
+        """El plazo de la pregunta pendiente empieza ahora: decir una larga gastaba el tiempo de contestarla."""
+        with self._lock:
+            if self._pending is not None:
+                self._pending.created_at = self._clock()
+
     def get_pending(self) -> Optional[ClarificationRequest]:
         with self._lock:
             if self._pending is not None and self._pending.is_expired(self._clock()):
@@ -312,6 +514,16 @@ class ClarificationChannel:
     @property
     def has_pending(self) -> bool:
         return self.get_pending() is not None
+
+    def take_new_order(self, text: Optional[str]) -> Optional[str]:
+        """Si en vez de contestar se da otra orden, descarta la pregunta y devuelve la orden; si no, None."""
+        with self._lock:
+            request = self.get_pending()
+            answer = interpret_answer(request, text) if request is not None else None
+            if answer is None or answer.kind != "new_request":
+                return None
+            self.cancel_pending("reemplazada por una peticion nueva")
+            return answer.correction or str(text).strip()
 
     def cancel_pending(self, reason: str = "cancelada") -> Optional[ClarificationRequest]:
         with self._lock:
@@ -338,18 +550,27 @@ class ClarificationChannel:
             if answer.kind in ("choice", "accept"):
                 self._pending = None
                 self._persist(None)
+                key = request.resume.get("confirmation_key")
+                if request.kind == "confirmation" and key:
+                    self._approved[str(key)] = self._clock() + max(0.0, float(request.ttl_seconds))
                 return ClarificationOutcome(
                     "resolved", request=request, choice=answer.choice, resume=dict(request.resume)
                 )
             if answer.kind == "reject":
                 self.cancel_pending("rechazada")
                 return ClarificationOutcome("rejected", request=request)
+            if answer.kind == "correction":
+                self.cancel_pending("corregida por el usuario")
+                return ClarificationOutcome(
+                    "corrected", request=request, correction=answer.correction, resume=dict(request.resume)
+                )
             if answer.kind == "cancel":
                 self.cancel_pending("cancelada por el usuario")
                 return ClarificationOutcome("cancelled", request=request)
             if answer.kind == "new_request":
                 self.cancel_pending("reemplazada por una peticion nueva")
-                return ClarificationOutcome("replaced_by_new_request", request=request)
+                return ClarificationOutcome(
+                    "replaced_by_new_request", request=request, correction=answer.correction or None)
             request.attempts += 1
             if request.attempts >= request.max_attempts:
                 self.cancel_pending("sin respuesta valida tras %s intentos" % request.attempts)
@@ -373,11 +594,16 @@ def get_clarification_channel() -> ClarificationChannel:
 __all__ = [
     "CONFIRMATION_WORDS",
     "CONFIRMATION_TAGS",
+    "OUTCOME_MESSAGES",
     "AnswerInterpretation",
     "ClarificationChannel",
     "ClarificationOutcome",
     "ClarificationRequest",
+    "ask_after_action",
+    "clarification_from_action_error",
+    "clarification_from_action_result",
     "clarification_from_resolution",
+    "is_affirmative",
     "confirmation_for_action",
     "confirmation_reason",
     "get_clarification_channel",

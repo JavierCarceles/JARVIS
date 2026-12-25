@@ -128,8 +128,22 @@ class TestEjecutable:
         monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
         assert find_ollama_executable() == str(ejecutable)
 
+    def test_en_macos_vale_el_que_trae_la_aplicacion_aunque_no_este_en_el_path(self, monkeypatch, tmp_path):
+        dentro = tmp_path / "Ollama.app" / "ollama"
+        dentro.parent.mkdir()
+        dentro.write_bytes(b"")
+        monkeypatch.setattr(ollama_server.shutil, "which", lambda nombre: None)
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+        monkeypatch.setattr(ollama_server, "_MACOS_LOCATIONS", (str(tmp_path / "no_esta"), str(dentro)))
+
+        monkeypatch.setattr(ollama_server.sys, "platform", "darwin")
+        assert find_ollama_executable() == str(dentro)
+        monkeypatch.setattr(ollama_server.sys, "platform", "win32")
+        assert find_ollama_executable() is None
+
     def test_sin_ejecutable(self, monkeypatch, tmp_path):
         monkeypatch.setattr(ollama_server.shutil, "which", lambda nombre: None)
+        monkeypatch.setattr(ollama_server, "_MACOS_LOCATIONS", ())
         monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
         assert find_ollama_executable() is None
 

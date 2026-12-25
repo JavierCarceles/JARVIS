@@ -9,30 +9,57 @@ Implementa:
 - Integracion con HTN y Goals
 """
 
+import dataclasses
 import re
 import difflib
-from typing import List, Dict, Any, Optional, Tuple, Union
+from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs
-import json
 
 from src.core.log import get_logger
-from src.memory.storage import MemoryManager, Entity, MemoryType, UserPreference, EntityAttribute
-from src.hands.planner.node import NodeType
+from src.memory.storage import (
+    DEFAULT_USER_ID,
+    Entity,
+    EntityAttribute,
+    MemoryManager,
+    UserPreference,
+    get_memory_manager,
+)
 
 logger = get_logger(__name__)
+
+# Metodos de resolucion que no dan una entidad conocida del catalogo.
+UNRESOLVED_METHODS = frozenset({"temporary_creation", "url_parsing"})
+# Un nombre o alias mas corto no cuenta como mencion dentro de una frase.
+MIN_MENTION_CHARS = 3
+# Una preferencia aprendida solo desempata con esta confianza y estos usos.
+PREFERENCE_MIN_CONFIDENCE = 0.7
+PREFERENCE_MIN_USES = 3
+# Si las dos mejores candidatas difieren menos que esto, no se elige ninguna.
+AMBIGUITY_GAP = 0.05
 
 
 @dataclass
 class EntityResolutionResult:
-    """Resultado de la resolucion de entidad."""
+    """Resultado de la resolucion de entidad.
+
+    Con ``is_ambiguous`` hay varias candidatas igual de probables: ``entity`` es
+    solo la primera, ``alternatives`` el resto, y quien consume debe preguntar
+    en vez de actuar. ``is_resolved`` dice si hay una entidad conocida y unica.
+    """
     entity: Entity
     confidence: float
     resolution_method: str
     alternatives: List[Entity]
     context_used: Dict[str, Any]
     timestamp: str
+    is_ambiguous: bool = False
+    ambiguity_reason: Optional[str] = None
+
+    @property
+    def is_resolved(self) -> bool:
+        return not self.is_ambiguous and self.resolution_method not in UNRESOLVED_METHODS
 
 
 @dataclass
@@ -49,10 +76,12 @@ class EntityResolver:
     """Sistema avanzado de resolucion de entidades."""
     
     def __init__(self, memory_manager: Optional[MemoryManager] = None, app_manager: Optional[Any] = None):
-        self.memory_manager = memory_manager or MemoryManager()
+        # Por defecto, la memoria compartida: otra instancia tendria su propia
+        # cache y leeria datos atrasados.
+        self.memory_manager = memory_manager or get_memory_manager()
         self.resolution_threshold = 0.7
         self.max_alternatives = 3
-        self.default_user_id = "default_user"
+        self.default_user_id = DEFAULT_USER_ID
         # Gestor del catalogo global de aplicaciones (ApplicationManager /
         # entities.json): se consulta primero para identidad, nombres y aliases
         # de aplicaciones (unidad 3.8.5.1.4.11.7). Se resuelve perezosamente
@@ -94,55 +123,55 @@ class EntityResolver:
             EntityResolutionResult con la entidad resuelta y alternativas
         """
         
-        # Normalizar la referencia
         normalized_ref = self._normalize_reference(entity_reference)
+        ctx = context or ResolutionContext([], None, [], {}, {})
+        if not normalized_ref:
+            # Sin texto no hay nada que buscar (una cadena vacia casaba con todo).
+            return self._create_temporary_entity(normalized_ref, entity_type)
 
         # 0. Catalogo global primero: identidad, nombres y aliases de la
-        #    entidad global (ApplicationManager / entities.json)
-        #    (unidad 3.8.5.1.4.11.7). Para referencias de aplicacion (o sin
-        #    tipo declarado) se consulta el catalogo global antes de la
-        #    memoria de dominio; si no hay aplicacion registrada, se sigue
-        #    con la busqueda habitual en entidades.
-        if entity_type is None or str(entity_type or "").strip().lower() == "application":
-            if self.app_manager is None and not self._app_manager_resuelto:
-                from src.hands.apps.applications_core import get_application_manager
+        #    aplicacion (ApplicationManager / entities.json, 3.8.5.1.4.11.7).
+        from_catalog = self._resolve_in_catalog(normalized_ref, entity_type, ctx)
+        if from_catalog is not None:
+            return from_catalog
 
-                self.app_manager = get_application_manager()
-                self._app_manager_resuelto = True
-            app = self.app_manager.get_application(normalized_ref)
-            if app is not None:
-                entidad = self._entidad_desde_conocimiento_aplicacion(app)
-                ctx = context or ResolutionContext([], None, [], {}, {})
-                return EntityResolutionResult(
-                    entity=entidad,
-                    confidence=1.0,
-                    resolution_method="catalogo_global_aplicacion",
-                    alternatives=[],
-                    context_used=ctx.__dict__,
-                    timestamp=datetime.now().isoformat(),
-                )
+        # 1-4. Memoria de dominio: nombre/alias/etiqueta exactos, mencion dentro
+        #      de la frase, parecido y propiedades. Gana el primer paso que da algo.
+        for method, finder in (
+            ("exact_match", self._find_exact_matches),
+            ("mention_match", self._find_mention_matches),
+            ("fuzzy_match", self._find_fuzzy_matches),
+            ("property_match", self._find_by_properties),
+        ):
+            matches = finder(normalized_ref, entity_type)
+            if matches:
+                return self._select_best_match(matches, normalized_ref, ctx, method)
 
-        # 1. Busqueda exacta
-        exact_matches = self._find_exact_matches(normalized_ref, entity_type)
-        
-        if exact_matches:
-            return self._select_best_match(exact_matches, normalized_ref, context or ResolutionContext([], None, [], {}, {}))
-        
-        # 2. Busqueda por similitud
-        fuzzy_matches = self._find_fuzzy_matches(normalized_ref, entity_type)
-        
-        if fuzzy_matches:
-            return self._select_best_match(fuzzy_matches, normalized_ref, context or ResolutionContext([], None, [], {}, {}))
-        
-        # 3. Busqueda por propiedades
-        property_matches = self._find_by_properties(normalized_ref, entity_type)
-        
-        if property_matches:
-            return self._select_best_match(property_matches, normalized_ref, context or ResolutionContext([], None, [], {}, {}))
-        
-        # 4. Si no hay matches, crear entidad temporal
         return self._create_temporary_entity(normalized_ref, entity_type)
-    
+
+    def _resolve_in_catalog(
+        self, reference: str, entity_type: Optional[str], context: "ResolutionContext"
+    ) -> Optional[EntityResolutionResult]:
+        """Aplicacion del catalogo global con ese nombre o alias, o ``None``."""
+        if entity_type is not None and str(entity_type or "").strip().lower() != "application":
+            return None
+        if self.app_manager is None and not self._app_manager_resuelto:
+            from src.hands.apps.applications_core import get_application_manager
+
+            self.app_manager = get_application_manager()
+            self._app_manager_resuelto = True
+        app = self.app_manager.get_application(reference)
+        if app is None:
+            return None
+        return EntityResolutionResult(
+            entity=self._entidad_desde_conocimiento_aplicacion(app),
+            confidence=1.0,
+            resolution_method="catalogo_global_aplicacion",
+            alternatives=[],
+            context_used=dataclasses.asdict(context),
+            timestamp=datetime.now().isoformat(),
+        )
+
     def resolve_entities_batch(self, 
                               entity_references: List[str],
                               context: Optional[ResolutionContext] = None) -> List[EntityResolutionResult]:
@@ -150,15 +179,15 @@ class EntityResolver:
         Resuelve multiples entidades en lote.
         """
         results = []
-        context = context or ResolutionContext([], None, [], {}, {})
-        
-        # Actualizar entidades recientes en el contexto
-        context.recent_entities = []
+        # Contexto propio: las entidades del lote no se mezclan con el del llamador.
+        context = dataclasses.replace(
+            context or ResolutionContext([], None, [], {}, {}), recent_entities=[])
         
         for ref in entity_references:
             result = self.resolve_entity(ref, context)
             results.append(result)
-            context.recent_entities.append(result.entity.id)
+            if result.is_resolved:
+                context.recent_entities.append(result.entity.id)
         
         return results
     
@@ -179,60 +208,65 @@ class EntityResolver:
         return normalized
     
     def _find_exact_matches(self, reference: str, entity_type: Optional[str]) -> List[Entity]:
-        """Busca coincidencias exactas."""
-        matches = []
-        
-        # Buscar por nombre exacto
-        try:
-            logger.debug(f"Buscando coincidencias exactas para: {reference}")
-            logger.debug("Buscando entidades por nombre exacto")
-            entities = self.memory_manager.find_entities(reference, entity_type)
-            logger.debug(f"Encontradas {len(entities)} entidades por nombre exacto")
-            matches.extend(entities)
-        except Exception as e:
-            logger.debug("EntityResolver._find_exact_matches: %s", e)
-            import traceback
-            traceback.print_exc()
-        
-        # Buscar por aliases
-        if not matches:
-            all_entities = self.memory_manager.find_entities(reference) if not entity_type else self.memory_manager.get_entities_by_type(entity_type)
-            for entity in all_entities:
-                if reference in [alias.lower() for alias in entity.aliases]:
-                    matches.append(entity)
-        
-        # Buscar por tags
-        if not matches:
-            all_entities = self.memory_manager.find_entities(reference) if not entity_type else self.memory_manager.get_entities_by_type(entity_type)
-            for entity in all_entities:
-                if reference in [tag.lower() for tag in entity.tags]:
-                    matches.append(entity)
-        
-        return matches
-    
+        """Entidades cuyo nombre es la referencia; si no hay, por alias; si no, por etiqueta.
+
+        ``find_entities`` busca por subcadena (tambien en las propiedades): aqui
+        solo vale la igualdad, para que "twitch" sea la aplicacion Twitch y no
+        cualquier entidad con twitch.tv en su URL.
+        """
+        candidates = self.memory_manager.find_entities(reference, entity_type)
+        # Un registro con nombre, aliases o etiquetas nulos no casa ni rompe.
+        for values_of in (lambda e: [e.name or ""], lambda e: e.aliases or [], lambda e: e.tags or []):
+            found = [
+                entity for entity in candidates
+                if reference in {self._normalize_reference(str(value)) for value in values_of(entity)}
+            ]
+            if found:
+                return found
+        return []
+
+    def _find_mention_matches(self, reference: str, entity_type: Optional[str]) -> List[Entity]:
+        """Entidades cuyo nombre o alias aparece en la frase como palabras completas.
+
+        "cierra chrome" nombra a Chrome aunque la frase entera no se parezca a su
+        nombre. Una mencion contenida en otra mas larga no cuenta ("visual studio"
+        dentro de "visual studio code"). Si la frase nombra cosas distintas no se
+        decide aqui; si varias entidades comparten la misma mencion se devuelven
+        todas, para que se pregunte.
+        """
+        padded = " %s " % reference
+        entities = (
+            self.memory_manager.get_entities_by_type(entity_type) if entity_type
+            else self.memory_manager.find_entities()
+        )
+        mentioned: List[Any] = []
+        for entity in entities:
+            forms = {
+                self._normalize_reference(str(value)) for value in [entity.name or "", *(entity.aliases or [])]
+            }
+            said = [form for form in forms if len(form) >= MIN_MENTION_CHARS and " %s " % form in padded]
+            if said:
+                mentioned.append((entity, max(said, key=len)))
+        texts = {said for _, said in mentioned}
+        outer = {text for text in texts if not any(text != other and " %s " % text in " %s " % other for other in texts)}
+        if len(outer) != 1:
+            return []
+        found = [entity for entity, said in mentioned if said in outer]
+        for entity in found:
+            entity.confidence = 0.9
+        return found
+
     def _find_fuzzy_matches(self, reference: str, entity_type: Optional[str]) -> List[Entity]:
         """Busca coincidencias difusas."""
         matches = []
         all_entities = self.memory_manager.find_entities() if not entity_type else self.memory_manager.get_entities_by_type(entity_type)
         
         for entity in all_entities:
-            # Calcular similitud del nombre
-            name_similarity = difflib.SequenceMatcher(None, reference, entity.name.lower()).ratio()
-            
-            # Calcular similitud de aliases
-            max_alias_similarity = 0
-            for alias in entity.aliases:
-                alias_similarity = difflib.SequenceMatcher(None, reference, alias.lower()).ratio()
-                max_alias_similarity = max(max_alias_similarity, alias_similarity)
-            
-            # Calcular similitud de tags
-            max_tag_similarity = 0
-            for tag in entity.tags:
-                tag_similarity = difflib.SequenceMatcher(None, reference, tag.lower()).ratio()
-                max_tag_similarity = max(max_tag_similarity, tag_similarity)
-            
-            # Tomar la mejor similitud
-            best_similarity = max(name_similarity, max_alias_similarity, max_tag_similarity)
+            # Mejor parecido con el nombre, un alias o una etiqueta (los nulos no cuentan).
+            texts = [entity.name or "", *(entity.aliases or []), *(entity.tags or [])]
+            best_similarity = max(
+                difflib.SequenceMatcher(None, reference, str(text).lower()).ratio() for text in texts
+            )
             
             if best_similarity >= self.resolution_threshold:
                 entity.confidence = best_similarity
@@ -256,11 +290,11 @@ class EntityResolver:
             prop_matches = self.memory_manager.find_entities_by_property(prop, reference)
             matches.extend(prop_matches)
         
-        # Eliminar duplicados
+        # Eliminar duplicados y lo que no es del tipo pedido
         unique_matches = []
         seen_ids = set()
         for entity in matches:
-            if entity.id not in seen_ids:
+            if entity.id not in seen_ids and (not entity_type or entity.type == entity_type):
                 unique_matches.append(entity)
                 seen_ids.add(entity.id)
         
@@ -269,104 +303,91 @@ class EntityResolver:
     def _select_best_match(self, 
                           matches: List[Entity], 
                           reference: str, 
-                          context: ResolutionContext) -> EntityResolutionResult:
-        """Selecciona la mejor coincidencia basada en contexto."""
+                          context: ResolutionContext,
+                          method: str = "exact_match") -> EntityResolutionResult:
+        """Una coincidencia se usa; con varias decide el contexto y, si no basta, es ambigua."""
+        matches = self._one_per_application(matches)
         if not matches:
             return self._create_temporary_entity(reference, None)
-        
-        # Si solo hay una coincidencia, usarla
+        # Copia: el contexto del llamador puede cambiar despues (resolucion en lote).
+        context_used = dataclasses.asdict(context)
+        now = datetime.now().isoformat()
+
         if len(matches) == 1:
+            confidence = 1.0 if method == "exact_match" else float(matches[0].confidence)
+            return EntityResolutionResult(matches[0], confidence, method, [], context_used, now)
+
+        chosen = self._disambiguate_with_context(matches, context) or self._clear_winner(matches)
+        if chosen is None:
             return EntityResolutionResult(
                 entity=matches[0],
-                confidence=1.0,
-                resolution_method="exact_match",
-                alternatives=[],
-                context_used=context.__dict__,
-                timestamp=datetime.now().isoformat()
+                confidence=float(matches[0].confidence),
+                resolution_method="ambiguous",
+                alternatives=matches[1:self.max_alternatives],
+                context_used=context_used,
+                timestamp=now,
+                is_ambiguous=True,
+                ambiguity_reason="%d entidades coinciden con '%s' y nada las distingue" % (len(matches), reference),
             )
-        
-        # Si hay multiples coincidencias, usar contexto para desambiguar
-        best_entity = self._disambiguate_with_context(matches, reference, context)
-        
-        # Obtener alternativas
-        alternatives = [m for m in matches if m.id != best_entity.id][:self.max_alternatives-1]
-        
+        alternatives = [m for m in matches if m.id != chosen.id][:self.max_alternatives-1]
         return EntityResolutionResult(
-            entity=best_entity,
-            confidence=best_entity.confidence,
-            resolution_method="context_disambiguation",
-            alternatives=alternatives,
-            context_used=context.__dict__,
-            timestamp=datetime.now().isoformat()
-        )
-    
-    def _disambiguate_with_context(self, 
-                                 matches: List[Entity], 
-                                 reference: str, 
-                                 context: ResolutionContext) -> Entity:
-        """Usa contexto para desambiguar entre multiples entidades."""
-        
-        # 1. Verificar preferencias aprendidas del usuario
-        user_preferences = self.memory_manager.get_user_preferences("default", "entity_preferred")
-        preferred_entities = [pref.preference_value for pref in user_preferences 
-                            if pref.confidence > 0.7]
-        
-        if preferred_entities:
-            for entity in matches:
-                if entity.id in preferred_entities:
-                    # Aprender de esta seleccion exitosa
-                    self.memory_manager.learn_user_preference(self.default_user_id, entity.id, "resolution", True)
-                    return entity
-        
-        # 2. Verificar preferencias del usuario en contexto actual
-        if context.user_preferences:
-            for entity in matches:
-                if entity.id in context.user_preferences.get('preferred_entities', []):
-                    return entity
-        
-        # 3. Verificar entidades recientes
-        if context.recent_entities:
-            for entity in matches:
-                if entity.id in context.recent_entities:
-                    # Aprender de la seleccion reciente
-                    self.memory_manager.learn_user_preference(self.default_user_id, entity.id, "recent_usage", True)
-                    return entity
-        
-        # 4. Verificar historial conversacional
-        if context.conversation_history:
-            # Buscar menciones recientes en el historial
-            recent_mentions = {}
-            for entry in context.conversation_history[-5:]:  # Ultimas 5 entradas
-                if 'entities' in entry:
-                    for entity_id in entry['entities']:
-                        if entity_id in [m.id for m in matches]:
-                            recent_mentions[entity_id] = recent_mentions.get(entity_id, 0) + 1
-            
-            if recent_mentions:
-                # Seleccionar la mas mencionada
-                most_mentioned = max(recent_mentions.items(), key=lambda x: x[1])
-                for entity in matches:
-                    if entity.id == most_mentioned[0]:
-                        # Aprender de la mencion frecuente
-                        self.memory_manager.learn_user_preference(self.default_user_id, entity.id, "frequent_mention", True)
-                        return entity
-        
-        # 5. Verificar atributos extendidos de preferencia
+            chosen, float(chosen.confidence), "context_disambiguation", alternatives, context_used, now)
+
+    @staticmethod
+    def _one_per_application(matches: List[Entity]) -> List[Entity]:
+        """Dos registros de la misma aplicacion cuentan como uno (queda el primero).
+
+        El catalogo puede tener "Chrome" (aplicacion base) y "Google Chrome"
+        (descubierta): para el gestor de aplicaciones son la misma clave, y
+        tratarlas como dos candidatas convertia "abre chrome" en una ambiguedad.
+        """
+        from src.hands.apps.applications_core import ApplicationManager
+
+        seen = set()
+        unique: List[Entity] = []
         for entity in matches:
-            # Buscar atributos de preferencia para esta entidad
-            preference_attrs = self.memory_manager.get_entity_attributes(entity.id)
-            for attr in preference_attrs:
-                if attr.attribute_name == "user_preference_score":
-                    if float(attr.attribute_value) > 0.8:
-                        return entity
-        
-        # 6. Si no hay contexto, seleccionar por confianza
-        best_match = max(matches, key=lambda x: x.confidence)
-        
-        # Aprender de esta seleccion por confianza
-        self.memory_manager.learn_user_preference(self.default_user_id, best_match.id, "confidence_selection", True)
-        
-        return best_match
+            key = ApplicationManager._normalize_name(entity.name or "") if entity.type == "application" else entity.id
+            if (entity.type, key) not in seen:
+                seen.add((entity.type, key))
+                unique.append(entity)
+        return unique
+
+    @staticmethod
+    def _clear_winner(matches: List[Entity]) -> Optional[Entity]:
+        """La candidata que supera con claridad a la segunda, o ``None`` si hay empate."""
+        ordered = sorted(matches, key=lambda entity: entity.confidence, reverse=True)
+        if float(ordered[0].confidence) - float(ordered[1].confidence) >= AMBIGUITY_GAP:
+            return ordered[0]
+        return None
+
+    def _disambiguate_with_context(self, matches: List[Entity], context: ResolutionContext) -> Optional[Entity]:
+        """Candidata que senala la evidencia disponible, o ``None`` si no hay ninguna.
+
+        Evidencia, en orden: preferencia aprendida de resultados confirmados
+        (``learn_from_resolution``), preferencias del contexto, entidades recientes
+        y menciones en el historial. Resolver no escribe nada: solo se aprende
+        cuando hay un resultado.
+        """
+        by_id = {entity.id: entity for entity in matches}
+        learned = self.memory_manager.get_user_preferences(self.default_user_id, "entity_resolution")
+        preferred = [
+            pref.preference_value for pref in learned
+            if pref.confidence > PREFERENCE_MIN_CONFIDENCE and pref.usage_count >= PREFERENCE_MIN_USES
+        ]
+        preferred += list((context.user_preferences or {}).get("preferred_entities", []))
+        preferred += list(context.recent_entities or [])
+        for entity_id in preferred:
+            if entity_id in by_id:
+                return by_id[entity_id]
+
+        mentions: Dict[str, int] = {}
+        for entry in (context.conversation_history or [])[-5:]:
+            for entity_id in entry.get("entities", []) or []:
+                if entity_id in by_id:
+                    mentions[entity_id] = mentions.get(entity_id, 0) + 1
+        if mentions:
+            return by_id[max(mentions.items(), key=lambda item: item[1])[0]]
+        return None
     
     def _create_temporary_entity(self, reference: str, entity_type: Optional[str]) -> EntityResolutionResult:
         """Crea una entidad temporal para referencias no encontradas."""
@@ -432,8 +453,10 @@ class EntityResolver:
             ],
             "states": [estado.value for estado in (app.states or [])],
         }
+        metadata = app.metadata if isinstance(app.metadata, dict) else {}
         return Entity(
-            id=f"app_{clave}",
+            # La misma identidad que el catalogo (una entidad legacy conserva su id).
+            id=str(metadata.get("entity_id") or f"app_{clave}"),
             type="application",
             name=app.name,
             properties=propiedades,
@@ -504,19 +527,15 @@ class EntityResolver:
             if domain_matches:
                 return self._select_best_match(domain_matches, normalized_url, context or ResolutionContext([], None, [], {}, {}))
         
-        # 4. Buscar por plataforma especifica
-        if url_info.get('platform'):
-            platform_matches = self.memory_manager.find_entities_by_type(url_info['platform'])
-            if platform_matches:
-                return self._select_best_match(platform_matches, normalized_url, context or ResolutionContext([], None, [], {}, {}))
-        
-        # 5. Buscar por nombre de canal/usuario extraido
+        # 4. Canal o usuario de la URL: solo si es el nombre o un alias de una
+        #    entidad. Ser del mismo tipo que la plataforma no identifica a nadie
+        #    (cualquier URL de Twitch resolvia al unico streamer del catalogo).
         if url_info.get('channel_name'):
-            channel_matches = self.memory_manager.find_entities(url_info['channel_name'])
+            channel_matches = self._find_exact_matches(self._normalize_reference(url_info['channel_name']), None)
             if channel_matches:
                 return self._select_best_match(channel_matches, normalized_url, context or ResolutionContext([], None, [], {}, {}))
         
-        # 6. Si no hay coincidencias, crear entidad temporal con informacion de URL
+        # 5. Si no hay coincidencias, crear entidad temporal con informacion de URL
         return self._create_entity_from_url(url_info, normalized_url, context or ResolutionContext([], None, [], {}, {}))
     
     def extract_urls_from_text(self, text: str) -> List[str]:
@@ -571,10 +590,7 @@ class EntityResolver:
         
         # Si no tiene protocolo, anadir https://
         if not url_input.startswith(('http://', 'https://')):
-            if '.' in url_input and not url_input.startswith('www.'):
-                url_input = f"https://{url_input}"
-            else:
-                url_input = f"https://{url_input}"
+            url_input = f"https://{url_input}"
         
         # Eliminar caracteres finales no deseados
         url_input = url_input.rstrip('.,;:!?')
@@ -701,7 +717,7 @@ class EntityResolver:
             confidence=0.6,
             resolution_method="url_parsing",
             alternatives=[],
-            context_used=context.__dict__,
+            context_used=dataclasses.asdict(context),
             timestamp=datetime.now().isoformat()
         )
     
@@ -747,21 +763,14 @@ class EntityResolver:
         """
         Aprende de los resultados de resolucion para mejorar futuras resoluciones.
         """
-        if user_feedback is not None:
-            # Ajustar confianza segun feedback
-            if user_feedback:
-                result.entity.confidence = min(1.0, result.entity.confidence + 0.1)
-                # Aprender preferencia positiva
-                self.memory_manager.learn_user_preference(self.default_user_id, result.entity.id, "user_feedback", True)
-            else:
-                result.entity.confidence = max(0.1, result.entity.confidence - 0.1)
-                # Aprender preferencia negativa
-                self.memory_manager.learn_user_preference(self.default_user_id, result.entity.id, "user_feedback", False)
-            
-            # Guardar entidad actualizada
-            self.memory_manager.save_entity(result.entity)
-            
-            logger.info(f"Actualizada confianza de entidad {result.entity.id} a {result.entity.confidence}")
+        # Solo se aprende de un resultado observado sobre una entidad conocida.
+        # La preferencia va a ``user_preferences.json``: la entidad del catalogo no
+        # se toca (antes se reescribia con propiedades reconstruidas).
+        if user_feedback is None or not result.is_resolved:
+            return
+        self.memory_manager.learn_user_preference(
+            self.default_user_id, result.entity.id, "resolution", bool(user_feedback))
+        logger.info("Preferencia de resolucion de %s: %s", result.entity.id, "acierto" if user_feedback else "fallo")
     
     # Metodos para gestion de preferencias (SUBFASE 5.4)
     
@@ -783,7 +792,7 @@ class EntityResolver:
     def get_user_preferences_for_entity(self, entity_id: str) -> List[UserPreference]:
         """Obtiene todas las preferencias del usuario para una entidad especifica."""
         try:
-            return self.memory_manager.get_user_preferences("default", f"entity_{entity_id}")
+            return self.memory_manager.get_user_preferences(self.default_user_id, f"entity_{entity_id}")
         except Exception as e:
             logger.debug("EntityResolver.get_user_preferences_for_entity: %s", e)
             return []
@@ -791,7 +800,7 @@ class EntityResolver:
     def get_preferred_entities(self, preference_type: str = None) -> List[Entity]:
         """Obtiene entidades preferidas por el usuario."""
         try:
-            preferences = self.memory_manager.get_user_preferences("default", preference_type)
+            preferences = self.memory_manager.get_user_preferences(self.default_user_id, preference_type)
             
             preferred_entities = []
             for pref in preferences:
@@ -867,26 +876,6 @@ class EntityResolver:
                 {"interaction_type": interaction_type, "success": success, **(metadata or {})}
             )
             
-            # Actualizar score de preferencia si la interaccion fue exitosa
-            if success:
-                preference_score_key = "user_preference_score"
-                current_score = 0.5  # Score base
-                
-                current_score_attr = self.memory_manager.get_entity_attribute(entity_id, preference_score_key)
-                if current_score_attr:
-                    current_score = float(current_score_attr.attribute_value)
-                
-                # Incrementar score con factor de atenuacion
-                new_score = min(1.0, current_score + 0.1)
-                self.set_entity_attribute(
-                    entity_id,
-                    preference_score_key,
-                    new_score,
-                    "float",
-                    "preference_learning",
-                    {"based_on": interaction_type}
-                )
-            
             logger.info(f"Interaccion aprendida para entidad {entity_id}: {interaction_type} ({'success' if success else 'failure'}")
             return True
             
@@ -895,5 +884,21 @@ class EntityResolver:
             return False
 
 
-# Instancia global para uso facil
-entity_resolver = EntityResolver()
+_entity_resolver: Optional[EntityResolver] = None
+
+
+def get_entity_resolver() -> EntityResolver:
+    """Resolutor compartido sobre la memoria global actual, creado al primer uso."""
+    global _entity_resolver
+    manager = get_memory_manager()
+    if _entity_resolver is None or _entity_resolver.memory_manager is not manager:
+        _entity_resolver = EntityResolver(manager)
+    return _entity_resolver
+
+
+def __getattr__(name: str) -> Any:
+    # Compatibilidad: ``entity_resolver`` era una instancia creada al importar el
+    # modulo (leia data/memory antes de que nadie pudiera elegir otra memoria).
+    if name == "entity_resolver":
+        return get_entity_resolver()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

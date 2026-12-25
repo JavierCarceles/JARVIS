@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -19,9 +17,25 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from src.core.atomic_write import set_aside_unreadable, write_text_atomic
+from src.core.config import get_project_root
 from src.core.log import get_logger
+from src.hands.planner.node import application_state_key
 
 logger = get_logger(__name__)
+
+# Un coste solo se ajusta con tantas ejecuciones buenas nuevas desde el ultimo ajuste.
+MIN_COST_SAMPLES = 5
+# Lo mas que un coste aprendido se separa del declarado, y el paso minimo que merece la pena.
+MAX_COST_CHANGE = 0.2
+MIN_COST_STEP = 0.01
+MAX_COST_HISTORY = 20
+
+
+def learning_key(action_name: str, application: Any = None) -> str:
+    """Clave de lo aprendido de una accion: separada por aplicacion, que es lo que cambia su duracion."""
+    app_key = application_state_key(application) if application else ""
+    return f"{action_name}|{app_key}" if app_key else str(action_name)
 
 
 class LearningEventType(Enum):
@@ -142,7 +156,14 @@ class LearningStatistics:
 class LearningSystem:
     """Sistema centralizado, acotado y thread-safe de aprendizaje historico."""
 
-    def __init__(self, max_memory_size: int = 10000, learning_rate: float = 0.1):
+    def __init__(self, max_memory_size: int = 10000, learning_rate: float = 0.1,
+                 storage_path: Optional[Path] = None):
+        """``storage_path``: donde se guardan los costes aprendidos entre sesiones (None: solo en memoria)."""
+        self.storage_path = storage_path
+        self._dirty = False
+        self._can_save = True
+        # Duracion media de las ejecuciones buenas por clave: {"count", "mean", "pending"}.
+        self.cost_samples: Dict[str, Dict[str, float]] = {}
         try:
             self.max_memory_size = max(1, int(max_memory_size))
         except (TypeError, ValueError, OverflowError):
@@ -169,6 +190,8 @@ class LearningSystem:
         self.route_learning_enabled = True
         self.statistics = LearningStatistics(learning_rate=self.learning_rate)
 
+        if storage_path is not None:
+            self._load_costs()
         logger.info("[LEARNING] Sistema de aprendizaje inicializado (memoria=%s, tasa=%.3f)", self.max_memory_size, self.learning_rate)
 
     # ------------------------------------------------------------------
@@ -204,7 +227,7 @@ class LearningSystem:
             self._update_statistics(self.action_stats[name], event)
             if event.application:
                 self._update_statistics(self.app_stats[event.application], event)
-            self._learn_action_cost(name, event)
+            self._learn_action_cost(learning_key(name, event.application), event)
             self._discover_patterns(event)
 
     def record_plan_execution(
@@ -373,27 +396,29 @@ class LearningSystem:
         }
 
     def get_cost_adjustments(self) -> Dict[str, float]:
-        """Devuelve deltas respecto al ultimo coste estimado (no costes absolutos).
+        """Diferencia entre el coste aprendido y el declarado, por clave ``accion|aplicacion``.
 
-        Planner suma estos valores al coste base; devolver aqui el coste absoluto
-        aprendido lo sumaria dos veces y distorsionaria la comparacion de rutas.
+        Son diferencias y no costes: el planificador las suma al coste del nodo.
         """
         with self.events_lock:
-            adjustments: Dict[str, float] = {}
-            for action, learned_cost in self.learned_costs.items():
-                history = self.cost_adjustments.get(action, [])
-                if history:
-                    last = history[-1]
-                    baseline = self._safe_float(last.get("estimated_cost"), self._safe_float(last.get("old_cost", 0.0)))
-                else:
-                    historical_events = [
-                        event for event in self.events
-                        if event.event_type == LearningEventType.ACTION_EXECUTION
-                        and event.details.get("action_name") == action
-                    ]
-                    baseline = historical_events[-1].estimated_cost if historical_events else learned_cost
-                adjustments[action] = self._safe_float(learned_cost) - baseline
-            return adjustments
+            return {
+                key: learned - self._safe_float(self.cost_adjustments[key][-1].get("estimated_cost"), learned)
+                for key, learned in self.learned_costs.items() if self.cost_adjustments.get(key)
+            }
+
+    def revert_cost_adjustment(self, key: str) -> bool:
+        """Deshace el ultimo ajuste de un coste. False si no habia ninguno."""
+        with self.events_lock:
+            history = self.cost_adjustments.get(key)
+            if not history:
+                return False
+            previous = history.pop()
+            if history:
+                self.learned_costs[key] = self._safe_float(previous.get("old_cost"))
+            else:
+                self.learned_costs.pop(key, None)
+            self._dirty = True
+            return True
 
     def get_learned_costs(self) -> Dict[str, float]:
         """Devuelve los costes absolutos aprendidos por accion."""
@@ -411,7 +436,6 @@ class LearningSystem:
     # ------------------------------------------------------------------
     def export_learning_data(self, filepath: str) -> None:
         path = Path(filepath)
-        path.parent.mkdir(parents=True, exist_ok=True)
         with self.events_lock:
             export_data = {
                 "schema_version": 2,
@@ -436,21 +460,7 @@ class LearningSystem:
                 },
             }
 
-        # Escritura atomica: un cierre inesperado no deja el JSON parcialmente escrito.
-        temp_name: Optional[str] = None
-        try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as handle:
-                temp_name = handle.name
-                json.dump(export_data, handle, indent=2, ensure_ascii=False, default=str, allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, path)
-        finally:
-            if temp_name and os.path.exists(temp_name):
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
+        write_text_atomic(path, json.dumps(export_data, indent=2, ensure_ascii=False, default=str, allow_nan=False))
         logger.info("[LEARNING] Datos exportados a: %s", filepath)
 
     def import_learning_data(self, filepath: str) -> None:
@@ -538,6 +548,8 @@ class LearningSystem:
             self.node_stats.clear()
             self.learned_costs.clear()
             self.cost_adjustments.clear()
+            self.cost_samples.clear()
+            self._dirty = True
             self.success_patterns.clear()
             self.failure_patterns.clear()
             self.temporal_patterns.clear()
@@ -601,12 +613,10 @@ class LearningSystem:
             self.statistics.failed_events += int(not event.success)
             self.statistics.total_execution_time += event.execution_time
             self.statistics.average_execution_time = self.statistics.total_execution_time / max(1, self.statistics.total_events)
-            valid_cost_events = [item for item in self.events if item.estimated_cost > 0]
-            self.statistics.cost_accuracy_ratio = (
-                sum(max(0.0, 1.0 - self._cost_error(item)) for item in valid_cost_events)
-                / len(valid_cost_events)
-                if valid_cost_events else 1.0
-            )
+            if event.estimated_cost > 0:
+                # Media movil: recorrer todos los eventos en cada accion costaba mas cuanto mas se usaba.
+                accuracy = max(0.0, 1.0 - self._cost_error(event))
+                self.statistics.cost_accuracy_ratio += 0.1 * (accuracy - self.statistics.cost_accuracy_ratio)
 
     @staticmethod
     def _update_statistics(stats: LearningStatistics, event: LearningEvent) -> None:
@@ -618,25 +628,85 @@ class LearningSystem:
         else:
             stats.failed_events += 1
 
-    def _learn_action_cost(self, action_name: str, event: LearningEvent) -> None:
-        if not self.cost_learning_enabled:
+    def _learn_action_cost(self, key: str, event: LearningEvent) -> None:
+        """Acerca el coste de ``key`` a su duracion real, poco a poco y sin alejarse del declarado.
+
+        Un fallo no dice cuanto cuesta la accion y no cuenta. Hacen falta
+        ``MIN_COST_SAMPLES`` ejecuciones buenas nuevas entre un ajuste y el
+        siguiente: ni una muestra suelta ni una racha lo hacen oscilar.
+        """
+        declared, seconds = event.estimated_cost, event.execution_time
+        if not self.cost_learning_enabled or not event.success or declared <= 0 or seconds <= 0:
             return
-        current_cost = self.learned_costs.get(action_name, event.estimated_cost)
-        alpha = self.learning_rate
-        learned_cost = max(0.0, (1.0 - alpha) * current_cost + alpha * event.actual_cost)
-        self.learned_costs[action_name] = learned_cost
-        history = self.cost_adjustments[action_name]
+        sample = self.cost_samples.setdefault(key, {"count": 0.0, "mean": 0.0, "pending": 0.0})
+        sample["count"] += 1
+        sample["mean"] += (seconds - sample["mean"]) / sample["count"]
+        sample["pending"] += 1
+        self._dirty = True
+        if sample["pending"] < MIN_COST_SAMPLES:
+            return
+        sample["pending"] = 0.0
+        lowest, highest = declared * (1 - MAX_COST_CHANGE), declared * (1 + MAX_COST_CHANGE)
+        # Si el coste declarado ha cambiado, lo aprendido con el anterior tambien se acota al nuevo.
+        current = min(max(self.learned_costs.get(key, declared), lowest), highest)
+        target = min(max(sample["mean"], lowest), highest)
+        learned = current + self.learning_rate * (target - current)
+        if abs(learned - self.learned_costs.get(key, declared)) < declared * MIN_COST_STEP:
+            return
+        self.learned_costs[key] = learned
+        history = self.cost_adjustments[key]
         history.append({
-            "timestamp": event.timestamp,
-            "old_cost": current_cost,
-            "new_cost": learned_cost,
-            "actual_cost": event.actual_cost,
-            "estimated_cost": event.estimated_cost,
-            "success": event.success,
+            "timestamp": event.timestamp, "old_cost": current, "new_cost": learned,
+            "estimated_cost": declared, "mean_seconds": sample["mean"], "samples": sample["count"],
         })
-        if len(history) > 100:
-            del history[:-100]
+        del history[:-MAX_COST_HISTORY]
         self.statistics.adaptations_made += 1
+
+    # ------------------------------------------------------------------
+    # Costes entre sesiones
+    # ------------------------------------------------------------------
+    def _load_costs(self) -> None:
+        """Lee los costes guardados; un fichero ilegible se aparta y se empieza de nuevo."""
+        path = self.storage_path
+        if path is None or not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            costs = {str(key): float(value) for key, value in data["learned_costs"].items()}
+            samples = {
+                str(key): {name: max(0.0, float(value[name])) for name in ("count", "mean", "pending")}
+                for key, value in data["cost_samples"].items()
+            }
+            history = {str(key): [dict(item) for item in items] for key, items in data["cost_adjustments"].items()}
+            if not all(math.isfinite(cost) and cost >= 0 for cost in costs.values()):
+                raise ValueError("un coste guardado no es valido")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            self._can_save = set_aside_unreadable(path, exc)
+            return
+        self.learned_costs.update(costs)
+        self.cost_samples.update(samples)
+        for key, items in history.items():
+            self.cost_adjustments[key] = items[-MAX_COST_HISTORY:]
+
+    def flush(self) -> bool:
+        """Guarda los costes si han cambiado. Solo agregados: ni frases, ni parametros, ni eventos."""
+        with self.events_lock:
+            if self.storage_path is None or not self._dirty or not self._can_save:
+                return False
+            data = {
+                "schema_version": 3,
+                "learned_costs": dict(self.learned_costs),
+                "cost_samples": {key: dict(value) for key, value in self.cost_samples.items()},
+                "cost_adjustments": {key: list(value) for key, value in self.cost_adjustments.items() if value},
+            }
+            self._dirty = False
+        try:
+            write_text_atomic(self.storage_path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
+            return True
+        except (OSError, ValueError) as exc:
+            self._dirty = True
+            logger.warning("[LEARNING] No se pudieron guardar los costes aprendidos: %s", exc)
+            return False
 
     def _discover_patterns(self, event: LearningEvent) -> None:
         if not self.pattern_learning_enabled:
@@ -650,10 +720,10 @@ class LearningSystem:
         suffix = "success" if event.success else "failure"
         key = f"{event.application}_{suffix}" if event.application else f"global_{suffix}"
         target = self.success_patterns if event.success else self.failure_patterns
+        if action_name not in target[key]:
+            self.statistics.patterns_discovered += 1
         target[key].append(action_name)
-        if len(target[key]) > 1000:
-            del target[key][:-1000]
-        self.statistics.patterns_discovered = self._count_unique_patterns()
+        del target[key][:-1000]
 
     def _update_route_performance(self, route_key: str, plan: List[str], event: LearningEvent) -> None:
         if not route_key or not plan:
@@ -886,7 +956,7 @@ def get_learning_system() -> LearningSystem:
     if _learning_system is None:
         with _learning_system_lock:
             if _learning_system is None:
-                _learning_system = LearningSystem()
+                _learning_system = LearningSystem(storage_path=get_project_root() / "data" / "learning_costs.json")
     return _learning_system
 
 
@@ -896,4 +966,5 @@ __all__ = [
     "LearningStatistics",
     "LearningSystem",
     "get_learning_system",
+    "learning_key",
 ]

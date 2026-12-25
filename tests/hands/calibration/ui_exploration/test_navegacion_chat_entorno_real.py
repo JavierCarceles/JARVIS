@@ -178,7 +178,7 @@ class TestNavegacionChatEntornoReal(unittest.TestCase):
         )
         cls.resumen.append("mapa JSON: %s" % cls.mapa_path)
         # Diagnostico: que se hizo, que no tuvo efecto y que se salto (y por que).
-        for accion in cls.explorador.performed_actions():
+        for accion in cls.explorador.performed_actions:
             cls.resumen.append("  accion %s" % {k: accion.get(k) for k in sorted(accion) if k != "tree"})
         for sin_efecto in cls.resultado.no_effect:
             cls.resumen.append("  sin efecto %s" % sin_efecto)

@@ -425,7 +425,8 @@ class EnhancedCalibrator:
         return element.calibration_status
 
     def can_use_element(self, element_id: str, current_state: Dict[str, Any]) -> bool:
-
+        # Faltaba esta lectura: el metodo lanzaba NameError al usarse.
+        status = self.check_element_calibration(element_id)
         if status == CalibrationStatus.CALIBRATED:
 
             return True
@@ -446,7 +447,7 @@ class EnhancedCalibrator:
         element_id: str,
         current_state: Dict[str, Any],
     ) -> Dict[str, Any]:
-
+        element = self.elements.get(element_id)
         if not element:
 
             return {"success": False, "error": "Elemento no encontrado", "element_id": element_id}
@@ -480,17 +481,11 @@ class EnhancedCalibrator:
             }
 
         for strategy in self.strategies:
-
             if not strategy.can_calibrate(element):
-                pass
-
+                continue
+            result = strategy.calibrate(element)
             if result.get("success"):
-
                 return result
-            else:
-                pass
-
-
 
         return self._find_alternative_strategy(element)
 
@@ -498,9 +493,8 @@ class EnhancedCalibrator:
 
         for strategy in self.strategies:
             if isinstance(strategy, KeyboardShortcutStrategy) and strategy.can_calibrate(element):
-
+                result = strategy.calibrate(element)
                 if result.get("success"):
-
                     return result
 
         element.calibration_status = CalibrationStatus.INVALID

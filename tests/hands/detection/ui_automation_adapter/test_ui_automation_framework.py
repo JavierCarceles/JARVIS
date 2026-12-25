@@ -15,11 +15,14 @@ clasificacion de framework se aplica sobre elementos reales.
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import time
 import unittest
 
-from pywinauto import application
+import pytest
+
+application = pytest.importorskip("pywinauto").application  # solo Windows
 
 from src.hands.detection.ui_automation_adapter import (
     UIAutomationAdapter,
@@ -300,6 +303,7 @@ class TestFrameworkRealNotepad(unittest.TestCase):
         self.proc = None
         self.hwnd = None
         self.pid = None
+        self.proceso_ajeno = False
         self.adapter = UIAutomationAdapter(timeout=8.0)
         self._screen_manager = get_screen_manager()
         self._screen_manager.refresh_monitors()
@@ -316,6 +320,9 @@ class TestFrameworkRealNotepad(unittest.TestCase):
                 pid_a_cerrar = int(self.proc.pid)
             except Exception:
                 pid_a_cerrar = None
+        if self.proceso_ajeno:
+            ctypes.windll.user32.PostMessageW(ctypes.c_void_p(self.hwnd), 0x0010, 0, 0)  # WM_CLOSE
+            pid_a_cerrar = None
         if pid_a_cerrar is not None:
             try:
                 import subprocess as _sp
@@ -372,6 +379,8 @@ class TestFrameworkRealNotepad(unittest.TestCase):
         return found
 
     def _abrir_notepad_maximizado_secundario(self):
+        if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            self.skipTest("Establecer JARVIS_TEST_GUI_REAL=1: abre un Bloc de notas de verdad")
         user32 = ctypes.windll.user32
         monitors = self._screen_manager.monitors
         secundario = None
@@ -384,15 +393,20 @@ class TestFrameworkRealNotepad(unittest.TestCase):
 
         self.assertIsNotNone(secundario, "No se encontro monitor secundario")
 
+        # Las que ya estaban son del usuario: ni se usan ni se cierran.
+        del_usuario = self._enumerar_ventanas_notepad(user32, None)
+        previas = {ventana[0] for ventana in del_usuario}
         self.proc = subprocess.Popen([self.APP])
 
         pid_esperado = self.proc.pid
         found = []
         for _intento in range(20):
             time.sleep(0.3)
-            found = self._enumerar_ventanas_notepad(user32, pid_esperado)
+            found = [v for v in self._enumerar_ventanas_notepad(user32, pid_esperado) if v[0] not in previas]
             if found:
                 break
+        if not found and del_usuario:
+            self.skipTest("cierra tu Bloc de notas: no se pudo abrir una ventana propia")
 
         self.assertGreaterEqual(len(found), 1,
                                 "No se encontro la ventana de Notepad creada")
@@ -407,6 +421,8 @@ class TestFrameworkRealNotepad(unittest.TestCase):
 
         self.hwnd = hwnd
         self.pid = pid
+        # El Bloc de notas de Windows 11 usa un solo proceso para todas sus ventanas.
+        self.proceso_ajeno = pid in {ventana[1] for ventana in del_usuario}
 
         if not user32.IsWindow(ctypes.c_void_p(hwnd)):
             self.fail("HWND=%s ya no es una ventana valida" % hwnd)

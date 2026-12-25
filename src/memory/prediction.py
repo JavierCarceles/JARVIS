@@ -15,15 +15,16 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union, Tuple
+from typing import Any, Dict, List, Optional, Union
 from dataclasses import dataclass, field
-from collections import defaultdict, Counter
 import statistics
 
+from src.core.atomic_write import set_aside_unreadable
 from src.core.config import get_project_root
 from src.core.log import get_logger
-from src.memory.conversation import Goal, Node, Task, NodeType, TaskStatus
+from src.memory.application_usage import get_usage_profile
+from src.memory.conversation import Goal
+from src.memory.storage import JSONStorage
 
 logger = get_logger(__name__)
 
@@ -68,6 +69,7 @@ class EnhancedPredictionMemory:
 
     def __init__(self, filepath: str = "data/prediction_memory.json") -> None:
         self.filepath = get_project_root() / filepath
+        self._can_save = True
 
         # Estructura de datos mejorada
         self.data: Dict[str, Any] = {
@@ -102,7 +104,14 @@ class EnhancedPredictionMemory:
 
     def _load(self) -> None:
         """Carga datos con migracion a nuevo formato."""
-        if not self.filepath.exists():
+        if self.filepath.is_dir():
+            # Carpeta creada por error con el nombre del fichero (version anterior
+            # de JSONStorage): vacia se quita; con contenido se deja y se avisa.
+            try:
+                self.filepath.rmdir()
+            except OSError as exc:
+                logger.warning("[ENHANCED-PREDICTION] %s es una carpeta y no se puede quitar: %s", self.filepath, exc)
+        if not self.filepath.is_file():
             self._initialize_goal_templates()
             return
 
@@ -111,7 +120,7 @@ class EnhancedPredictionMemory:
                 loaded = json.load(file)
 
             if not isinstance(loaded, dict):
-                return
+                raise ValueError("no es un objeto JSON")
 
             # Migrar datos existentes
             self.data = self._migrate_enhanced_data(loaded)
@@ -123,12 +132,14 @@ class EnhancedPredictionMemory:
                 len(self.data.get("command_usage_stats", {})),
             )
 
-        except (json.JSONDecodeError, OSError) as exc:
+        except (ValueError, OSError) as exc:
             logger.warning(
                 "[ENHANCED-PREDICTION] No se pudo cargar %s: %s",
                 self.filepath,
                 exc,
             )
+            # El siguiente guardado lo pisaria: lo que hubiera se aparta antes.
+            self._can_save = set_aside_unreadable(self.filepath, exc)
             self._initialize_goal_templates()
 
     def _initialize_goal_templates(self) -> None:
@@ -161,40 +172,49 @@ class EnhancedPredictionMemory:
         }
 
     def _migrate_enhanced_data(self, loaded: Dict[str, Any]) -> Dict[str, Any]:
-        """Migra datos al nuevo formato mejorado."""
+        """Migra datos al nuevo formato mejorado, conservando lo ya aprendido."""
+
+        def kept(key: str, kind: type) -> Any:
+            # Un valor ausente o de otro tipo (fichero tocado a mano) cuenta como vacio.
+            value = loaded.get(key)
+            return value if isinstance(value, kind) else kind()
+
         migrated: Dict[str, Any] = {
             # Mantener datos legacy
-            "command_usage_stats": loaded.get("command_usage_stats", {}),
-            "time_patterns": loaded.get("time_patterns", {}),
-            "context_patterns": loaded.get("context_patterns", {}),
-            "system_state_patterns": loaded.get("system_state_patterns", {}),
-            "events": loaded.get("events", []),
-            
-            # Nueva estructura
-            "goal_history": [],
-            "execution_metrics": [],
-            "goal_success_patterns": {},
-            "cost_estimations": {},
-            "path_cache": {},
-            "entity_usage": {},
+            "command_usage_stats": kept("command_usage_stats", dict),
+            "time_patterns": kept("time_patterns", dict),
+            "context_patterns": kept("context_patterns", dict),
+            "system_state_patterns": kept("system_state_patterns", dict),
+            "events": kept("events", list),
+
+            # Lo aprendido con el formato nuevo se conserva: antes se vaciaba en
+            # cada carga y ningun coste, ruta ni historial sobrevivia a un reinicio.
+            "goal_history": kept("goal_history", list),
+            "execution_metrics": kept("execution_metrics", list),
+            "goal_success_patterns": kept("goal_success_patterns", dict),
+            "cost_estimations": kept("cost_estimations", dict),
+            "path_cache": kept("path_cache", dict),
+            "entity_usage": kept("entity_usage", dict),
             "goal_templates": self.data.get("goal_templates", {}),
-            
+
             "last_updated": loaded.get("last_updated", 0.0),
         }
 
-        # Migrar eventos a goals cuando sea posible
-        if "events" in loaded:
-            for event in loaded["events"]:
-                if self._can_migrate_to_goal(event):
-                    goal = self._migrate_event_to_goal(event)
-                    if goal:
-                        migrated["goal_history"].append(goal)
+        # Migrar a goals los eventos legacy que aun no esten en el historial
+        # (una sola vez: cargar dos veces no los duplica).
+        known = {entry.get("goal_id") for entry in migrated["goal_history"] if isinstance(entry, dict)}
+        for event in migrated["events"]:
+            if isinstance(event, dict) and self._can_migrate_to_goal(event):
+                goal = self._migrate_event_to_goal(event)
+                if goal and goal["goal_id"] not in known:
+                    known.add(goal["goal_id"])
+                    migrated["goal_history"].append(goal)
 
         return migrated
 
     def _can_migrate_to_goal(self, event: Dict[str, Any]) -> bool:
         """Verifica si un evento puede migrarse a goal."""
-        command = event.get("command", "")
+        command = str(event.get("command") or "")
         return bool(command and not command.startswith("CMD:"))
 
     def _migrate_event_to_goal(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -287,7 +307,7 @@ class EnhancedPredictionMemory:
         execution_probability = self._estimate_execution_probability(goal, current_state)
         
         # 9. Calcular tasa de exito historica
-        success_rate = self._get_historical_success_rate(goal.type)
+        success_rate = self._get_historical_success_rate(goal.type if goal else "")
         
         end_time = time.time()
         
@@ -380,16 +400,18 @@ class EnhancedPredictionMemory:
         """Predice uso de entidades basado en entrada."""
         entity_prediction = {
             "likely_entities": [],
+            # Lo que mas se usa a esta hora: una pista aparte, nunca el destino de la frase.
+            "frequent_entities": get_usage_profile().ranked(5, datetime.now().hour),
             "entity_confidence": {},
             "url_predictions": {}
         }
         
         # Buscar entidades en memoria
         for entity_id, entity_data in self.data.get("entity_usage", {}).items():
-            entity_name = entity_data.get("name", "").lower()
-            if entity_name in normalized_input or normalized_input in entity_name:
+            entity_name = str(entity_data.get("name") or "").lower()
+            if entity_name and (entity_name in normalized_input or normalized_input in entity_name):
                 entity_prediction["likely_entities"].append(entity_id)
-                entity_prediction["entity_confidence"][entity_id] = entity_data.get("usage_count", 1) / 100.0
+                entity_prediction["entity_confidence"][entity_id] = min(1.0, entity_data.get("usage_count", 1) / 100.0)
                 
                 # Predecir URL si es conocida
                 url = entity_data.get("url")
@@ -459,11 +481,9 @@ class EnhancedPredictionMemory:
             
             scores[goal_type] = score
         
-        # Devolver tipo con mayor puntuacion
-        if scores:
-            return max(scores, key=scores.get)
-        
-        return None
+        # Sin ninguna senal no hay prediccion: antes cualquier frase daba "abrir aplicacion".
+        best = max(scores, key=lambda name: scores[name])
+        return best if scores[best] > 0 else None
 
     def _extract_goal_target(self, normalized_input: str, entity: Dict) -> Union[str, Dict[str, Any]]:
         """Extrae target del goal basado en entrada y entidades."""
@@ -539,7 +559,7 @@ class EnhancedPredictionMemory:
                 goal_id = f"alt_{int(time.time())}_{len(alternatives)}"
                 alternatives.append(Goal(
                     id=goal_id,
-                    type=self._determine_goal_type(synonym + " " + target, {}, {}, {}),
+                    type=self._determine_goal_type(synonym + " " + target, {}, {}, {}) or "unknown",
                     target=target,
                     description=f"Alternative using synonym: {synonym}",
                     created_at=time.time()
@@ -583,11 +603,10 @@ class EnhancedPredictionMemory:
         if current_state.get("browser_open", False) and goal.type in ["navigate", "navigate_stream"]:
             cost *= 0.7  # Descuento si navegador ya esta abierto
         
-        # Ajustar por costes historicos
-        historical_cost = self.data.get("cost_estimations", {}).get(goal.type, {})
+        # Ajustar por costes historicos (una lista por tipo de objetivo)
+        historical_cost = self.data.get("cost_estimations", {}).get(goal.type)
         if historical_cost:
-            avg_cost = statistics.mean(historical_cost.values())
-            cost = (cost + avg_cost) / 2  # Promedio con historico
+            cost = (cost + statistics.mean(historical_cost)) / 2
         
         return cost
 
@@ -790,11 +809,12 @@ class EnhancedPredictionMemory:
         if len(cache_entry["executions"]) > max_cache_entries:
             cache_entry["executions"] = cache_entry["executions"][-max_cache_entries:]
         
-        # Recalcular promedios
-        total_executions = len(cache_entry["executions"])
-        cache_entry["avg_time"] = cache_entry["total_time"] / total_executions if total_executions > 0 else 0
-        cache_entry["avg_cost"] = cache_entry["total_cost"] / total_executions if total_executions > 0 else 0
-        cache_entry["success_rate"] = cache_entry["success_count"] / total_executions if total_executions > 0 else 0
+        # Promedios sobre las ejecuciones conservadas: los totales cuentan todas
+        # y, divididos entre las 20 ultimas, daban una tasa de exito mayor que 1.
+        kept = cache_entry["executions"]
+        cache_entry["avg_time"] = statistics.fmean(entry["execution_time"] for entry in kept)
+        cache_entry["avg_cost"] = statistics.fmean(entry["cost"] for entry in kept)
+        cache_entry["success_rate"] = sum(1 for entry in kept if entry["success"]) / len(kept)
 
     def _update_entity_usage(self, goal: Goal, context: Dict[str, Any]) -> None:
         """Actualiza estadisticas de uso de entidades."""
@@ -858,191 +878,54 @@ class EnhancedPredictionMemory:
     # COMPATIBILIDAD LEGACY (FASE 16)
     # ========================================================================
 
-    def record_command(self, command: str, success: bool = True, source: str = "voice") -> Dict[str, Any]:
-        """
-        Metodo legacy para registrar comandos (FASE 16).
-        Ahora integra con nuevo sistema pero mantiene compatibilidad.
-        """
-        logger.info(f"[LEGACY] Registrando comando legacy: {command}")
-        
-        # Registrar como evento legacy
-        event = self._create_legacy_event(command, success, source)
-        
-        # Intentar migrar a goal si es posible
-        if self._can_migrate_to_goal(event):
-            goal = self._migrate_event_to_goal(event)
-            if goal:
-                # Registrar como goal para aprendizaje
-                self.record_goal_execution(
-                    goal=goal,  # Necesario convertir a objeto Goal real
-                    success=success,
-                    execution_time=0.0,  # Desconocido en legacy
-                    actual_cost=1.0,  # Coste base
-                    context=event.get("system_state", {}),
-                    error_message=None if success else "Legacy command execution"
-                )
-        
-        # Mantener registro legacy
-        legacy_events = self.data.setdefault("events", [])
-        legacy_events.append(event)
-        
-        if len(legacy_events) > self.MAX_EVENTS:
-            del legacy_events[: len(legacy_events) - self.MAX_EVENTS]
-        
-        self._save()
-        
-        return event
+    def record_command(
+        self, command: str, success: bool = True, source: str = "voice", execution_time: float = 0.0
+    ) -> Dict[str, Any]:
+        """Registra un comando ejecutado, tambien como objetivo para aprender de el.
 
-    def _create_legacy_event(self, command: str, success: bool, source: str) -> Dict[str, Any]:
-        """Crea evento en formato legacy."""
+        Solo guarda el comando, como fue y cuando: ni ventanas abiertas, ni sus
+        titulos, ni el estado del equipo.
+        """
         now = datetime.now()
-        timestamp = time.time()
-        
-        # Obtener estado del sistema
-        open_windows = self._get_open_windows()
-        active_window = self._get_active_window()
-        system_state = self._get_system_state(open_windows, active_window)
-        
-        return {
-            "timestamp": timestamp,
+        event = {
+            "timestamp": time.time(),
             "datetime": now.isoformat(timespec="seconds"),
-            "date": now.strftime("%Y-%m-%d"),
             "weekday": now.weekday(),
             "hour": now.hour,
-            "minute": now.minute,
             "command": command,
             "success": bool(success),
             "source": source,
-            "system_state": system_state,
-            "legacy": True  # Marcar como legacy
+            "execution_time": max(0.0, float(execution_time)),
         }
+        events = self.data.setdefault("events", [])
+        events.append(event)
+        del events[:-self.MAX_EVENTS]
 
-    # ========================================================================
-    # UTILIDADES DE SISTEMA
-    # ========================================================================
-
-    def _get_open_windows(self) -> List[str]:
-        """Obtiene ventanas abiertas (legacy)."""
-        try:
-            import pygetwindow as gw
-            
-            result = []
-            seen = set()
-            
-            for window in gw.getAllWindows():
-                try:
-                    visible = getattr(window, "visible", False)
-                    if not visible:
-                        continue
-                    
-                    title = str(getattr(window, "title", "") or "").strip()
-                    if not title:
-                        continue
-                    
-                    normalized = title.casefold()
-                    if normalized in seen:
-                        continue
-                    
-                    seen.add(normalized)
-                    result.append(title)
-                    
-                except Exception:
-                    continue
-            
-            result.sort(key=str.casefold)
-            return result
-            
-        except Exception as exc:
-            logger.debug(f"[PREDICTION] No se pudieron obtener ventanas: {exc}")
-            return []
-
-    def _get_active_window(self) -> Optional[str]:
-        """Obtiene ventana activa (legacy)."""
-        try:
-            import pygetwindow as gw
-            
-            window = gw.getActiveWindow()
-            if window is None:
-                return None
-            
-            title = str(getattr(window, "title", "") or "").strip()
-            return title or None
-            
-        except Exception as exc:
-            logger.debug(f"[PREDICTION] No se pudo obtener ventana activa: {exc}")
-            return None
-
-    def _get_system_state(self, open_windows: List[str], active_window: Optional[str]) -> Dict[str, Any]:
-        """Obtiene estado del sistema (legacy)."""
-        import psutil
-        
-        cpu_percent = None
-        memory_percent = None
-        
-        try:
-            cpu_percent = float(psutil.cpu_percent(interval=0.0))
-        except Exception:
-            pass
-        
-        try:
-            memory_percent = float(psutil.virtual_memory().percent)
-        except Exception:
-            pass
-        
-        normalized_windows = [window.casefold() for window in open_windows]
-        browser_open = any(
-            browser in window
-            for window in normalized_windows
-            for browser in ("chrome", "google chrome", "edge", "microsoft edge", "firefox")
+        migrated = self._migrate_event_to_goal(event) if self._can_migrate_to_goal(event) else None
+        if migrated is None:
+            self._save()
+            return event
+        self.record_goal_execution(
+            goal=Goal(id=migrated["goal_id"], type=migrated["type"], target=migrated["target"],
+                      description=migrated["description"]),
+            success=bool(success), execution_time=event["execution_time"], actual_cost=1.0, context={},
+            error_message=None if success else "El comando fallo",
         )
-        
-        return {
-            "open_window_count": len(open_windows),
-            "open_windows": open_windows,
-            "active_window": active_window,
-            "browser_open": browser_open,
-            "cpu_percent": cpu_percent,
-            "memory_percent": memory_percent,
-            "idle_seconds": self._get_idle_seconds()
-        }
-
-    def _get_idle_seconds(self) -> Optional[float]:
-        """Obtiene segundos de inactividad (legacy)."""
-        try:
-            import ctypes
-            
-            class LASTINPUTINFO(ctypes.Structure):
-                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-            
-            last_input = LASTINPUTINFO()
-            last_input.cbSize = ctypes.sizeof(LASTINPUTINFO)
-            
-            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last_input)):
-                return None
-            
-            tick_count = ctypes.windll.kernel32.GetTickCount()
-            idle_ms = int(tick_count) - int(last_input.dwTime)
-            
-            return max(0.0, idle_ms / 1000.0)
-            
-        except Exception:
-            return None
+        return event
 
     def _save(self) -> None:
         """Guarda datos en archivo."""
+        if not self._can_save:
+            return
         try:
             self.filepath.parent.mkdir(parents=True, exist_ok=True)
             self.data["last_updated"] = time.time()
-            
-            temp_path = self.filepath.with_suffix(".json.tmp")
-            
-            with open(temp_path, "w", encoding="utf-8") as file:
-                json.dump(self.data, file, indent=2, ensure_ascii=False)
-            
-            temp_path.replace(self.filepath)
-            
+            # Temporal de nombre unico: dos guardados a la vez no se pisan.
+            JSONStorage._write_json_atomic(self.filepath, self.data)
+
         except OSError as exc:
-            logger.debug("EnhancedPredictionMemory._save: %s", exc)
+            # Sin guardar no hay aprendizaje entre sesiones: que se vea.
+            logger.warning("[ENHANCED-PREDICTION] No se pudo guardar %s: %s", self.filepath, exc)
 
 
 # ============================================================================
@@ -1076,6 +959,6 @@ class PredictionMemory(EnhancedPredictionMemory):
 
 
 # Mantener funcion singleton legacy
-def get_prediction_memory() -> PredictionMemory:
-    """Funcion singleton legacy para compatibilidad."""
-    return PredictionMemory()
+def get_prediction_memory() -> EnhancedPredictionMemory:
+    """La memoria predictiva del proceso (antes se creaba y se leia del disco una nueva en cada llamada)."""
+    return get_enhanced_prediction_memory()

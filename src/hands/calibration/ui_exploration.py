@@ -19,7 +19,10 @@ Componentes:
 * ``ExplorationSafetyPolicy``: decide si una accion de exploracion es segura.
   Solo admite ``expand``, ``select_tab`` y ``open_menu`` (y ``open_dialog``
   unicamente si se habilita explicitamente: elementos de menu cuyo texto acaba
-  en puntos suspensivos). Rechaza cualquier control cuya etiqueta contenga una
+  en puntos suspensivos). El usuario elige hasta donde llega
+  (``ExplorationSafetyPolicy.for_level``): "segura" (menus y pestanas),
+  "navegacion" (anade ``navigate``: listas de navegacion) o "amplia" (anade
+  ``activate``: botones y enlaces). Rechaza cualquier control cuya etiqueta contenga una
   accion con efecto (guardar, enviar, borrar, eliminar, comprar, pagar,
   publicar, cerrar sesion, instalar, actualizar, formatear, salir, aceptar
   terminos... en espanol e ingles), controles sin etiqueta (semantica
@@ -52,6 +55,7 @@ import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Deque, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from src.core.log import get_logger
@@ -72,14 +76,27 @@ ACTION_OPEN_DIALOG = "open_dialog"
 # Seleccionar un elemento de una lista o arbol de navegacion (panel lateral de
 # Ajustes, lista de conversaciones). Solo con allow_navigation=True.
 ACTION_NAVIGATE = "navigate"
+# Pulsar un boton o enlace que abre un panel, una pagina o una ventana de la
+# propia aplicacion. Solo con allow_activate=True.
+ACTION_ACTIVATE = "activate"
 
-EXPLORATION_ACTIONS = frozenset({ACTION_EXPAND, ACTION_SELECT_TAB, ACTION_OPEN_MENU, ACTION_OPEN_DIALOG, ACTION_NAVIGATE})
+EXPLORATION_ACTIONS = frozenset({
+    ACTION_EXPAND, ACTION_SELECT_TAB, ACTION_OPEN_MENU, ACTION_OPEN_DIALOG, ACTION_NAVIGATE, ACTION_ACTIVATE,
+})
+
+# Niveles de exploracion que elige el usuario; cada uno incluye al anterior.
+LEVEL_SAFE = "segura"  # menus y pestanas
+LEVEL_NAVIGATION = "navegacion"  # y listas de navegacion
+LEVEL_BROAD = "amplia"  # y botones y enlaces
+EXPLORATION_LEVELS = (LEVEL_SAFE, LEVEL_NAVIGATION, LEVEL_BROAD)
 
 # Formas de volver al estado anterior.
 RETURN_COLLAPSE = "collapse"
 RETURN_ESCAPE = "escape"
 RETURN_SELECT_PREVIOUS_TAB = "select_previous_tab"
 RETURN_CLOSE_OPENED_WINDOW = "close_opened_window"
+# Boton atras de la propia aplicacion.
+RETURN_BACK = "back"
 # Vuelta reiniciando la aplicacion abierta por JARVIS (callable reset_root) y
 # reproduciendo la ruta desde la raiz: para transiciones sin vuelta propia
 # (tras abrir una conversacion no hay "deseleccionar").
@@ -98,13 +115,17 @@ VALUE_CONTAINER_ROLES = frozenset({"ComboBox", "AXComboBox", "AXPopUpButton"})
 # sin mayusculas): panel NavigationView de WinUI (Configuracion de Windows y
 # apps modernas). Fuera de ellos una lista puede contener VALORES (temas,
 # fondos de pantalla) y seleccionar uno cambiaria la configuracion.
-DEFAULT_NAVIGATION_CONTAINERS = ("menuitemshost", "navigationview", "navigation", "navegacion", "paneroot")
+DEFAULT_NAVIGATION_CONTAINERS = (
+    "menuitemshost", "navigationview", "navigation", "navegacion", "paneroot",
+    # Barra lateral de las aplicaciones de macOS.
+    "sidebar", "barra lateral", "source list",
+)
 
 # Formas de ejecutar una accion de exploracion.
 INTERACTION_ACCESSIBILITY = "accessibility"
 INTERACTION_CLICK = "click"
 # Acciones que en modo clic se hacen con el raton sobre el punto verificado.
-CLICK_ACTIONS = frozenset({ACTION_SELECT_TAB, ACTION_NAVIGATE, ACTION_OPEN_MENU})
+CLICK_ACTIONS = frozenset({ACTION_SELECT_TAB, ACTION_NAVIGATE, ACTION_OPEN_MENU, ACTION_ACTIVATE})
 
 # Acciones que nunca se ejecutan durante la exploracion (escritura o efecto).
 NEVER_ACTIONS = frozenset({"set_value", "toggle", "type_text", "scroll", "invoke_leaf"})
@@ -120,6 +141,29 @@ MENU_OPENER_ROLES = frozenset({
 
 # Roles nativos de elementos de menu (posibles abridores de dialogo "...").
 MENU_ITEM_ROLES = frozenset({"MenuItem", "AXMenuItem"})
+
+# Boton con dos partes: pulsarlo en el centro ejecuta la accion principal, asi
+# que su menu solo se abre por accesibilidad.
+SPLIT_BUTTON_ROLE = "SplitButton"
+
+# Roles que se pueden activar si exponen Invoke / AXPress. "Custom" y "AXGroup"
+# son los controles propios de las aplicaciones web y Electron.
+LINK_ROLES = frozenset({"Hyperlink", "AXLink"})
+ACTIVATABLE_ROLES = LINK_ROLES | {"Button", SPLIT_BUTTON_ROLE, "Custom", "AXButton", "AXGroup"}
+# Exponen un valor sin ser controles de valor: un enlace, su direccion; en Qt, cualquier boton.
+ROLES_WITH_A_HARMLESS_VALUE = LINK_ROLES | {"Button"}
+
+# Acciones nativas de los controles de valor (interruptor, casilla, deslizador,
+# opcion): pulsarlos cambia un ajuste.
+VALUE_ACTIONS = frozenset({"toggle", "select", "set_value"})
+
+# Cerrar, minimizar y maximizar pertenecen al sistema, no a la aplicacion.
+TITLE_BAR_ROLES = frozenset({"TitleBar"})
+TITLE_BAR_SUBROLES = frozenset({"AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"})
+
+# Boton atras de la aplicacion, por su etiqueta o su identificador normalizados.
+BACK_LABELS = frozenset({"atras", "volver", "volver atras", "ir atras", "regresar", "back", "go back"})
+BACK_IDENTIFIERS = frozenset({"back", "backbutton", "navigationviewbackbutton"})
 
 # Terminos prohibidos. Se comparan tras normalizar (minusculas, sin acentos,
 # sin puntuacion), por lo que "Cerrar sesion" con o sin tilde coinciden.
@@ -137,6 +181,12 @@ FORBIDDEN_TERMS_ES: Tuple[str, ...] = (
     "deshacer", "rehacer", "renombrar", "mover", "enviar a", "finalizar",
     "terminar", "bloquear", "desbloquear", "registrar", "registrarse",
     "iniciar sesion", "permitir", "autorizar", "reparar", "restaurar",
+    "unirse", "unirme", "abandonar", "llamada", "videollamada", "conectar",
+    "conectarse", "invitar", "reaccionar", "seguir", "dejar de seguir",
+    "me gusta", "no me gusta", "silenciar", "minimizar", "maximizar",
+    "tramitar", "vender", "alquilar", "pujar", "apostar", "solicitar", "retirar",
+    "darse de baja", "dar de baja", "darme de baja", "rechazar", "contestar",
+    "date de baja", "colgar", "emitir", "emitir en directo", "retransmitir", "denunciar", "deten",
 )
 FORBIDDEN_TERMS_EN: Tuple[str, ...] = (
     "save", "save as", "send", "forward", "reply", "delete", "remove",
@@ -151,7 +201,31 @@ FORBIDDEN_TERMS_EN: Tuple[str, ...] = (
     "download", "export", "import", "paste", "cut", "apply", "undo",
     "redo", "rename", "move", "finish", "terminate", "kill", "lock",
     "unlock", "register", "sign in", "log in", "login", "allow",
-    "authorize", "repair", "restore", "end task",
+    "authorize", "repair", "restore", "end task", "join", "leave",
+    "video call", "voice call", "connect", "invite", "react", "follow",
+    "unfollow", "like", "dislike", "mute", "unmute", "minimize", "maximize",
+    "withdraw", "decline", "reject", "deny", "approve", "answer", "hang up", "dial",
+    "sell", "bid", "bet", "go live", "broadcast", "unsubscribe",
+)
+
+# Terminos que solo vetan pulsar un boton o un enlace: abrir el menu "Editar" es
+# inocuo, pulsar un boton "Editar" puede cambiar algo o salir de la aplicacion.
+ACTIVATE_FORBIDDEN_TERMS: Tuple[str, ...] = (
+    "editar", "modificar", "cambiar", "crear", "anadir", "agregar", "adjuntar",
+    "archivar", "anclar", "desanclar", "fijar", "marcar", "cancelar",
+    "reproducir", "pausar", "comentar", "votar", "valorar", "reservar",
+    "donar", "contratar", "activar", "desactivar", "habilitar",
+    "deshabilitar", "vincular", "desvincular", "emparejar", "escanear",
+    "continuar", "siguiente", "omitir", "probar", "si", "no", "vale", "listo",
+    "hecho", "mas informacion", "navegador", "sitio web",
+    "expulsar", "olvidar", "desemparejar", "aprobar", "denegar", "reportar",
+    "suspender", "anular", "realizar pedido", "hacer pedido", "fusionar",
+    "edit", "modify", "change", "create", "add", "attach", "archive", "pin",
+    "unpin", "mark", "cancel", "play", "pause", "comment", "vote", "rate",
+    "book", "donate", "enable", "disable", "turn on", "turn off", "link",
+    "unlink", "pair", "scan", "continue", "next", "skip", "try", "yes", "ok",
+    "done", "got it", "learn more", "browser", "website",
+    "eject", "forget", "unpair", "block", "unblock", "report", "request", "suspend", "merge", "ban",
 )
 
 # Pistas de icono / identificador que indican efecto (cierre, papelera...).
@@ -182,6 +256,50 @@ def _normalize_text(value: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# "BtnSendMessage" -> "Btn Send Message": los terminos se buscan por palabras.
+_CAMEL_CASE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+# Formas de un verbo que son otra palabra: "Para ti", "Crear una lista", "Sala de reuniones", "Page Layout".
+_NOT_ORDERS = frozenset({"para", "pare", "una", "sala", "sale", "importe", "page", "browse"})
+# Raiz de los verbos que la cambian al dar la orden: "cierra", "muevelo", "cuelga".
+_IRREGULAR_STEMS = {
+    "cerrar": "cierr", "mover": "muev", "colgar": "cuelg", "seguir": "sigu", "apostar": "apuest",
+    "transferir": "transfier", "detener": "detien", "probar": "prueb", "aprobar": "aprueb", "denegar": "denieg",
+}
+
+
+@lru_cache(maxsize=None)
+def _order_forms(term: str) -> Tuple[str, FrozenSet[str]]:
+    """(``term`` si son varias palabras, palabras sueltas que dan esa orden): "eliminar" -> "elimina", "eliminalo".
+
+    No las de otra familia: "Inicio", "Borradores" o "Guardados" son sitios a los que ir.
+    """
+    word = _normalize_text(term)
+    if " " in word:
+        return word, frozenset()
+    verb = re.fullmatch(r"([a-z]{2,})(ar|er|ir)(?:se|me)?", word)
+    if verb is None:
+        return "", frozenset({word})
+    root, ending = verb.groups()
+    vowels, gerund = (("a", "e"), "ando") if ending == "ar" else (("e", "a"), "iendo")
+    suffixes = ("te", "lo", "la", "los", "las", "me", "nos")
+    order = _IRREGULAR_STEMS.get(root + ending, root)
+    forms = {order + vowel for vowel in vowels} | {order + vowels[0] + suffix for suffix in suffixes}
+    forms |= {root + ending + suffix for suffix in ("", "se", *suffixes)}
+    return "", frozenset((forms | {word, root + gerund}) - _NOT_ORDERS)
+
+
+def _forbidden_term(normalized_text: str, terms: Sequence[str]) -> Optional[str]:
+    """El termino de ``terms`` que aparece en el texto, tal cual o dado como orden."""
+    padded, words = " %s " % normalized_text, set(normalized_text.split())
+    for term in terms:
+        phrase, forms = _order_forms(term)
+        if not words.isdisjoint(forms) or (phrase and " %s " % phrase in padded):
+            return term
+    return None
+
+
 def _contains_term(normalized_text: str, terms: Sequence[str]) -> Optional[str]:
     padded = " %s " % normalized_text
     for term in terms:
@@ -208,6 +326,19 @@ def element_reference(node: AccessibilityNode, tree: Optional[AccessibilityTree]
     }
 
 
+def title_bar_nodes(tree: AccessibilityTree) -> Set[str]:
+    """Marco de la ventana (cerrar, maximizar, menu Sistema): es del sistema, no de la aplicacion."""
+    found: Set[str] = set()
+    for node in tree.nodes:  # cada padre va antes que sus hijos
+        if (
+            node.native_role in TITLE_BAR_ROLES
+            or node.parent_id in found
+            or (node.raw or {}).get("subrole") in TITLE_BAR_SUBROLES
+        ):
+            found.add(node.node_id)
+    return found
+
+
 class ExplorationSafetyPolicy:
     """Decide si una accion de exploracion sobre un nodo es segura.
 
@@ -215,6 +346,8 @@ class ExplorationSafetyPolicy:
         allow_dialogs: permite ``open_dialog`` (elementos de menu cuyo texto
             acaba en puntos suspensivos). Desactivado por defecto.
         extra_forbidden_terms: terminos adicionales prohibidos.
+        allow_navigation: permite ``navigate`` (nivel "navegacion").
+        allow_activate: permite ``activate`` (nivel "amplia").
     """
 
     def __init__(
@@ -223,13 +356,20 @@ class ExplorationSafetyPolicy:
         extra_forbidden_terms: Optional[Sequence[str]] = None,
         allow_navigation: bool = False,
         navigation_containers: Optional[Sequence[str]] = None,
+        allow_activate: bool = False,
     ) -> None:
         """``navigation_containers``: si se da, navegar solo se permite en
         elementos con un antepasado cuyo nombre o identificador (sin
         mayusculas) esta en la lista. None = sin restriccion (apps propias de
         prueba)."""
         self.allow_dialogs = bool(allow_dialogs)
+        # En el navegador del usuario las pestanas son suyas: ni se recorren ni se cierran.
+        self.allow_tabs = True
+        # Con el raton, un elemento de lista que solo dice "invocar" (paginas web, Electron) se pulsa igual
+        # que uno que dice "seleccionar". Por accesibilidad no: invocar un fichero de una lista lo abre.
+        self.clicks_list_items = False
         self.allow_navigation = bool(allow_navigation)
+        self.allow_activate = bool(allow_activate)
         self.navigation_containers = (
             frozenset(str(c).strip().casefold() for c in navigation_containers)
             if navigation_containers is not None else None
@@ -238,13 +378,58 @@ class ExplorationSafetyPolicy:
             FORBIDDEN_TERMS_ES + FORBIDDEN_TERMS_EN + tuple(extra_forbidden_terms or ())
         )
 
+    @classmethod
+    def for_level(
+        cls, level: str, navigation_containers: Optional[Sequence[str]] = None
+    ) -> "ExplorationSafetyPolicy":
+        """Politica del nivel elegido por el usuario (``EXPLORATION_LEVELS``)."""
+        if level not in EXPLORATION_LEVELS:
+            raise ValueError("nivel de exploracion desconocido: %r (use %s)" % (level, ", ".join(EXPLORATION_LEVELS)))
+        return cls(
+            allow_navigation=level != LEVEL_SAFE,
+            allow_activate=level == LEVEL_BROAD,
+            navigation_containers=navigation_containers,
+        )
+
     def allowed_actions(self) -> FrozenSet[str]:
-        actions = {ACTION_EXPAND, ACTION_SELECT_TAB, ACTION_OPEN_MENU}
+        actions = {ACTION_EXPAND, ACTION_OPEN_MENU}
+        if self.allow_tabs:
+            actions.add(ACTION_SELECT_TAB)
         if self.allow_dialogs:
             actions.add(ACTION_OPEN_DIALOG)
         if self.allow_navigation:
             actions.add(ACTION_NAVIGATE)
+        if self.allow_activate:
+            actions.add(ACTION_ACTIVATE)
         return frozenset(actions)
+
+    def in_navigation_container(self, ancestors: Sequence[AccessibilityNode]) -> bool:
+        """True si algun antepasado es un contenedor de navegacion permitido."""
+        if self.navigation_containers is None:
+            return True
+        return any(
+            str(label or "").strip().casefold() in self.navigation_containers
+            for ancestor in ancestors
+            for label in (ancestor.name, ancestor.identifier)
+        )
+
+    def _check_activate(self, node: AccessibilityNode) -> Tuple[bool, str]:
+        """Boton o enlace que se puede pulsar sin tocar un valor ni salir de la aplicacion."""
+        native_actions = set(node.actions)
+        if node.native_role not in ACTIVATABLE_ROLES or "invoke" not in native_actions:
+            return False, "el control no es un boton ni un enlace que se pueda pulsar"
+        if (getattr(node, "raw", None) or {}).get("subrole") in TITLE_BAR_SUBROLES:
+            return False, "boton de la barra de titulo"
+        harmless = {"set_value"} if node.native_role in ROLES_WITH_A_HARMLESS_VALUE else set()
+        if native_actions & (VALUE_ACTIONS - harmless):
+            return False, "control de valor: pulsarlo cambiaria un ajuste"
+        if not str(node.name or "").strip():
+            return False, "boton sin nombre: efecto desconocido"
+        label = "%s %s" % (node.name, _CAMEL_CASE.sub(" ", str(node.identifier or "")))
+        term = _forbidden_term(_normalize_text(label), self.forbidden_terms + ACTIVATE_FORBIDDEN_TERMS)
+        if term:
+            return False, "accion prohibida por semantica: %s" % term
+        return True, "activar"
 
     def label_of(self, node: AccessibilityNode) -> str:
         return " ".join(p for p in (node.name, node.identifier) if p).strip()
@@ -259,7 +444,7 @@ class ExplorationSafetyPolicy:
         normalized = _normalize_text(raw_label)
         if not normalized:
             return True, "etiqueta sin texto reconocible"
-        term = _contains_term(normalized, self.forbidden_terms)
+        term = _forbidden_term(normalized, self.forbidden_terms)
         if term:
             return True, "accion prohibida por semantica: %s" % term
         identifier_n = _normalize_text(node.identifier).replace(" ", "")
@@ -298,21 +483,30 @@ class ExplorationSafetyPolicy:
                 return False, "elemento de menu hoja (ejecuta un comando)"
             if not native_actions & {"expand", "show_menu", "invoke"}:
                 return False, "el control no expone una accion para abrir el menu"
+            if node.native_role == SPLIT_BUTTON_ROLE and not native_actions & {"expand", "show_menu"}:
+                return False, "boton dividido sin menu: pulsarlo ejecuta su accion principal"
             return True, "abrir menu"
         if action == ACTION_NAVIGATE:
-            if node.native_role not in NAVIGATION_ROLES or "select" not in native_actions:
+            if not self._is_list_item(node):
                 return False, "el control no es un elemento de navegacion seleccionable"
             return True, "navegar (seleccionar elemento de navegacion)"
+        if action == ACTION_ACTIVATE:
+            return self._check_activate(node)
         if action == ACTION_OPEN_DIALOG:
             if node.native_role not in MENU_ITEM_ROLES or "invoke" not in native_actions:
                 return False, "solo elementos de menu pueden abrir dialogos"
             if not str(node.name or "").rstrip().endswith(ELLIPSIS_SUFFIXES):
                 return False, "el elemento de menu no anuncia un dialogo (sin puntos suspensivos)"
-            term = _contains_term(_normalize_text(self.label_of(node)), DIALOG_FORBIDDEN_TERMS)
+            term = _forbidden_term(_normalize_text(self.label_of(node)), DIALOG_FORBIDDEN_TERMS)
             if term:
                 return False, "dialogo excluido (ficheros, impresion o credenciales): %s" % term
             return True, "abrir dialogo"
         return False, "accion desconocida"
+
+    def _is_list_item(self, node: AccessibilityNode) -> bool:
+        """Elemento de una lista o de un arbol al que se puede ir."""
+        opens = {"select", "invoke"} if self.clicks_list_items else {"select"}
+        return node.native_role in NAVIGATION_ROLES and not opens.isdisjoint(node.actions)
 
     def candidate_action(self, node: AccessibilityNode) -> Optional[str]:
         """Accion de exploracion que tendria sentido para el nodo (sin validar)."""
@@ -321,8 +515,7 @@ class ExplorationSafetyPolicy:
             return ACTION_SELECT_TAB
         if (
             self.allow_navigation
-            and node.native_role in NAVIGATION_ROLES
-            and "select" in native_actions
+            and self._is_list_item(node)
             and not (node.native_role == "TreeItem" and "expand" in native_actions)
         ):
             return ACTION_NAVIGATE
@@ -335,6 +528,12 @@ class ExplorationSafetyPolicy:
             return ACTION_OPEN_MENU
         if "expand" in native_actions:
             return ACTION_EXPAND
+        if (
+            node.native_role in ACTIVATABLE_ROLES
+            and "invoke" in native_actions
+            and not (node.native_role == SPLIT_BUTTON_ROLE and "show_menu" in native_actions)
+        ):
+            return ACTION_ACTIVATE if self.allow_activate else None
         if node.native_role in MENU_OPENER_ROLES and native_actions & {"show_menu", "invoke"}:
             if node.native_role in MENU_ITEM_ROLES:
                 if self.allow_dialogs and str(node.name or "").rstrip().endswith(ELLIPSIS_SUFFIXES):
@@ -724,7 +923,7 @@ def _similarity(a: FrozenSet[Any], b: FrozenSet[Any]) -> float:
     return float(len(a & b)) / float(union) if union else 1.0
 
 
-class _ExplorationAbort(Exception):
+class ExplorationAbort(Exception):
     """Parada segura de la exploracion con motivo."""
 
 
@@ -783,6 +982,9 @@ class DeepUIExplorer:
         self._stop_event = threading.Event()
         self._wait_event = threading.Event()
         self._baseline_windows: FrozenSet[int] = frozenset()
+        # Ventanas que han aparecido justo tras una accion: solo esas se cierran. Las demas las ha
+        # abierto el usuario mientras tanto (varias aplicaciones comparten ApplicationFrameHost).
+        self._opened_windows: Set[int] = set()
         self._main_window_id: int = 0
         self._pid: Optional[int] = None
         self._started_at = 0.0
@@ -790,6 +992,7 @@ class DeepUIExplorer:
         self._actions = 0
         self._performed_log: List[Dict[str, Any]] = []
         self.interaction = interaction
+        self.policy.clicks_list_items = interaction == INTERACTION_CLICK
         self.reset_root = reset_root
         self._pointer_verifier = pointer_verifier
         self._last_evidence: Dict[str, Any] = {}
@@ -902,6 +1105,12 @@ class DeepUIExplorer:
             previous = current
         return previous
 
+    def _observe_after(self, before: _ObservedState) -> _ObservedState:
+        """Observa tras una accion y anota las ventanas que ha abierto."""
+        after = self._observe()
+        self._opened_windows |= after.window_ids - before.window_ids
+        return after
+
     def _state_node(self, observed: _ObservedState, depth: int) -> UIStateNode:
         visible = []
         for node in observed.nodes():
@@ -945,6 +1154,9 @@ class DeepUIExplorer:
             for node in tree.nodes:
                 if self._matches(node, ref, tree):
                     matches.append(node)
+        if len(matches) > 1 and ref.get("name"):
+            # En Qt, los controles hermanos sin objectName y los elementos de una lista comparten identificador.
+            matches = [node for node in matches if node.name == ref["name"]] or matches
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -975,18 +1187,45 @@ class DeepUIExplorer:
             if "expand" in native:
                 return "expand"
             return "invoke"
-        if action == ACTION_OPEN_DIALOG:
+        if action in (ACTION_OPEN_DIALOG, ACTION_ACTIVATE):
             return "invoke"
-        raise _ExplorationAbort("accion sin traduccion nativa: %s" % action)
+        raise ExplorationAbort("accion sin traduccion nativa: %s" % action)
+
+    @staticmethod
+    def _inside_window(node: AccessibilityNode, tree: AccessibilityTree) -> bool:
+        """La caja del elemento esta entera dentro de la de su ventana."""
+        window_box = tree.nodes[0].bbox if tree.nodes else None
+        return window_box is not None and node.bbox is not None and window_box.contains_rect(node.bbox)
+
+    def _allowed_here(
+        self, node: AccessibilityNode, action: str, tree: Optional[AccessibilityTree]
+    ) -> Tuple[bool, str]:
+        """Politica mas lo que depende del sitio: contenedor y limites de la ventana."""
+        allowed, why = self.policy.is_allowed(node, action)
+        if not allowed or tree is None:
+            return allowed, why
+        if node.node_id in title_bar_nodes(tree):
+            return False, "de la barra de titulo, que es del sistema"
+        if action not in (ACTION_NAVIGATE, ACTION_ACTIVATE):
+            return allowed, why
+        ancestors = tree.ancestors_of(node.node_id)
+        if {ancestor.native_role for ancestor in ancestors} & VALUE_CONTAINER_ROLES:
+            return False, "opcion de un desplegable: seleccionarla cambiaria un valor"
+        if action == ACTION_NAVIGATE and not self.policy.in_navigation_container(ancestors):
+            return False, "fuera de un contenedor de navegacion permitido"
+        if action == ACTION_ACTIVATE and not self._inside_window(node, tree):
+            return False, "fuera de la ventana de la aplicacion"
+        return True, why
 
     def _perform(self, node: AccessibilityNode, action: str) -> None:
         allowed, reason = self.policy.is_allowed(node, action)
         if not allowed:
             # Defensa en profundidad: nunca se ejecuta algo que la politica rechaza.
-            raise _ExplorationAbort("accion rechazada por la politica en ejecucion: %s" % reason)
+            raise ExplorationAbort("accion rechazada por la politica en ejecucion: %s" % reason)
         native_action = self._native_action_for(node, action)
         window_id = int(node.window_id or self._main_window_id)
-        if self.interaction == INTERACTION_CLICK and action in CLICK_ACTIONS:
+        opens_split_menu = action == ACTION_OPEN_MENU and node.native_role == SPLIT_BUTTON_ROLE
+        if self.interaction == INTERACTION_CLICK and action in CLICK_ACTIONS and not opens_split_menu:
             self._click_node(node, action, window_id)
             return
         self._actions += 1
@@ -998,7 +1237,7 @@ class DeepUIExplorer:
         })
         result = self.adapter.perform_accessibility_action(window_id, node.node_id, native_action)
         if not result.ok:
-            raise _ExplorationAbort(
+            raise ExplorationAbort(
                 "la accion %s sobre %r fallo: %s"
                 % (action, node.name or node.identifier, result.error)
             )
@@ -1021,9 +1260,9 @@ class DeepUIExplorer:
 
         box = node.bbox
         if box is None or not box.is_valid():
-            raise _ExplorationAbort("el elemento %r no tiene caja para hacer clic" % (node.name or node.identifier))
+            raise ExplorationAbort("el elemento %r no tiene caja para hacer clic" % (node.name or node.identifier))
         if not self._foreground_is_own():
-            raise _ExplorationAbort("la ventana explorada no esta en primer plano: no se hace clic")
+            raise ExplorationAbort("la ventana explorada no esta en primer plano: no se hace clic")
         space = CoordinateSpace.from_value(getattr(self.adapter, "desktop_space", "DESKTOP_PIXELS"))
         x = (float(box.left) + float(box.right)) / 2.0
         y = (float(box.top) + float(box.bottom)) / 2.0
@@ -1041,7 +1280,7 @@ class DeepUIExplorer:
         }
         self._last_evidence = evidence
         if not evidence["pointer_ok"]:
-            raise _ExplorationAbort(
+            raise ExplorationAbort(
                 "coordenadas no verificadas para %r: %s" % (node.name or node.identifier, evidence["pointer_reason"])
             )
         self._actions += 1
@@ -1053,7 +1292,7 @@ class DeepUIExplorer:
         })
         result = self.adapter.click()
         if not result.ok:
-            raise _ExplorationAbort("el clic sobre %r fallo: %s" % (node.name or node.identifier, result.error))
+            raise ExplorationAbort("el clic sobre %r fallo: %s" % (node.name or node.identifier, result.error))
 
     def _foreground_is_own(self, observed: Optional[_ObservedState] = None) -> bool:
         if observed is not None and observed.foreground_pid is not None:
@@ -1106,6 +1345,8 @@ class DeepUIExplorer:
             attempts = [RETURN_SELECT_PREVIOUS_TAB]
         elif action == ACTION_OPEN_DIALOG:
             attempts = [RETURN_ESCAPE, RETURN_CLOSE_OPENED_WINDOW]
+        elif action == ACTION_ACTIVATE:
+            attempts = [RETURN_ESCAPE, RETURN_CLOSE_OPENED_WINDOW, RETURN_BACK]
 
         for method in attempts:
             ok = False
@@ -1127,12 +1368,38 @@ class DeepUIExplorer:
                 ok = self._restore_previous_tab(expected, current, node_ref, action)
             elif method == RETURN_CLOSE_OPENED_WINDOW:
                 ok = bool(self._close_new_windows(current, expected.window_ids))
+            elif method == RETURN_BACK:
+                ok = self._press_back(current)
             if not ok:
                 continue
             current = self._observe()
             if self._returned(expected, current):
                 return True, method, current
         return False, "+".join(attempts) or "none", current
+
+    @staticmethod
+    def _is_back_button(node: AccessibilityNode) -> bool:
+        return (
+            node.native_role in ACTIVATABLE_ROLES
+            and "invoke" in node.actions
+            and node.enabled and node.visible and not node.offscreen
+            and (
+                _normalize_text(node.name) in BACK_LABELS
+                or _normalize_text(node.identifier).replace(" ", "") in BACK_IDENTIFIERS
+            )
+        )
+
+    def _press_back(self, current: _ObservedState) -> bool:
+        """Pulsa el boton atras de la propia aplicacion si hay uno y solo uno."""
+        buttons = [node for node in current.nodes() if self._is_back_button(node)]
+        if len(buttons) != 1:
+            return False
+        try:
+            self._perform(buttons[0], ACTION_ACTIVATE)
+        except ExplorationAbort as exc:
+            logger.debug("[EXPLORACION] boton atras no utilizable: %s", exc)
+            return False
+        return True
 
     def _restore_previous_tab(
         self,
@@ -1176,7 +1443,7 @@ class DeepUIExplorer:
         """Cierra (sin forzar) solo ventanas del proceso abiertas durante la exploracion."""
         closed: List[int] = []
         for wid in sorted(observed.window_ids - baseline):
-            if wid == self._main_window_id or wid in self._baseline_windows:
+            if wid == self._main_window_id or wid in self._baseline_windows or wid not in self._opened_windows:
                 continue
             try:
                 result = self.adapter.close_window(wid)
@@ -1214,13 +1481,13 @@ class DeepUIExplorer:
         for step in path:
             reason = self._check_budget()
             if reason:
-                raise _ExplorationAbort(reason)
+                raise ExplorationAbort(reason)
             node = self._locate(current, step["element_ref"])
             if node is None:
-                raise _ExplorationAbort("no se reencontro el elemento %r al reproducir la ruta" % step["element_ref"].get("name"))
+                raise ExplorationAbort("no se reencontro el elemento %r al reproducir la ruta" % step["element_ref"].get("name"))
             stack.append((current, step["element_ref"], step["action"]))
             self._perform(node, step["action"])
-            current = self._observe()
+            current = self._observe_after(current)
         return current, stack
 
     def _unwind(
@@ -1243,7 +1510,7 @@ class DeepUIExplorer:
             if not ok and root is not None and self._returned(root, current):
                 return current
             if not ok:
-                raise _ExplorationAbort(
+                raise ExplorationAbort(
                     "no se pudo volver al estado anterior tras %s sobre %r (metodo %s)"
                     % (action, ref.get("name") or ref.get("identifier"), method)
                 )
@@ -1264,7 +1531,7 @@ class DeepUIExplorer:
     def _has_safe_candidates(self, state: _ObservedState, parent: _ObservedState) -> bool:
         for node in self._new_nodes(state, parent):
             action = self.policy.candidate_action(node)
-            if action is not None and self.policy.is_allowed(node, action)[0]:
+            if action is not None and self._allowed_here(node, action, state.tree_for(node))[0]:
                 return True
         return False
 
@@ -1287,10 +1554,13 @@ class DeepUIExplorer:
 
     @staticmethod
     def element_key(node: AccessibilityNode, tree: Optional[AccessibilityTree] = None) -> str:
-        """Clave estable de un elemento dentro de un estado (sin coordenadas)."""
+        """Clave de un elemento dentro de un estado (sin coordenadas).
+
+        Lleva el nombre ademas del identificador, que pueden compartir varios
+        (ver ``_locate``): sin el, el mapa pulsaba el primero de la lista.
+        """
         ref = element_reference(node, tree)
-        return "%s|%s|%s" % (ref.get("identifier") or ref.get("name") or "", ref.get("native_role") or "",
-                             ref.get("parent_name") or "")
+        return "|".join(str(ref.get(field) or "") for field in ("identifier", "name", "native_role", "parent_name"))
 
     def _physical_snapshot(self, observed: _ObservedState, depth: int) -> Dict[str, Any]:
         """Elementos interactivos visibles del estado con su caja real.
@@ -1334,7 +1604,7 @@ class DeepUIExplorer:
                 action = self.policy.candidate_action(node)
                 record["exploration_action"] = action
                 if action is not None:
-                    allowed, why = self.policy.is_allowed(node, action)
+                    allowed, why = self._allowed_here(node, action, tree)
                     record["exploration_allowed"] = bool(allowed)
                     if not allowed:
                         record["exploration_blocked_reason"] = why
@@ -1366,22 +1636,22 @@ class DeepUIExplorer:
     def _reset_to_root(self, root: _ObservedState) -> _ObservedState:
         """Reinicia la aplicacion propia y comprueba que queda en el estado raiz."""
         if self.reset_root is None:
-            raise _ExplorationAbort("transicion sin vuelta y sin reinicio disponible")
+            raise ExplorationAbort("transicion sin vuelta y sin reinicio disponible")
         self._actions += 1
         self._resets += 1
         self._performed_log.append({"action": RETURN_RESET, "native_action": "reset", "element_ref": {}})
         try:
             outcome = self.reset_root()
         except Exception as exc:
-            raise _ExplorationAbort("el reinicio de la aplicacion fallo: %s" % exc)
+            raise ExplorationAbort("el reinicio de la aplicacion fallo: %s" % exc)
         if not outcome:
-            raise _ExplorationAbort("no se pudo reiniciar la aplicacion para volver a la raiz")
+            raise ExplorationAbort("no se pudo reiniciar la aplicacion para volver a la raiz")
         window_id, pid = outcome
         self._main_window_id = int(window_id)
         self._pid = int(pid) if pid else None
         observed = self._observe()
         if observed.state_id != root.state_id and not self._returned(root, observed):
-            raise _ExplorationAbort("tras reiniciar, la aplicacion no esta en el estado raiz")
+            raise ExplorationAbort("tras reiniciar, la aplicacion no esta en el estado raiz")
         self._baseline_windows = observed.window_ids
         return observed
 
@@ -1410,6 +1680,7 @@ class DeepUIExplorer:
             raise ValueError("mode='branch' requiere target_ref")
 
         self._stop_event.clear()
+        self._opened_windows = set()
         self._main_window_id = int(window_id)
         self._pid = int(pid) if pid else None
         self._started_at = time.monotonic()
@@ -1487,7 +1758,11 @@ class DeepUIExplorer:
 
                 current, stack = self._replay(root, path)
                 parent_state = stack[-1][0] if stack else None
-                candidates = self._new_nodes(current, parent_state)
+                # Los botones, al final: son los que mas pueden mover la interfaz.
+                candidates = sorted(
+                    self._new_nodes(current, parent_state),
+                    key=lambda n: self.policy.candidate_action(n) == ACTION_ACTIVATE,
+                )
 
                 interrupted = False
                 for node in candidates:
@@ -1507,20 +1782,7 @@ class DeepUIExplorer:
                     ref = element_reference(node, tree)
                     if self._already_explored(state_map, current.state_id, action, ref):
                         continue
-                    allowed, why = self.policy.is_allowed(node, action)
-                    if allowed and action == ACTION_NAVIGATE and tree is not None:
-                        contenedor = next(
-                            (a for a in tree.ancestors_of(node.node_id) if a.native_role in VALUE_CONTAINER_ROLES),
-                            None,
-                        )
-                        if contenedor is not None:
-                            allowed, why = False, "opcion de un desplegable: seleccionarla cambiaria un valor"
-                        elif self.policy.navigation_containers is not None and not any(
-                            (a.name or "").strip().casefold() in self.policy.navigation_containers
-                            or (a.identifier or "").strip().casefold() in self.policy.navigation_containers
-                            for a in tree.ancestors_of(node.node_id)
-                        ):
-                            allowed, why = False, "fuera de un contenedor de navegacion permitido"
+                    allowed, why = self._allowed_here(node, action, tree)
                     if not allowed:
                         key = json.dumps(ref, sort_keys=True)
                         if key not in skipped_keys:
@@ -1536,19 +1798,19 @@ class DeepUIExplorer:
                         continue
                     try:
                         self._perform(live, action)
-                    except _ExplorationAbort as exc:
-                        probe = self._observe()
+                    except ExplorationAbort as exc:
+                        probe = self._observe_after(current)
                         if self._returned(current, probe):
                             # La accion fallo sin cambiar la interfaz: se registra y se sigue.
                             result.errors.append(str(exc))
                             current = probe
                             continue
                         raise
-                    after = self._observe()
+                    after = self._observe_after(current)
                     if self._main_window_id not in after.window_ids:
-                        raise _ExplorationAbort("la ventana principal desaparecio tras %s" % action)
+                        raise ExplorationAbort("la ventana principal desaparecio tras %s" % action)
                     if after.foreground_pid is not None and self._pid is not None and after.foreground_pid != self._pid:
-                        raise _ExplorationAbort("una ventana de otro proceso paso a primer plano tras %s" % action)
+                        raise ExplorationAbort("una ventana de otro proceso paso a primer plano tras %s" % action)
 
                     evidence = dict(self._last_evidence)
                     evidence.update({
@@ -1558,6 +1820,10 @@ class DeepUIExplorer:
                         "new_windows": len(after.window_ids) - len(current.window_ids),
                         "element_key": self.element_key(live, current.tree_for(live)),
                     })
+                    visual_change = getattr(self.adapter, "last_change", None)
+                    if evidence["changed"] and isinstance(visual_change, dict):
+                        # Exploracion visual: que zona cambio y que controles.
+                        evidence["visual_change"] = dict(visual_change)
                     if after.state_id == current.state_id:
                         # Accion ejecutada sin cambio observable: se registra
                         # como bucle sobre el mismo estado (contrato del mapa)
@@ -1595,7 +1861,7 @@ class DeepUIExplorer:
                         evidence=evidence,
                     ))
                     if not ok:
-                        raise _ExplorationAbort(
+                        raise ExplorationAbort(
                             "no se pudo volver al estado anterior tras %s sobre %r"
                             % (action, ref.get("name") or ref.get("identifier"))
                         )
@@ -1621,11 +1887,11 @@ class DeepUIExplorer:
                     frontier.appendleft(path)
                 try:
                     self._unwind(stack, current, root)
-                except _ExplorationAbort:
+                except ExplorationAbort:
                     if self.reset_root is None:
                         raise
                     root = self._reset_to_root(root)
-        except _ExplorationAbort as exc:
+        except ExplorationAbort as exc:
             self._recover(result, str(exc))
         except Exception as exc:  # error inesperado: parada segura igualmente
             logger.exception("[EXPLORACION] error inesperado")
@@ -1663,6 +1929,12 @@ __all__ = [
     "FORBIDDEN_TERMS_ES",
     "FORBIDDEN_TERMS_EN",
     "ACTION_NAVIGATE",
+    "ACTION_ACTIVATE",
+    "ACTIVATE_FORBIDDEN_TERMS",
+    "LEVEL_SAFE",
+    "LEVEL_NAVIGATION",
+    "LEVEL_BROAD",
+    "EXPLORATION_LEVELS",
     "INTERACTION_ACCESSIBILITY",
     "INTERACTION_CLICK",
     "NAVIGATION_ROLES",
@@ -1675,6 +1947,8 @@ __all__ = [
     "ExplorationCheckpoint",
     "ExplorationResult",
     "DeepUIExplorer",
+    "ExplorationAbort",
     "element_reference",
+    "title_bar_nodes",
     "persist_state_map_logically",
 ]

@@ -6,6 +6,7 @@ corresponda a un tipo de lanzamiento admitido (ejecutable .exe, acceso
 directo .lnk o URI de aplicacion con esquema conocido), sin lanzar nada.
 """
 import os
+import sys
 import tempfile
 from unittest.mock import patch
 
@@ -105,3 +106,21 @@ class TestValidateLaunchDestination:
             assert result["destination"] == os.path.abspath(path)
         finally:
             os.unlink(path)
+
+
+@pytest.mark.parametrize("destino_interno, permitido", [(None, False), (sys.executable, True)])
+def test_un_acceso_directo_solo_se_abre_si_se_sabe_a_que_programa_lleva(tmp_path, monkeypatch, destino_interno, permitido):
+    """Un .lnk puede llevar a un .bat o a una consola .msc: sin poder verlo, no se abre."""
+    import src.hands.apps.application_launch_classifier as clasificador
+
+    acceso = tmp_path / "Programa.lnk"
+    acceso.write_bytes(b"L")
+    monkeypatch.setattr(clasificador, "resolver_target_acceso_directo", lambda ruta: destino_interno)
+    preflight = ApplicationPreflight()
+    monkeypatch.setattr(preflight, "_executable_decision", lambda *args: preflight._result(allowed=True, reason="ok"))
+
+    decision = preflight.check_launch_target({"name": "Programa"}, str(acceso))
+
+    assert decision["allowed"] is permitido
+    if not permitido:
+        assert decision["blocked_by"] == "launch_destination_invalid"

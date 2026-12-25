@@ -58,6 +58,7 @@ import atexit
 import ctypes
 import json
 import os
+import tempfile
 import subprocess
 import sys
 import time
@@ -84,7 +85,7 @@ from src.eyes.detection.visual_ui_detector_fusion import (
     SOURCE_UIA,
     SOURCE_QWEN3VL,
 )
-from src.core.ui_element_model import UIElementData
+from src.core.ui_element_model import CLASSIFICATION_ACTIONABLE_PATTERNS, UIElementData
 
 from tests.fixtures.gui_calibration_app.controls import (
     CONTROL_SPECS,
@@ -265,7 +266,7 @@ def _elemento_a_candidato_uia(elem: UIAutomationElement, hwnd: int, pid: int) ->
     patrones = set(elem.patterns or [])
     interactivo = bool(
         elem.visible and elem.is_enabled and not elem.is_offscreen
-        and any(p in patrones for p in ("Invoke", "Value", "Toggle", "Selection", "ExpandCollapse", "Scroll", "Window", "Transform"))
+        and not patrones.isdisjoint(CLASSIFICATION_ACTIONABLE_PATTERNS)
     )
     nombre = (elem.automation_id or "").split(".")[-1] if elem.automation_id else (elem.name or "element")
     element = UIElementData(
@@ -1073,7 +1074,7 @@ class TestHarnessCalibracionPrecisionReal(unittest.TestCase):
             },
             "resultados_por_fuente": [r.a_dict() for r in resultados],
         }
-        informe_path = os.path.join(os.path.dirname(__file__), "informe_ui_calibracion_accuracy.json")
+        informe_path = os.path.join(tempfile.gettempdir(), "informe_ui_calibracion_accuracy.json")
         try:
             with open(informe_path, "w", encoding="utf-8") as f:
                 json.dump(informe, f, ensure_ascii=True, indent=2)
@@ -1685,7 +1686,7 @@ class TestMatrizControladaCalibracion(unittest.TestCase):
             informe["variantes_no_verificadas"].append(
                 "Equipo con %d monitor(es) a escala(s) %s; otras escalas y monitores no disponibles quedan NO VERIFICADO." % (
                     num_monitores, escalas_vistas))
-        informe_path = os.path.join(os.path.dirname(__file__), "informe_matriz_controlada_calibracion.json")
+        informe_path = os.path.join(tempfile.gettempdir(), "informe_matriz_controlada_calibracion.json")
         try:
             with open(informe_path, "w", encoding="utf-8") as f:
                 json.dump(informe, f, ensure_ascii=True, indent=2)

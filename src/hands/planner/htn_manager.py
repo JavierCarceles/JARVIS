@@ -35,10 +35,18 @@ logger = get_logger(__name__)
 
 
 # Tarea HTN -> (accion registrada en ActionRegistry, parametro que recibe el
-# objetivo del Goal). Solo tareas con accion real; las demas (navegar, activar
-# ventana, resolver entidad...) se completan en FASES 4 y 14.
+# objetivo del Goal). Solo tareas con accion real.
 HTN_TASK_ACTIONS = {
     "open_application": ("open_application", "app_name"),
+    "close_application": ("close_application", "app_name"),
+    "navigate_to_target": ("navigate_to_url", "url"),
+}
+
+# Segundos que puede tardar la accion real de una tarea antes de darla por
+# fallida (por defecto, ``TaskExecutionConfig.timeout_per_task``). Abrir una
+# aplicacion espera su ventana 15 s y reintenta una vez.
+HTN_TASK_TIMEOUTS = {
+    "open_application": 60.0,
 }
 
 
@@ -147,7 +155,10 @@ class HTNManager:
                 name="navigation_decomposition",
                 target_type="navigate",
                 strategy=TaskDecompositionStrategy.SEQUENTIAL,
-                decomposition_pattern=["prepare_navigator", "navigate_to_target"],
+                # Una sola hoja con accion registrada (navigate_to_url), que abre
+                # la direccion en el navegador del sistema. "prepare_navigator"
+                # no tenia accion y la jerarquia fallaba en ella.
+                decomposition_pattern=["navigate_to_target"],
                 preconditions=["browser_available"],
                 priority=1,
             ),
@@ -155,23 +166,29 @@ class HTNManager:
                 name="stream_opening_decomposition",
                 target_type="navigate_stream",
                 strategy=TaskDecompositionStrategy.SEQUENTIAL,
-                decomposition_pattern=[
-                    "resolve_entity",
-                    "prepare_navigator",
-                    "navigate_to_target",
-                ],
-                preconditions=["entity_available", "browser_available"],
+                # El objetivo ya trae la direccion resuelta de la entidad: no
+                # queda entidad que resolver ni estado que nadie escriba.
+                decomposition_pattern=["navigate_to_target"],
+                preconditions=["browser_available"],
                 priority=2,
+            ),
+            HTNDecompositionRule(
+                name="application_closing_decomposition",
+                target_type="close_application",
+                strategy=TaskDecompositionStrategy.SEQUENTIAL,
+                decomposition_pattern=["close_application"],
+                preconditions=["application_known"],
+                priority=1,
             ),
             HTNDecompositionRule(
                 name="application_opening_decomposition",
                 target_type="open_application",
                 strategy=TaskDecompositionStrategy.SEQUENTIAL,
-                decomposition_pattern=[
-                    "check_availability",
-                    "open_application",
-                    "activate_window",
-                ],
+                # Una sola hoja: la accion registrada open_application ya
+                # comprueba la disponibilidad (ApplicationPreflight), abre y
+                # verifica la ventana. "check_availability" y "activate_window"
+                # no tienen accion registrada y la jerarquia fallaba en la primera.
+                decomposition_pattern=["open_application"],
                 preconditions=["application_known"],
                 priority=1,
             ),
@@ -509,9 +526,8 @@ class HTNManager:
             Task("navigate_to_target", "Navegar al destino", "Navega a la URL objetivo"),
             Task("navigate_to_search_engine", "Navegar al motor de b\u00fasqueda", "Navega al motor de b\u00fasqueda"),
             Task("perform_search", "Realizar b\u00fasqueda", "Realiza una b\u00fasqueda"),
-            Task("check_availability", "Verificar disponibilidad", "Verifica disponibilidad"),
             Task("open_application", "Abrir aplicaci\u00f3n", "Abre la aplicaci\u00f3n"),
-            Task("activate_window", "Activar ventana", "Activa la ventana"),
+            Task("close_application", "Cerrar aplicaci\u00f3n", "Cierra la aplicaci\u00f3n"),
             Task("resolve_entity", "Resolver entidad", "Resuelve la entidad"),
         ]
         self.available_tasks = {task.id: task for task in tasks}
@@ -803,6 +819,11 @@ class HTNManager:
             return self._failed_result("unknown", "Objetivo inv\u00e1lido", current_state)
 
         state = self._normalize_state(current_state)
+        # Una cancelacion vale para el objetivo que estaba en curso: el siguiente
+        # no la hereda (4.7.3.1).
+        clear = getattr(self._get_task_executor(), "clear_cancellation", None)
+        if callable(clear):
+            clear()
         with self._lock:
             self.status = HTNStatus.EXECUTING
             self.start_time = time.perf_counter()
@@ -820,8 +841,9 @@ class HTNManager:
                     message = f"{message}: {failure['message']}"
                 result = self._failed_result(goal.id, message, state)
                 result.result = {"decomposition_failure": failure}
-                if callable(getattr(goal, "record_result", None)):
-                    goal.record_result(False, error=message)
+                missing = self.record_goal_not_started(goal, failure, message)
+                if missing is not None:
+                    result.result.update({"blocked": True, "missing": missing})
                 self.status = HTNStatus.FAILED
                 self._record_execution(goal, [], result, time.perf_counter() - started)
                 return result
@@ -851,6 +873,8 @@ class HTNManager:
         except Exception as exc:
             self.status = HTNStatus.FAILED
             logger.exception("[HTN] Fallo la jerarquia del objetivo %s", goal.id)
+            if callable(getattr(goal, "record_result", None)):
+                goal.record_result(False, error=str(exc))  # si no, se quedaria "executing" para siempre
             result = self._failed_result(goal.id, str(exc), state)
             self._record_execution(goal, [], result, time.perf_counter() - started)
             return result
@@ -875,6 +899,27 @@ class HTNManager:
         self, rule: HTNDecompositionRule, current_state: Dict[str, Any]
     ) -> bool:
         return not self._unmet_preconditions(rule, current_state)
+
+    @staticmethod
+    def record_goal_not_started(goal: Any, failure: Dict[str, Any], message: str) -> Optional[List[str]]:
+        """Anota en el Goal por que no se pudo descomponer (11.6).
+
+        Si lo que falta son precondiciones, el objetivo queda ``blocked`` y se
+        devuelve lo que falta: no ha fallado nada y se puede volver a pedir
+        cuando se cumplan. En cualquier otro caso queda ``failed`` y se
+        devuelve None.
+        """
+        if failure.get("reason") == "preconditions_unmet" and callable(getattr(goal, "mark_blocked", None)):
+            missing: List[str] = []
+            for rule in failure.get("rules_evaluated", []) or []:
+                for item in (rule.get("unmet_preconditions", []) if isinstance(rule, dict) else []):
+                    if str(item) not in missing:
+                        missing.append(str(item))
+            goal.mark_blocked("preconditions_unmet", missing)
+            return missing
+        if callable(getattr(goal, "record_result", None)):
+            goal.record_result(False, error=message)
+        return None
 
     def _condition_holds(self, condition: str, state: Dict[str, Any]) -> bool:
         """Evalua una precondicion contra el estado real (4.3.2.2 / 4.4.2.1)."""
@@ -973,9 +1018,17 @@ class HTNManager:
                 parameters = self._as_dict(metadata.get("parameters", {}))
                 parameters.setdefault(parameter_name, target.strip())
                 metadata["parameters"] = parameters
+                if pattern_id in HTN_TASK_TIMEOUTS:
+                    metadata.setdefault("timeout_seconds", HTN_TASK_TIMEOUTS[pattern_id])
             elif mapping is None:
                 metadata["action_unmapped"] = (
                     "sin accion registrada para la tarea HTN %s" % pattern_id
+                )
+            else:
+                # Hay accion, pero el destino del Goal no es un texto que darle:
+                # sin esta marca la tarea se delegaria por su id.
+                metadata["action_unmapped"] = (
+                    "la tarea HTN %s necesita un destino de texto en el objetivo" % pattern_id
                 )
         # Task del modelo canonico no declara metadata/parameters, se anexan de
         # forma compatible para conservar datos auxiliares de las integraciones.
@@ -1081,11 +1134,14 @@ class HTNManager:
             parent=goal.id,
         )
         tasks = [root]
-        previous = root.id
+        # La primera hoja no depende del contenedor: se completa al final, y el
+        # ejecutor exige cada dependencia ya completada.
+        previous: Optional[str] = None
         for pattern_id in rule.decomposition_pattern:
             task = self._task_from_pattern(goal, pattern_id, root.id)
             task.id = f"{task.id}_loop"
-            task.dependencies.append(previous)
+            if previous is not None:
+                task.dependencies.append(previous)
             tasks.append(task)
             previous = task.id
         return tasks

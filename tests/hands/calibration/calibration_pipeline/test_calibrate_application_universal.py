@@ -213,7 +213,30 @@ class TestCalibrateApplicationLaunchFailed:
             "policy": "product",
             "depth": "surface",
             "branch_ref": None,
+            "exploration_level": None,
         }
+
+
+class TestCalibrateApplicationSegunElCatalogo:
+    def test_una_pagina_web_se_rechaza_sin_abrirla(self, monkeypatch):
+        manager, pipeline = _manager_con_pipeline_falso(report=None)
+        monkeypatch.setattr(manager, "_catalog_entry", lambda nombre: SimpleNamespace(
+            name="YouTube", type="application", url="https://www.youtube.com", executable=None))
+
+        resultado = manager.calibrate_application("youtube")
+
+        assert resultado.success is False
+        assert "p\u00e1gina web" in str(resultado.error)
+        assert pipeline.calls == []
+
+    def test_se_guarda_con_el_nombre_del_catalogo_y_se_abre_con_el_que_se_ha_dicho(self, monkeypatch):
+        """"Navegador chrome" es un alias de Google Chrome: el Planner busca por el nombre."""
+        manager, _pipeline = _manager_con_pipeline_falso(report=None)
+        monkeypatch.setattr(manager, "_catalog_entry", lambda nombre: SimpleNamespace(name="Google Chrome"))
+
+        aplicacion = manager._pipeline_application("navegador chrome")
+
+        assert (aplicacion["name"], aplicacion["app_key"]) == ("navegador chrome", "chrome")
 
 
 class TestCalibrateApplicationWindowPreparationFailed:
@@ -323,6 +346,25 @@ class TestCalibrateApplicationElevatedProcess:
         assert decision.allowed is True
         assert manager._is_elevation_risk_application("Notepad") is False
 
+    def test_con_la_calibracion_desactivada_en_la_configuracion_no_se_toca_nada(self):
+        """``calibration.enabled = false`` corta antes de abrir, capturar o guardar (12.2.1)."""
+        manager, adapter, launcher, store = _manager_con_pipeline_real_vigilado()
+        manager.calibration_config.enabled = False
+
+        result = manager.calibrate_application({"name": "Notepad", "app_id": ""})
+
+        assert result.success is False
+        assert "desactivada" in str(result.error)
+        assert result.calibration_data["report"]["stage_failed"] == STAGE_PREFLIGHT
+        assert adapter.mock_calls == []
+        assert launcher.mock_calls == []
+        assert store.mock_calls == []
+
+    def test_con_la_calibracion_activada_el_filtro_la_permite(self):
+        manager = _make_manager()
+        manager.calibration_config.enabled = True
+        assert manager._calibration_policy_check({"name": "Notepad", "app_id": ""}).allowed is True
+
 
 class TestCalibrateApplicationNoElementsDetected:
     """3.8.6.2 - No se detectaron elementos interactivos."""
@@ -412,6 +454,19 @@ class TestCalibrateApplicationDeep:
         assert len(pipeline.calls) == 1
         assert pipeline.calls[0][1]["monitor_reference"] == 2
         assert pipeline.calls[0][1]["depth"] == "deep"
+
+    @pytest.mark.parametrize("nivel", [None, "navegacion", "amplia"])
+    def test_calibrate_application_deep_pasa_el_nivel_de_exploracion(self, nivel):
+        """El nivel elegido por el usuario llega tal cual al pipeline (3.8.6.16.1)."""
+        report = CalibrationReport(app_id="testapp", app_name="TestApp")
+        report.success = True
+        manager, pipeline = _manager_con_pipeline_falso(report=report)
+        manager.calibrate_application_deep({"name": "TestApp", "app_id": "test"}, exploration_level=nivel)
+        assert pipeline.calls[0][1]["exploration_level"] == nivel
+
+    def test_un_nivel_de_exploracion_desconocido_se_rechaza(self):
+        with pytest.raises(ValueError, match="exploration_level"):
+            UICalibrationPipeline().calibrate("TestApp", depth="deep", exploration_level="total")
 
     def test_calibrate_application_deep_no_encontrada_retorna_error(self):
         """calibrate_application_deep con nombre vacio retorna error sin tocar el pipeline."""

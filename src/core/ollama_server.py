@@ -149,13 +149,38 @@ def server_responds(host: Optional[str] = None, timeout: float = 2.0) -> bool:
         return False
 
 
+def list_models(host: Optional[str] = None, timeout: float = 3.0) -> Optional[List[str]]:
+    """Nombres de los modelos descargados en el servidor; None si no se pudo leer la lista."""
+    url = _probe_base(resolve_host(host))
+    try:
+        with _NO_PROXY_OPENER.open(url + "/api/tags", timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", "replace") or "{}")
+        models = data.get("models") if isinstance(data, dict) else None
+        return [str(item.get("name") or item.get("model") or "") for item in models or [] if isinstance(item, dict)]
+    except Exception as exc:
+        logger.debug("[OLLAMA] No se pudo leer la lista de modelos de %s: %s", url, exc)
+        return None
+
+
+def missing_models(required: Sequence[str], installed: Sequence[str]) -> List[str]:
+    """Modelos de ``required`` que no estan en ``installed`` ("llama3" vale tambien como "llama3:latest")."""
+    present = set(installed)
+    return [name for name in required if name not in present and (":" in name or name + ":latest" not in present)]
+
+
 # ============================================================================
 # EJECUTABLE Y PROCESOS
 # ============================================================================
 
 
+# La aplicacion de macOS trae el programa dentro y no siempre lo enlaza en el PATH.
+_MACOS_LOCATIONS = (
+    "/Applications/Ollama.app/Contents/Resources/ollama", "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama",
+)
+
+
 def find_ollama_executable() -> Optional[str]:
-    """Ruta del ejecutable ``ollama``: el del PATH o, si no esta, la instalacion por usuario.
+    """Ruta del ejecutable ``ollama``: el del PATH o, si no esta, donde lo deja cada instalacion.
 
     La instalacion oficial por usuario de Windows deja el programa en
     ``%LOCALAPPDATA%/Programs/Ollama`` y lo anade al PATH, pero una consola
@@ -164,12 +189,11 @@ def find_ollama_executable() -> Optional[str]:
     found = shutil.which("ollama")
     if found:
         return found
+    candidates = [Path(location) for location in _MACOS_LOCATIONS] if sys.platform == "darwin" else []
     local_appdata = os.environ.get("LOCALAPPDATA")
     if local_appdata:
-        candidate = Path(local_appdata) / "Programs" / "Ollama" / "ollama.exe"
-        if candidate.is_file():
-            return str(candidate)
-    return None
+        candidates.insert(0, Path(local_appdata) / "Programs" / "Ollama" / "ollama.exe")
+    return next((str(candidate) for candidate in candidates if candidate.is_file()), None)
 
 
 def _same_process(pid: Optional[int], create_time: Optional[float]) -> Optional[psutil.Process]:

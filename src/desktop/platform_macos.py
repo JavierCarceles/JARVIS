@@ -80,8 +80,12 @@ Limitaciones conocidas:
   verificable): el consumidor compara el fingerprint de topologia antes de
   cada accion espacial.
 * El bloqueo de pantalla se lee de ``CGSessionCopyCurrentDictionary``; la clave
-  ``CGSSessionScreenIsLocked`` no esta documentada por Apple: si falta, la
-  comprobacion queda en ``unknown_checks``.
+  ``CGSSessionScreenIsLocked`` no esta documentada por Apple y solo aparece
+  mientras la pantalla esta bloqueada. Con la pantalla bloqueada, ademas, la
+  aplicacion en primer plano es ``loginwindow`` (``secure_desktop``).
+* La ventana del Dock ocupa el monitor entero en una capa superior y deja pasar
+  el raton fuera de su franja: quien recibe un clic se pregunta a AX
+  (``AXUIElementCopyElementAtPosition``), no solo a la geometria.
 * Los codigos de tecla son posiciones fisicas ANSI (``kVK_ANSI_*``); con otra
   distribucion de teclado los atajos usan la tecla en esa posicion fisica.
 * En macOS 14+ la activacion cooperativa puede negar el primer plano: el
@@ -100,6 +104,7 @@ from src.desktop.accessibility_model import (
     AccessibilityNode,
     AccessibilityTree,
     build_tree,
+    name_ax_rows,
     normalize_ax_attributes,
 )
 from src.desktop.native_imports import NativeDependencyUnavailable
@@ -154,6 +159,9 @@ _KCG_EVENT_LEFT_UP = 2
 _KCG_EVENT_RIGHT_DOWN = 3
 _KCG_EVENT_RIGHT_UP = 4
 _KCG_EVENT_MOUSE_MOVED = 5
+_KCG_EVENT_LEFT_DRAGGED = 6
+_KCG_EVENT_RIGHT_DRAGGED = 7
+_KCG_EVENT_OTHER_DRAGGED = 27
 _KCG_EVENT_OTHER_DOWN = 25
 _KCG_EVENT_OTHER_UP = 26
 # CGMouseButton
@@ -473,10 +481,40 @@ class MacNativeBoundary:
             "terminated": bool(app.isTerminated()),
         }
 
+    def _ax_focused_pid(self) -> Optional[int]:
+        """API: ``AXFocusedApplication`` del elemento AX del sistema."""
+        try:
+            services = _import("ApplicationServices")
+            err, app = self._ax_copy(services, services.AXUIElementCreateSystemWide(), "AXFocusedApplication")
+            return self.ax_element_pid(app) if err == AX_ERROR_SUCCESS and app is not None else None
+        except Exception as exc:
+            logger.debug("AXFocusedApplication: %s", exc)
+            return None
+
+    def _front_window_pid(self) -> Optional[int]:
+        """Proceso de la ventana normal (capa 0) que esta mas adelante."""
+        try:
+            return next((entry["pid"] for entry in self.window_list("on_screen")
+                         if entry["layer"] == 0 and entry["alpha"] > 0), None)
+        except Exception as exc:
+            logger.debug("Primera ventana: %s", exc)
+            return None
+
     def frontmost_application(self) -> Optional[Dict[str, Any]]:
-        """API: ``NSWorkspace.sharedWorkspace().frontmostApplication()``."""
+        """API: ``AXFocusedApplication``; si no responde, la duena de la primera ventana normal.
+
+        ``NSWorkspace.frontmostApplication`` queda para cuando no hay ninguna:
+        solo actualiza su valor cuando gira el run loop del hilo principal, y en
+        un proceso Python sin interfaz se queda con la primera, que suele ser la
+        terminal desde la que corre JARVIS.
+        """
         AppKit = _import("AppKit")
-        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        pid = self._ax_focused_pid() or self._front_window_pid()
+        app = None
+        if pid is not None:
+            app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is None:
+            app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
         if app is None:
             return None
         return {
@@ -537,18 +575,18 @@ class MacNativeBoundary:
     def session_info(self) -> Optional[Dict[str, Any]]:
         """API: ``CGSessionCopyCurrentDictionary`` (``kCGSessionOnConsoleKey``).
 
-        La clave ``CGSSessionScreenIsLocked`` no esta documentada por Apple; se
-        devuelve solo si aparece en el diccionario.
+        macOS solo anade ``CGSSessionScreenIsLocked`` mientras la pantalla esta
+        bloqueada: que falte significa que no lo esta.
         """
         Quartz = _import("Quartz")
         info = Quartz.CGSessionCopyCurrentDictionary()
         if info is None:
             return None
         on_console_key = _const(Quartz, "kCGSessionOnConsoleKey", default="kCGSSessionOnConsoleKey")
-        result: Dict[str, Any] = {"on_console": bool(info.get(on_console_key, True))}
-        if "CGSSessionScreenIsLocked" in info:
-            result["screen_locked"] = bool(info.get("CGSSessionScreenIsLocked"))
-        return result
+        return {
+            "on_console": bool(info.get(on_console_key, True)),
+            "screen_locked": bool(info.get("CGSSessionScreenIsLocked", False)),
+        }
 
     # ------------------------------------------------------------------
     # Accesibilidad (AXUIElement)
@@ -661,6 +699,8 @@ class MacNativeBoundary:
                 attrs[flag] = bool(settable) if int(err) == AX_ERROR_SUCCESS else False
             except Exception:
                 attrs[flag] = False
+        if role == "AXRow":
+            attrs["_selected_settable"] = self.ax_is_settable(element, "AXSelected")
         if role in _AX_PRIVATE_VALUE_ROLES:
             # Escribir texto en campos del usuario nunca forma parte del contrato
             # de descubrimiento: el dato se conserva, el valor no se lee.
@@ -717,6 +757,12 @@ class MacNativeBoundary:
         if int(err) != AX_ERROR_SUCCESS:
             return None
         return int(pid)
+
+    def ax_is_settable(self, element: Any, attribute: str) -> bool:
+        """API: ``AXUIElementIsAttributeSettable``."""
+        services = _import("ApplicationServices")
+        err, settable = services.AXUIElementIsAttributeSettable(element, attribute, None)
+        return int(err) == AX_ERROR_SUCCESS and bool(settable)
 
     def ax_set_position(self, element: Any, x: float, y: float) -> int:
         """API: ``AXValueCreate(kAXValueCGPointType)`` + ``AXUIElementSetAttributeValue(kAXPositionAttribute)``."""
@@ -789,6 +835,22 @@ class MacNativeBoundary:
             None, event_type, Quartz.CGPoint(float(x), float(y)), cg_button
         )
         Quartz.CGEventSetIntegerValueField(event, _KCG_MOUSE_EVENT_CLICK_STATE, int(click_state))
+        Quartz.CGEventPost(_KCG_HID_EVENT_TAP, event)
+
+    def post_mouse_drag(self, x: float, y: float, button: str) -> None:
+        """API: ``CGEventCreateMouseEvent(kCGEvent*MouseDragged)`` + ``CGEventPost``.
+
+        Movimiento con el boton pulsado: con ``kCGEventMouseMoved`` las
+        aplicaciones no ven un arrastre.
+        """
+        Quartz = _import("Quartz")
+        if button == "right":
+            event_type, cg_button = _KCG_EVENT_RIGHT_DRAGGED, _KCG_BUTTON_RIGHT
+        elif button == "middle":
+            event_type, cg_button = _KCG_EVENT_OTHER_DRAGGED, _KCG_BUTTON_CENTER
+        else:
+            event_type, cg_button = _KCG_EVENT_LEFT_DRAGGED, _KCG_BUTTON_LEFT
+        event = Quartz.CGEventCreateMouseEvent(None, event_type, Quartz.CGPoint(float(x), float(y)), cg_button)
         Quartz.CGEventPost(_KCG_HID_EVENT_TAP, event)
 
     def post_scroll(self, amount: int, horizontal: bool) -> None:
@@ -1559,8 +1621,25 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
             entry, self._displays_or_empty(), frontmost, front_window, self._app_info(frontmost))
         return PlatformResult.success(info)
 
+    def _hit_pid(self, x: float, y: float) -> Optional[int]:
+        """PID que recibiria un clic en el punto segun AX; ``None`` si no se sabe."""
+        if not self._ax_trusted():
+            return None
+        try:
+            element = self.boundary.ax_element_at_position(float(x), float(y))
+            return self.boundary.ax_element_pid(element) if element is not None else None
+        except Exception as exc:
+            logger.debug("_hit_pid(%s, %s): %s", x, y, exc)
+            return None
+
+    def _lets_clicks_through(self, pid: int, rect: Rect, target: Rect) -> bool:
+        """True si, en el centro de la zona comun con ``target``, el clic no es de ``pid``."""
+        common = rect.intersection(target)
+        hit_pid = self._hit_pid(*common.center) if common is not None else None
+        return hit_pid is not None and hit_pid != pid
+
     def window_at_point(self, x: float, y: float) -> PlatformResult[Optional[WindowInfo]]:
-        """Ventana mas al frente que contiene el punto (incluidas capas superiores)."""
+        """Ventana que recibe el raton en el punto (incluidas capas superiores)."""
         operation = "window_at_point"
         try:
             entries = self.boundary.window_list("on_screen")
@@ -1568,15 +1647,19 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
             return self._native_error(operation, exc)
         frontmost = self._frontmost_pid()
         front_window = self._front_window_id_for_pid(entries, frontmost) if frontmost is not None else None
+        hit_pid = self._hit_pid(x, y)
         for entry in entries:
             if float(entry.get("alpha", 1.0)) <= 0:
                 continue
             rect = _rect_from_xywh(entry.get("bounds"))
-            if rect is not None and rect.contains_point(float(x), float(y)):
-                pid = int(entry.get("pid") or 0)
-                info = self._window_info_from_entry(
-                    entry, self._displays_or_empty(), frontmost, front_window, self._app_info(pid))
-                return PlatformResult.success(info)
+            if rect is None or not rect.contains_point(float(x), float(y)):
+                continue
+            pid = int(entry.get("pid") or 0)
+            if hit_pid is not None and pid != hit_pid and int(entry.get("layer", 0)) > 0:
+                continue  # capa superior que deja pasar el raton (la del Dock)
+            info = self._window_info_from_entry(
+                entry, self._displays_or_empty(), frontmost, front_window, self._app_info(pid))
+            return PlatformResult.success(info)
         return PlatformResult.success(None)
 
     def _ax_window_for(self, operation: str, window_id: int) -> Tuple[Optional[PlatformResult[Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -1603,12 +1686,13 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
         return None, entry, ax_window
 
     def _set_frame(self, operation: str, handle: Any, rect: Rect) -> Optional[PlatformResult[Any]]:
-        """Posicion, tamano y de nuevo posicion (el tamano puede limitarse por el monitor previo)."""
-        for step, call in (
-            ("posicion", lambda: self.boundary.ax_set_position(handle, rect.left, rect.top)),
-            ("tamano", lambda: self.boundary.ax_set_size(handle, rect.width, rect.height)),
-            ("posicion", lambda: self.boundary.ax_set_position(handle, rect.left, rect.top)),
-        ):
+        """Posicion, tamano y de nuevo posicion (el tamano puede limitarse por el monitor previo).
+
+        En una ventana de tamano fijo solo se aplica la posicion.
+        """
+        position = ("posicion", lambda: self.boundary.ax_set_position(handle, rect.left, rect.top))
+        size = ("tamano", lambda: self.boundary.ax_set_size(handle, rect.width, rect.height))
+        for step, call in (position, size, position) if self._is_resizable(handle) else (position,):
             try:
                 code = int(call())
             except Exception as exc:
@@ -1688,17 +1772,51 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
         if display is None:
             return self._fail(operation, PlatformErrorCode.NOT_FOUND, "No se pudo determinar el monitor de la ventana")
         self._remember_frame(window_id, entry)
+        if not self._is_resizable(handle):
+            return self._place_fixed_window(operation, window_id, handle, display)
         failed = self._set_frame(operation, handle, display.work_area)
         if failed is not None:
             return failed
         info = self._wait_bounds(window_id, lambda w: self._is_maximized(w.bounds, display))
-        if info is None or not self._is_maximized(info.bounds, display):
+        bounds = info.bounds if info is not None else None
+        if info is not None and self._is_maximized(bounds, display):
+            info.is_maximized = True
+            return PlatformResult.success(info, display_id=display.display_id)
+        if bounds is not None and display.work_area.contains_rect(bounds):
+            # Ajustes del Sistema solo crece a lo alto: cada aplicacion puede poner su limite.
+            return PlatformResult.success(info, display_id=display.display_id, resizable=False)
+        return self._fail(operation, PlatformErrorCode.VERIFICATION_FAILED,
+                          "La ventana no ocupa el area util del monitor tras ajustar su frame",
+                          expected=display.work_area.to_dict(), actual=bounds.to_dict() if bounds else None)
+
+    def _is_resizable(self, handle: Any) -> bool:
+        """Si no se puede saber se da por redimensionable: maximizar ya comprueba el efecto."""
+        try:
+            return bool(self.boundary.ax_is_settable(handle, "AXSize"))
+        except Exception as exc:
+            logger.debug("AXSize modificable: %s", exc)
+            return True
+
+    def _place_fixed_window(
+        self, operation: str, window_id: int, handle: Any, display: DisplayInfo
+    ) -> PlatformResult[WindowInfo]:
+        """Ventana de tamano fijo (Calculadora): la deja entera dentro del area util."""
+        work = display.work_area
+
+        def inside(window: Optional[WindowInfo]) -> bool:
+            return window is not None and window.bounds is not None and work.contains_rect(window.bounds)
+
+        info = self.get_window(window_id).value
+        if not inside(info):
+            failed = self._set_frame(operation, handle, work)
+            if failed is not None:
+                return failed
+            info = self._wait_bounds(window_id, inside)
+        if not inside(info):
             return self._fail(operation, PlatformErrorCode.VERIFICATION_FAILED,
-                              "La ventana no ocupa el area util del monitor tras ajustar su frame",
-                              expected=display.work_area.to_dict(),
-                              actual=info.bounds.to_dict() if info and info.bounds else None)
-        info.is_maximized = True
-        return PlatformResult.success(info, display_id=display.display_id)
+                              "La ventana de tamano fijo no cabe en el area util del monitor",
+                              expected=work.to_dict())
+        return PlatformResult.success(info, display_id=display.display_id, resizable=False)
 
     def restore_window(self, window_id: int) -> PlatformResult[WindowInfo]:
         """Desminimiza y, si este adaptador la movio o maximizo, restaura su frame previo."""
@@ -2030,6 +2148,36 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
             return self._native_error(operation, exc)
         return PlatformResult.success(None, x=x, y=y, button=button, count=int(count))
 
+    def drag_pointer(self, x: float, y: float, button: str = "left") -> PlatformResult[None]:
+        operation = "drag_pointer"
+        button = str(button or "left").lower()
+        if button not in ("left", "right", "middle"):
+            return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT, "Boton no valido: %s" % button)
+        try:
+            fx, fy = float(x), float(y)
+        except (TypeError, ValueError):
+            return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT, "Coordenadas no numericas")
+        displays = self._displays_or_empty()
+        if displays and self._display_for_point(displays, fx, fy) is None:
+            return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT,
+                              "El punto (%.1f, %.1f) no esta en ningun monitor (puntos Quartz)" % (fx, fy))
+        denied = self._require_accessibility(operation)
+        if denied is not None:
+            return denied
+        try:
+            x0, y0 = self.boundary.pointer_location()
+            self.boundary.post_mouse_button(x0, y0, button, True, 1)
+            try:
+                # En tres tramos: muchas aplicaciones no ven un arrastre de un solo salto.
+                for step in (1, 2, 3):
+                    self.boundary.post_mouse_drag(x0 + (fx - x0) * step / 3.0, y0 + (fy - y0) * step / 3.0, button)
+            finally:
+                # El boton nunca se queda pulsado.
+                self.boundary.post_mouse_button(fx, fy, button, False, 1)
+        except Exception as exc:
+            return self._native_error(operation, exc)
+        return PlatformResult.success(None, button=button, start=[x0, y0], end=[fx, fy])
+
     def scroll(self, amount: int, horizontal: bool = False) -> PlatformResult[None]:
         operation = "scroll"
         denied = self._require_accessibility(operation)
@@ -2135,15 +2283,15 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
         handles: Dict[str, Any] = {}
         truncated = False
         read_errors = 0
-        # (manejador, profundidad, ruta, id del padre, rectangulo de recorte)
-        stack: List[Tuple[Any, int, str, Optional[str], Optional[Rect]]] = [
-            (ax_window["handle"], 0, "0", None, window_rect)
+        # (manejador, profundidad, ruta, id del padre, rol del padre, rectangulo de recorte)
+        stack: List[Tuple[Any, int, str, Optional[str], str, Optional[Rect]]] = [
+            (ax_window["handle"], 0, "0", None, "", window_rect)
         ]
         while stack:
             if len(nodes) >= int(max_nodes) or time.monotonic() > deadline:
                 truncated = True
                 break
-            handle, depth, path, parent_id, clip = stack.pop()
+            handle, depth, path, parent_id, parent_role, clip = stack.pop()
             try:
                 attrs = self.boundary.ax_attributes(handle)
             except PermissionError as exc:
@@ -2159,6 +2307,7 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
             on_any_display = box is not None and any(r.intersection(box) for r in displays) if displays else box is not None
             inside_clip = box is not None and (clip is None or clip.intersection(box) is not None)
             attrs["_onscreen"] = bool(on_any_display and inside_clip)
+            attrs["_parent_role"] = parent_role
             node = normalize_ax_attributes(
                 attrs, int(window_id), entry_pid, parent_id, depth, path, native_ref=handle)
             nodes.append(node)
@@ -2175,10 +2324,13 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
                 truncated = True
                 continue
             child_clip = clip
-            if str(attrs.get("AXRole") or "") in _AX_CLIPPING_ROLES and box is not None:
+            if node.native_role in _AX_CLIPPING_ROLES and box is not None:
                 child_clip = (clip.intersection(box) if clip is not None else box) or box
             for index in range(len(children) - 1, -1, -1):
-                stack.append((children[index], depth + 1, "%s.%d" % (path, index), node.node_id, child_clip))
+                stack.append((
+                    children[index], depth + 1, "%s.%d" % (path, index), node.node_id, node.native_role, child_clip,
+                ))
+        name_ax_rows(nodes)
         self._node_handles[int(window_id)] = handles
         tree = build_tree(
             window_id=int(window_id),
@@ -2261,7 +2413,7 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
         "show_menu": (("AXShowMenu",), None, None),
         "expand": (("AXShowMenu",), "AXExpanded", True),
         "collapse": (("AXCancel",), "AXExpanded", False),
-        "select": (("AXPick",), "AXSelected", True),
+        "select": (("AXPick", "AXPress"), "AXSelected", True),
         "scroll": (("AXScrollToVisible",), None, None),
         "focus": (("AXRaise",), "AXFocused", True),
         "set_value": ((), "AXValue", None),
@@ -2398,10 +2550,10 @@ class MacOSDesktopAdapter(DesktopPlatformAdapter):
                 other_rect = _rect_from_xywh(other.get("bounds"))
                 if other_rect is None or other_rect.intersection_area(bounds) < 1.0:
                     continue
-                if int(other.get("layer", 0)) > target_layer:
-                    env.overlay_windows.append(int(other.get("window_id") or 0))
-                else:
+                if int(other.get("layer", 0)) <= target_layer:
                     occluding.append(int(other.get("window_id") or 0))
+                elif not self._lets_clicks_through(int(other.get("pid") or 0), other_rect, bounds):
+                    env.overlay_windows.append(int(other.get("window_id") or 0))
         env.details["occluding_windows"] = occluding
         # Permisos.
         trusted = self._ax_trusted()

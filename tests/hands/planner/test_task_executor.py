@@ -1224,7 +1224,8 @@ class TestExecuteTaskHierarchy:
         )
         results = executor.execute_task_hierarchy([task], {}, mode=TaskExecutionMode.CONDITIONAL)
         assert len(results) == 1
-        assert results[0].status == TaskStatus.ABORTED
+        assert results[0].status == TaskStatus.SKIPPED
+        assert results[0].result["skipped"] is True
 
     def test_conditional_executes_when_condition_true(self, executor):
         def cb(**kwargs):
@@ -1453,6 +1454,66 @@ class TestExecuteHierarchyEmpty:
 
     def test_fallback_empty(self, executor):
         assert executor.execute_task_hierarchy([], {}, mode=TaskExecutionMode.FALLBACK) == []
+
+
+# ---------------------------------------------------------------------------
+# Cancelacion (9.6.1)
+# ---------------------------------------------------------------------------
+
+class TestCancelacion:
+    """Una cancelacion detiene lo que queda sin ejecutar nada y no se reintenta."""
+
+    @staticmethod
+    def _tarea(nombre, llamadas, **metadata):
+        def cb(**kwargs):
+            llamadas.append(nombre)
+            return {"success": True}
+        return _make_task(task_id=nombre, metadata={"execute_callback": cb, **metadata})
+
+    def test_cancelar_antes_devuelve_abortada_sin_ejecutar(self, executor):
+        llamadas = []
+        executor.cancel("prueba")
+        result = executor.execute_task(self._tarea("t1", llamadas), {})
+        assert result.status == TaskStatus.ABORTED
+        assert result.result["execution_attempted"] is False
+        assert llamadas == []
+
+    def test_una_tarea_abortada_no_se_reintenta(self, executor):
+        llamadas = []
+        te = TaskExecutor(config=TaskExecutionConfig(max_retries=5, retry_delay=0.0))
+        te.cancel("prueba")
+        result = te.execute_task_with_retry(self._tarea("t1", llamadas, retry_safe=True), {})
+        assert result.status == TaskStatus.ABORTED
+        assert te.total_attempts == 1
+        assert llamadas == []
+
+    @pytest.mark.parametrize("modo", [
+        TaskExecutionMode.SEQUENTIAL, TaskExecutionMode.FALLBACK, TaskExecutionMode.CONDITIONAL,
+    ])
+    def test_cancelar_a_mitad_conserva_la_tarea_en_curso_y_detiene_el_resto(self, executor, modo):
+        llamadas = []
+
+        def cancela(**kwargs):
+            llamadas.append("t1")
+            executor.cancel("a mitad")
+            return {"success": True}
+
+        tareas = [
+            _make_task(task_id="t1", metadata={"execute_callback": cancela}),
+            self._tarea("t2", llamadas),
+            self._tarea("t3", llamadas),
+        ]
+        results = executor.execute_task_hierarchy(tareas, {}, mode=modo)
+        assert [r.status for r in results] == [TaskStatus.COMPLETED, TaskStatus.ABORTED]
+        assert llamadas == ["t1"]
+
+    def test_clear_cancellation_vuelve_a_permitir_ejecutar(self, executor):
+        llamadas = []
+        executor.cancel("prueba")
+        executor.clear_cancellation()
+        result = executor.execute_task(self._tarea("t1", llamadas), {})
+        assert result.status == TaskStatus.COMPLETED
+        assert llamadas == ["t1"]
 
 
 # ---------------------------------------------------------------------------

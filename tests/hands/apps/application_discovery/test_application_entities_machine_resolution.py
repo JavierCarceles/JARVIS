@@ -207,7 +207,7 @@ def test_3_8_5_1_4_11_11_entidad_inexistente_global_candidato_local_auto_upsert(
     assert entidad.type == "application"
     props = entidad.properties or {}
     assert props.get("estado_disponible") == "available"
-    assert props.get("ruta_absoluta_observada") == str(exe_local)
+    assert props.get("ruta_absoluta_observada") is None  # el catalogo viaja por git
     assert props.get("tipo_lanzamiento_nativo") == "ejecutable"
     # entity_id estable y sin fragmentos de ruta absoluta.
     ruta_str = str(exe_local)
@@ -416,7 +416,7 @@ def test_3_8_5_1_4_11_11_integracion_real_notepad_sin_lanzar(tmp_path: Path):
     assert entidad.name == "notepad"
     assert entidad.type == "application"
     props = entidad.properties or {}
-    assert props.get("ruta_absoluta_observada") == notepad
+    assert props.get("ruta_absoluta_observada") is None
     assert props.get("estado_disponible") == "available"
     assert "C:" not in entidad.id
     assert "System32" not in entidad.id

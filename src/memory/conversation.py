@@ -11,26 +11,23 @@ Cumple con:
 """
 
 import json
-import os
 import re
-import tempfile
 import threading
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Union, Tuple, Callable
+from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
 from enum import Enum
-from abc import ABC, abstractmethod
 
-from src.memory.storage import MemoryManager, Entity as StorageEntity, JSONStorage as Storage, MemoryType
+from src.memory.storage import Entity, JSONStorage as Storage, MemoryType, resolve_entity_to_url, without_dictation
 from src.core.config import (
     get_memory_config,
     get_predictive_config,
     get_project_root,
 )
+from src.core.atomic_write import set_aside_unreadable, write_text_atomic
 from src.core.log import get_logger
 
 
@@ -87,16 +84,6 @@ class Goal:
     constraints: list = field(default_factory=list)
     created_at: float = field(default_factory=lambda: __import__('time').time())
 
-
-@dataclass
-class Task:
-    """Modelo basico de tarea para memoria."""
-    id: str
-    name: str
-    description: str
-    status: TaskStatus = TaskStatus.PENDING
-    nodes: list = field(default_factory=list)
-    parent: str = None
 
 logger = get_logger(__name__)
 
@@ -159,13 +146,13 @@ class DomainMemory:
                         for entity_data in entities_data:
                             entity_id = entity_data.get("id")
                             if entity_id:
-                                # Use StorageEntity from storage.py
-                                entity = StorageEntity.from_dict(entity_data)
+                                # Entity de storage.py
+                                entity = Entity.from_dict(entity_data)
                                 self.entities[entity_id] = entity
                     elif isinstance(entities_data, dict):
                         for entity_id, entity_data in entities_data.items():
-                            # Use StorageEntity from storage.py
-                            entity = StorageEntity.from_dict(entity_data)
+                            # Entity de storage.py
+                            entity = Entity.from_dict(entity_data)
                             self.entities[entity_id] = entity
                 logger.info(f"[DOMAIN] Cargadas {len(self.entities)} entidades")
         except Exception as e:
@@ -207,8 +194,8 @@ class DomainMemory:
         """Guarda preferencias del usuario de forma persistente."""
         try:
             prefs_path = get_project_root() / "data" / "user_preferences.json"
-            with open(prefs_path, "w", encoding="utf-8") as f:
-                json.dump(self.preferences, f, indent=2, ensure_ascii=False)
+            prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            Storage._write_json_atomic(prefs_path, self.preferences)
             logger.info("Preferencias guardadas exitosamente")
             return True
         except Exception as e:
@@ -217,8 +204,10 @@ class DomainMemory:
     
     def get_entity(self, entity_name: str) -> Optional[Entity]:
         """Obtiene una entidad por nombre o alias."""
+        wanted = str(entity_name or "").strip().lower()
         for entity in self.entities.values():
-            if entity.matches_name(entity_name):
+            # ``Entity`` no tiene ``matches_name``: se compara con el nombre y los aliases.
+            if wanted and wanted in {str(value).lower() for value in [entity.name, *(entity.aliases or [])]}:
                 logger.info(f"Entidad encontrada: {entity.name} ({entity.id})")
                 return entity
         logger.debug(f"Entidad no encontrada: {entity_name}")
@@ -423,6 +412,7 @@ class ConversationMemory:
 
     STATIC_COMMAND_ALIASES_FILE = "config/command_aliases.json"
     FALLBACK_LEARNED_ALIASES_FILE = "data/jarvis_learned_aliases.json"
+    _can_save_aliases = True
 
     def __init__(self):
         config = get_memory_config()
@@ -430,9 +420,8 @@ class ConversationMemory:
         # Memoria conversacional
         self.chat_storage = Storage(config.chat_memory_file)
         
-        # Memoria predictiva
+        # Memoria predictiva: el fichero lo lleva ``src.memory.prediction``.
         self.predictive_config = get_predictive_config()
-        self.predictive_storage = Storage(self.predictive_config.prediction_memory_file)
         
         # Nueva memoria de dominio (FASE 5)
         self.domain_memory = DomainMemory()
@@ -485,7 +474,7 @@ class ConversationMemory:
         if not path.is_file():
             return {}
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            with open(path, "r", encoding="utf-8-sig") as handle:  # config/ se edita a mano: con o sin BOM
                 data = json.load(handle)
         except (OSError, ValueError) as exc:
             logger.error(f"[MEMORY] No se pudo leer {path}: {exc}")
@@ -523,7 +512,10 @@ class ConversationMemory:
         self.command_aliases = cls._static_alias_cache["aliases"]
         self._static_alias_index = cls._static_alias_cache["index"]
 
-        self.learned_aliases = self._read_alias_file(self._learned_aliases_path())
+        learned = self._read_own_file(self._learned_aliases_path(), dict)
+        self._can_save_aliases = learned is not None
+        self.learned_aliases = {
+            str(phrase): command for phrase, command in (learned or {}).items() if isinstance(command, str) and command.strip()}
         self._learned_alias_index = self._build_alias_index(self.learned_aliases)
 
         logger.info(f"[MEMORY] Aliases cargados: {len(self.command_aliases)} estaticos, {len(self.learned_aliases)} aprendidos")
@@ -659,7 +651,7 @@ class ConversationMemory:
         # Caso especial: stream de entidad conocida (FASE 5)
         if intent_type == "navigate_stream" and intention.get("entity_data"):
             entity = intention["entity_data"]
-            url = entity.get_url()
+            url = resolve_entity_to_url(entity)
             if url:
                 return Goal(
                     id=f"navigate_stream_{entity.id}",
@@ -872,19 +864,12 @@ class ConversationMemory:
 
         self.learned_aliases[phrase] = command
         self._learned_alias_index[phrase] = command
+        if not self._can_save_aliases:
+            return False  # vale para esta sesion; guardarlo borraria los que no se pudieron leer
 
         path = self._learned_aliases_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(self.learned_aliases, handle, ensure_ascii=False, indent=2, sort_keys=True)
-                os.replace(tmp_name, path)
-            except BaseException:
-                if os.path.exists(tmp_name):
-                    os.remove(tmp_name)
-                raise
+            write_text_atomic(path, json.dumps(self.learned_aliases, ensure_ascii=False, indent=2, sort_keys=True))
         except OSError as exc:
             logger.error(f"[MEMORY] No se pudo guardar el alias aprendido: {exc}")
             return False
@@ -945,32 +930,30 @@ class ConversationMemory:
             result.append(entry)
         return result
 
-    def _read_chat_history(self) -> List[Dict[str, Any]]:
-        path = self._chat_history_path()
+    @staticmethod
+    def _read_own_file(path: Path, kind: type) -> Any:
+        """Contenido de un fichero que esta clase reescribe entero: vacio si no existe o estaba estropeado.
+
+        None si ahora no se puede leer: entonces no hay que guardar encima.
+        """
         if not path.is_file():
-            return []
+            return kind()
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, kind):
+                raise ValueError(f"se esperaba {kind.__name__}")
+            return data
         except (OSError, ValueError) as exc:
-            logger.error(f"[MEMORY] Historial ilegible en {path}: {exc}")
-            return []
-        return self._deduplicate_history(data) if isinstance(data, list) else []
+            return kind() if set_aside_unreadable(path, exc) else None
+
+    def _read_chat_history(self) -> List[Dict[str, Any]]:
+        return self._deduplicate_history(self._read_own_file(self._chat_history_path(), list) or [])
 
     def _write_chat_history(self, history: List[Dict[str, Any]]) -> bool:
         """Reemplaza el fichero de historial completo de forma atomica."""
         path = self._chat_history_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(history, handle, ensure_ascii=False, indent=2, default=str)
-                os.replace(tmp_name, path)
-            except BaseException:
-                if os.path.exists(tmp_name):
-                    os.remove(tmp_name)
-                raise
+            write_text_atomic(path, json.dumps(history, ensure_ascii=False, indent=2, default=str))
             return True
         except OSError as exc:
             logger.error(f"[MEMORY] No se pudo guardar el historial: {exc}")
@@ -995,11 +978,14 @@ class ConversationMemory:
             return False
 
         try:
-            history = self._read_chat_history()
+            stored = self._read_own_file(self._chat_history_path(), list)
+            if stored is None:
+                return False  # el siguiente turno lo vuelve a intentar
+            history = self._deduplicate_history(stored)
             now = time.time()
             history.append({
                 "role": "user",
-                "content": user_text,
+                "content": without_dictation(user_text),
                 "timestamp": now,
                 "intention_parsed": goal is not None,
                 "goal_id": goal.id if goal else None,
@@ -1037,16 +1023,15 @@ class ConversationMemory:
         return self._write_chat_history([])
 
     def clear_predictive_data(self) -> bool:
-        """Borra datos predictivos."""
-        try:
-            if hasattr(self, "command_usage_stats"):
-                self.command_usage_stats.clear()
-            if hasattr(self, "execution_events"):
-                self.execution_events.clear()
-            return self.predictive_storage.save({})
-        except Exception as e:
-            logger.debug("ConversationMemory.clear_predictive_data: %s", e)
-            return False
+        """Borra las estadisticas de uso y los eventos de esta sesion.
+
+        El fichero de ``src.memory.prediction`` no se toca: no es de esta clase.
+        """
+        if hasattr(self, "command_usage_stats"):
+            self.command_usage_stats.clear()
+        if hasattr(self, "execution_events"):
+            self.execution_events.clear()
+        return True
 
     def get_learning_insights(self) -> Dict[str, Any]:
         """Obtiene insights de aprendizaje del nuevo sistema."""
@@ -1110,7 +1095,7 @@ class ConversationMemory:
                         "id": entity.id,
                         "name": entity.name,
                         "type": entity.type,
-                        "attributes": entity.attributes,
+                        "attributes": entity.properties,
                         "aliases": entity.aliases,
                         "created_at": entity.created_at,
                         "last_accessed": time.time()  # Nuevo: seguimiento de acceso
@@ -1141,8 +1126,8 @@ class ConversationMemory:
             
             # Guardar archivo de persistencia
             persistence_path = get_project_root() / "data" / "domain_knowledge_persistence.json"
-            with open(persistence_path, "w", encoding="utf-8") as f:
-                json.dump(persistence_data, f, indent=2, ensure_ascii=False)
+            persistence_path.parent.mkdir(parents=True, exist_ok=True)
+            Storage._write_json_atomic(persistence_path, persistence_data)
             
             logger.info("[DOMAIN] Conocimiento de dominio persistido exitosamente")
             return True

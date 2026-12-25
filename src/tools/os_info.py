@@ -26,16 +26,9 @@ from dataclasses import dataclass
 from enum import Enum
 
 import psutil
-import sys as _sys
-
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
-
-if _sys.platform == "win32":
-    import pygetwindow as gw
-else:
-    gw = _lazy_module("pygetwindow")  # import nativo perezoso fuera de Windows
 
 from src.core.log import get_logger
+from src.desktop.platform_contract import WindowInfo, get_desktop_platform
 
 logger = get_logger(__name__)
 
@@ -167,7 +160,8 @@ def get_system_stats() -> Dict[str, Any]:
         - disk_free: espacio libre de la unidad del sistema en GB.
     """
     try:
-        cpu_usage = float(psutil.cpu_percent(interval=0.5))
+        # Se mide en cada peticion al modelo: 0.1 s es lo minimo que da un valor con sentido.
+        cpu_usage = float(psutil.cpu_percent(interval=0.1))
 
         ram = psutil.virtual_memory()
         ram_total_gb = round(
@@ -231,90 +225,38 @@ def get_battery_info() -> Optional[Dict[str, Any]]:
     return None
 
 
+def _to_application_window(window: WindowInfo) -> Optional[ApplicationWindow]:
+    """Ventana del adaptador de escritorio en el formato de este modulo; None si no se ve."""
+    bounds, title = window.bounds, window.title.strip()
+    if not title or window.is_minimized or bounds is None or not bounds.is_valid():
+        return None
+    left, top = int(bounds.left), int(bounds.top)
+    # En macOS la identidad es el bundle id y el nombre del programa va aparte.
+    program = str(window.extra.get("owner_name") or window.app_identity)
+    return ApplicationWindow(
+        title=title,
+        process_name=program.lower().removesuffix(".exe") or "unknown",
+        handle=int(window.window_id),
+        position=(left, top),
+        size=(int(bounds.width), int(bounds.height)),
+        is_visible=window.is_visible,
+        is_minimized=window.is_minimized,
+        is_maximized=window.is_maximized,
+        monitor=_get_monitor_from_position(left, top),
+    )
+
+
 def get_open_windows() -> List[ApplicationWindow]:
-    """
-    Obtiene informacion detallada de ventanas visibles.
-
-    Returns:
-        Lista de ApplicationWindow correspondientes a ventanas visibles
-        con dimensiones validas.
-    """
-    active_windows: List[ApplicationWindow] = []
-
+    """Ventanas visibles con titulo y dimensiones validas, en Windows y en macOS."""
     try:
-        windows = gw.getWindowsWithTitle("")
-
-        for window in windows:
-            try:
-                title = str(
-                    getattr(window, "title", "") or ""
-                ).strip()
-
-                if not title:
-                    continue
-
-                visible = bool(
-                    getattr(window, "visible", True)
-                )
-
-                minimized = bool(
-                    getattr(window, "isMinimized", False)
-                )
-
-                maximized = bool(
-                    getattr(window, "isMaximized", False)
-                )
-
-                width = int(
-                    getattr(window, "width", 0) or 0
-                )
-
-                height = int(
-                    getattr(window, "height", 0) or 0
-                )
-
-                left = int(
-                    getattr(window, "left", 0) or 0
-                )
-
-                top = int(
-                    getattr(window, "top", 0) or 0
-                )
-
-                if not visible or minimized:
-                    continue
-
-                if width <= 0 or height <= 0:
-                    continue
-
-                # Determinar monitor basado en posicion
-                monitor = _get_monitor_from_position(left, top)
-
-                # Obtener nombre del proceso
-                process_name = _get_process_name(window)
-
-                window_info = ApplicationWindow(
-                    title=title,
-                    process_name=process_name,
-                    handle=window._hWnd if hasattr(window, '_hWnd') else 0,
-                    position=(left, top),
-                    size=(width, height),
-                    is_visible=visible,
-                    is_minimized=minimized,
-                    is_maximized=maximized,
-                    monitor=monitor
-                )
-
-                active_windows.append(window_info)
-
-            except Exception:
-                # Una ventana concreta puede desaparecer mientras se enumera.
-                continue
-
+        result = get_desktop_platform().list_windows(visible_only=True)
+        if not result.ok:
+            logger.debug("get_open_windows: %s", result.error)
+            return []
+        return [found for window in result.value or [] if (found := _to_application_window(window)) is not None]
     except Exception as exc:
         logger.debug("get_open_windows: %s", exc)
-
-    return active_windows
+        return []
 
 
 def _get_monitor_from_position(x: int, y: int) -> int:
@@ -334,54 +276,14 @@ def _get_monitor_from_position(x: int, y: int) -> int:
     return 1
 
 
-def _get_process_name(window) -> str:
-    """Obtiene el nombre del proceso de una ventana."""
-    try:
-        import psutil
-        
-        # Intentar obtener el proceso por handle de ventana
-        if hasattr(window, '_hWnd') and window._hWnd:
-            for proc in psutil.process_iter(['pid', 'name']):
-                try:
-                    if proc.info['pid'] == window._hWnd:
-                        return proc.info['name']
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-        
-        # Fallback: usar titulo para inferir proceso
-        title = window.title.lower()
-        if 'chrome' in title:
-            return 'chrome'
-        elif 'firefox' in title:
-            return 'firefox'
-        elif 'spotify' in title:
-            return 'spotify'
-        elif 'vscode' in title or 'visual studio code' in title:
-            return 'vscode'
-        elif 'explorer' in title:
-            return 'explorer'
-        else:
-            return 'unknown'
-            
-    except Exception as exc:
-        logger.debug(f"No se pudo obtener proceso para ventana: {exc}")
-        return 'unknown'
-
-
 def get_focused_window() -> Optional[ApplicationWindow]:
     """Obtiene la ventana actualmente enfocada."""
     try:
-        active_window = gw.getActiveWindow()
-        if active_window:
-            # Reutilizar la logica de get_open_windows
-            windows = get_open_windows()
-            for window in windows:
-                if window.handle == active_window._hWnd:
-                    return window
+        result = get_desktop_platform().get_foreground_window()
+        return _to_application_window(result.value) if result.ok and result.value else None
     except Exception as exc:
-        logger.debug(f"No se pudo obtener ventana enfocada: {exc}")
-    
-    return None
+        logger.debug("No se pudo obtener ventana enfocada: %s", exc)
+        return None
 
 
 def get_running_processes() -> List[str]:
@@ -451,11 +353,10 @@ def get_jarvis_system_context() -> str:
         windows = get_open_windows()
         focused_window = get_focused_window()
         
-        windows_str = (
-            ", ".join([w.title for w in windows[:5]])  # Mostrar solo primeras 5
-            if windows
-            else "Ninguna ventana visible."
-        )
+        # El programa y no el titulo: el titulo lo escribe quien hizo la pagina o el documento, y aqui
+        # el modelo lo leeria como parte de sus instrucciones.
+        programs = list(dict.fromkeys(window.process_name for window in windows))[:5]
+        windows_str = ", ".join(programs) or "Ninguna ventana visible."
         
         return (
             "[CONTEXTO DEL SISTEMA]\n"
@@ -466,7 +367,7 @@ def get_jarvis_system_context() -> str:
             f"(Total: {resources.disk_total_gb} GB)\n"
             f"- Salud del sistema: {resources.system_health.value}\n"
             f"- Ventanas abiertas: {windows_str}\n"
-            f"- Ventana enfocada: {focused_window.title if focused_window else 'Ninguna'}\n"
+            f"- Ventana enfocada: {focused_window.process_name if focused_window else 'Ninguna'}\n"
         )
     except Exception as exc:
         logger.debug("get_jarvis_system_context: %s", exc)

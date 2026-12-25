@@ -12,16 +12,17 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass
 from ctypes import wintypes
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import lazy_module as _lazy_module
 
 if _sys.platform == "win32":
     import pyautogui
@@ -71,6 +72,31 @@ class ScreenCapture:
                 self.analyzer = None
         return self.analyzer
 
+    @staticmethod
+    def _grab(bbox: Tuple[int, int, int, int]) -> Any:
+        """Imagen de ``bbox`` en el escritorio virtual, tambien en monitores con origen negativo."""
+        try:
+            return ImageGrab.grab(bbox=bbox, all_screens=True)
+        except TypeError:
+            return ImageGrab.grab(bbox=bbox)
+
+    @staticmethod
+    def _save(screenshot: Any, save_path: Optional[str], name: str) -> str:
+        """Guarda la captura y devuelve su ruta absoluta.
+
+        Sin ``save_path`` va a la carpeta temporal del sistema: una captura de
+        la pantalla no se queda en la carpeta del proyecto.
+        """
+        if save_path is None:
+            output_path = Path(tempfile.gettempdir()) / f"{name}_{int(time.time() * 1000)}.png"
+        else:
+            output_path = Path(save_path)
+            if not output_path.is_absolute():
+                output_path = Path.cwd() / output_path
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        screenshot.save(str(output_path))
+        return str(output_path.resolve())
+
     def capture_monitor(
         self,
         monitor_num: int,
@@ -88,76 +114,22 @@ class ScreenCapture:
         """
         try:
             monitor = get_monitor_info(monitor_num)
-
             if monitor is None:
-
                 return None
-
-
-
-            expected_size = (
-                int(monitor.width),
-                int(monitor.height),
-            )
-
-            # Captura principal
-            screenshot = pyautogui.screenshot(
-                region=(
-                    int(monitor.left),
-                    int(monitor.top),
-                    int(monitor.width),
-                    int(monitor.height),
-                )
-            )
-
-            # Fallback si PyAutoGUI devuelve una dimension inesperada
-            if screenshot.size != expected_size:
-
-
-                try:
-                    screenshot = ImageGrab.grab(
-                        bbox=(
-                            int(monitor.left),
-                            int(monitor.top),
-                            int(monitor.right),
-                            int(monitor.bottom),
-                        ),
-                        all_screens=True,
-                    )
-                except TypeError:
-                    screenshot = ImageGrab.grab(
-                        bbox=(
-                            int(monitor.left),
-                            int(monitor.top),
-                            int(monitor.right),
-                            int(monitor.bottom),
-                        )
-                    )
-
-            # Ruta de salida
-            if save_path is None:
-                timestamp = int(time.time() * 1000)
-                save_path = f"temp_monitor_{monitor.monitor_id}_{timestamp}.png"
-
-            output_path = Path(save_path)
-
-            if not output_path.is_absolute():
-                output_path = Path.cwd() / output_path
-
-            output_path.parent.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
-
-            screenshot.save(str(output_path))
-
-
-
-            if screenshot.size != expected_size:
-                pass
-
-
-            return str(output_path.resolve())
+            left, top = int(monitor.left), int(monitor.top)
+            width, height = int(monitor.width), int(monitor.height)
+            try:
+                screenshot = self._grab((left, top, left + width, top + height))
+            except Exception as exc:
+                if not monitor.is_primary:
+                    # pyautogui solo ve el monitor principal: de otro devuelve una imagen negra.
+                    raise
+                logger.debug("ImageGrab no pudo capturar el monitor %s: %s", monitor_num, exc)
+                screenshot = pyautogui.screenshot(region=(left, top, width, height))
+            if screenshot.size != (width, height):
+                logger.warning(
+                    "La captura del monitor %s mide %s y el monitor %s", monitor_num, screenshot.size, (width, height))
+            return self._save(screenshot, save_path, f"temp_monitor_{monitor.monitor_id}")
 
         except Exception as exc:
             logger.debug("ScreenCapture.capture_monitor: %s", exc)
@@ -178,40 +150,9 @@ class ScreenCapture:
         Las coordenadas x/y son absolutas.
         """
         try:
-            x = int(x)
-            y = int(y)
-            width = int(width)
-            height = int(height)
-
-            bbox = (x, y, x + width, y + height)
-
-            try:
-                screenshot = ImageGrab.grab(
-                    bbox=bbox,
-                    all_screens=True,
-                )
-            except TypeError:
-                screenshot = ImageGrab.grab(bbox=bbox)
-
-            if save_path is None:
-                timestamp = int(time.time() * 1000)
-                save_path = f"temp_region_{timestamp}.png"
-
-            output_path = Path(save_path)
-
-            if not output_path.is_absolute():
-                output_path = Path.cwd() / output_path
-
-            output_path.parent.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
-
-            screenshot.save(str(output_path))
-
-
-
-            return str(output_path.resolve())
+            left, top = int(x), int(y)
+            screenshot = self._grab((left, top, left + int(width), top + int(height)))
+            return self._save(screenshot, save_path, "temp_region")
 
         except Exception as exc:
             logger.debug("ScreenCapture.capture_region: %s", exc)
@@ -306,45 +247,8 @@ class ScreenCapture:
 
                 return None
 
-            try:
-                screenshot = ImageGrab.grab(
-                    bbox=(
-                        left,
-                        top,
-                        left + width,
-                        top + height,
-                    ),
-                    all_screens=True,
-                )
-            except TypeError:
-                screenshot = ImageGrab.grab(
-                    bbox=(
-                        left,
-                        top,
-                        left + width,
-                        top + height,
-                    )
-                )
-
-            if save_path is None:
-                timestamp = int(time.time() * 1000)
-                save_path = f"temp_window_{timestamp}.png"
-
-            output_path = Path(save_path)
-
-            if not output_path.is_absolute():
-                output_path = Path.cwd() / output_path
-
-            output_path.parent.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
-
-            screenshot.save(str(output_path))
-
-
-
-            return str(output_path.resolve())
+            screenshot = self._grab((left, top, left + width, top + height))
+            return self._save(screenshot, save_path, "temp_window")
 
         except Exception as exc:
             logger.debug("ScreenCapture.capture_active_window: %s", exc)
@@ -553,6 +457,9 @@ class DXcamCapture:
     Si dxcam no esta instalada o la camara no puede crearse, se reporta el
     backend efectivo y el error, sin ocultar el fallo. El fallback a mss se
     define en la unidad 3.8.6.3.3.13.2.
+
+    Los frames son siempre RGB de 3 canales y de la region pedida, los sirva
+    dxcam o el fallback.
     """
 
     def __init__(self, output_idx: int = 0, backend: str = "dxgi", region=None):
@@ -638,24 +545,15 @@ class DXcamCapture:
         if target is None:
             self._monitor_info = None
             return None
-        candidates = list(getattr(screen_manager, "monitors", []) or [])
-        for monitor in candidates:
-            if (
-                int(monitor.width) == int(target["width"])
-                and int(monitor.height) == int(target["height"])
-                and bool(monitor.is_primary) == bool(target["primary"])
-            ):
-                self._monitor_info = monitor
-                return monitor
-        for monitor in candidates:
-            if int(monitor.width) == int(target["width"]) and int(monitor.height) == int(target["height"]):
-                self._monitor_info = monitor
-                return monitor
-        if candidates:
-            self._monitor_info = candidates[0]
-            return candidates[0]
-        self._monitor_info = None
-        return None
+        same_size = [
+            monitor for monitor in getattr(screen_manager, "monitors", []) or []
+            if int(monitor.width) == int(target["width"]) and int(monitor.height) == int(target["height"])
+        ]
+        same_role = [monitor for monitor in same_size if bool(monitor.is_primary) == bool(target["primary"])]
+        # Con dos monitores iguales no se sabe cual es: mejor ninguno que capturar otra pantalla.
+        matches = same_role or same_size
+        self._monitor_info = matches[0] if len(matches) == 1 else None
+        return self._monitor_info
 
     def start(self):
         """Crea la camara dxcam y comienza la captura continua.
@@ -731,10 +629,8 @@ class DXcamCapture:
         if frame is not None:
             self._using_fallback = False
             self._error = None
-            self._effective_backend = (
-                self._effective_backend
-                or getattr(self._camera, "backend", self.backend)
-            )
+            # Tras un frame servido por mss el backend vuelve a ser el de la camara.
+            self._effective_backend = getattr(self._camera, "backend", None) or self.backend
             return frame
         return self._grab_via_mss_fallback()
 
@@ -828,10 +724,24 @@ class DXcamCapture:
             self._error = self._error or "dxcam sin frame disponible y fallback mss devolvio None"
             self._effective_backend = None
             return None
+        frame = self._match_dxcam_format(frame)
         self._effective_backend = "mss"
         self._last_frame = frame
         self._last_frame_time = time.time()
         self._last_frame_ticks = None
+        return frame
+
+    def _match_dxcam_format(self, frame):
+        """Deja un frame de mss (BGRA, monitor entero) como los de dxcam.
+
+        Sin esto, cada alternancia dxcam/mss cambia la forma del array y la
+        captura adaptativa la toma por una transicion de pantalla.
+        """
+        if self.region is not None:
+            left, top, right, bottom = (int(value) for value in self.region)
+            frame = frame[top:bottom, left:right]
+        if frame.ndim == 3 and frame.shape[2] == 4:
+            frame = frame[:, :, [2, 1, 0]]
         return frame
 
     def get_latest_frame(self):
@@ -850,10 +760,8 @@ class DXcamCapture:
                 self._last_frame = frame
                 self._last_frame_time = getattr(self._camera, "latest_frame_time", None)
                 self._last_frame_ticks = getattr(self._camera, "latest_frame_ticks", None)
-                self._effective_backend = (
-                    self._effective_backend
-                    or getattr(self._camera, "backend", self.backend)
-                )
+                # Tras un frame servido por mss el backend vuelve a ser el de la camara.
+                self._effective_backend = getattr(self._camera, "backend", None) or self.backend
                 return frame
             return self._grab_via_mss_fallback()
         return self._grab_via_mss_fallback()

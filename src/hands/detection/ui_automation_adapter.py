@@ -62,6 +62,7 @@ ACTIONABLE_PATTERNS = {
     "Value",
     "Toggle",
     "Selection",
+    "SelectionItem",
     "ExpandCollapse",
     "Scroll",
     "Window",
@@ -811,8 +812,9 @@ class UIAutomationAdapter:
                 pattern_id = _pattern_id(pattern_name)
                 if pattern_id is None:
                     continue
-                pattern = element.GetCurrentPattern(pattern_id)
-                if pattern is not None:
+                # De un patron que el control no tiene, comtypes da un puntero nulo, que es falso
+                # pero no es None: con ``is not None`` todos los controles constaban con todos.
+                if element.GetCurrentPattern(pattern_id):
                     patterns.append(pattern_name)
             except Exception:
                 # Patron no soportado por este control; no es un error
@@ -1008,7 +1010,7 @@ class UIAutomationAdapter:
                     pattern = elem.GetCurrentPattern(pattern_id)
                 except Exception:
                     pattern = None
-                if pattern is not None:
+                if pattern:  # puntero nulo si no lo tiene (ver _collect_patterns)
                     patterns.append(pattern_name)
             except Exception:
                 continue

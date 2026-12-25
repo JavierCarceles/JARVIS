@@ -7,10 +7,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
-import unicodedata
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -18,7 +17,7 @@ import onnxruntime as rt
 import soundfile as sf
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import lazy_module as _lazy_module
 
 if _sys.platform == "win32":
     import winsound
@@ -38,8 +37,49 @@ from src.core.config import (
     save_voice_preference,
 )
 from src.core.log import get_logger
+from src.mouth.spelling import spanish_sounds, spell_numbers
 
 logger = get_logger(__name__)
+
+SAMPLE_RATE = 24000
+# Margen sobre la duracion del audio antes de dar por colgado al reproductor externo.
+_PLAYBACK_MARGIN_SECONDS = 15.0
+# Kokoro admite 510 fonemas por sintesis (en espanol, uno por letra mas o menos) y corta el resto.
+_MAX_SPOKEN_CHARS = 350
+_SENTENCE_ENDS = (". ", "? ", "! ", "; ", ": ")
+
+
+def _play_wav(path: str, seconds: float) -> None:
+    """Reproduce un WAV y espera a que termine, con lo que trae cada sistema."""
+    if _sys.platform == "win32":
+        winsound.PlaySound(path, winsound.SND_FILENAME)
+        return
+    # afplay viene con macOS; aplay, con ALSA en Linux.
+    player = "afplay" if _sys.platform == "darwin" else "aplay"
+    subprocess.run([player, path], check=True, capture_output=True, timeout=seconds + _PLAYBACK_MARGIN_SECONDS)
+
+
+def split_for_speech(text: str, limit: int = _MAX_SPOKEN_CHARS) -> List[str]:
+    """Trozos que caben en una sintesis: por frases y, si una sola no cabe, por palabras."""
+    rest = " ".join(text.split())
+    pieces = []
+    while len(rest) > limit:
+        window = rest[: limit + 1]
+        cut = max(window.rfind(mark) for mark in _SENTENCE_ENDS) + 1
+        if cut <= 0:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        pieces.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    return [*pieces, rest] if rest else pieces
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError as exc:
+        logger.debug("No se pudo borrar el audio temporal %s: %s", path, exc)
 
 
 class Mouth:
@@ -66,7 +106,7 @@ class Mouth:
 
         self.MODEL_DIR = self.PROJECT_ROOT / config.model_dir
 
-        self.ONNX_MODEL_PATH = self.MODEL_DIR / "ONNX" / config.onnx_model_file
+        self.ONNX_MODEL_PATH = self.MODEL_DIR / "onnx" / config.onnx_model_file
 
         self.STYLE_VECTOR_FILE = self.PROJECT_ROOT / config.voice_styles_dir
 
@@ -432,93 +472,13 @@ class Mouth:
                 0,
             )
 
-            text_norm = text.lower()
-
-            text_norm = "".join(
-                c
-                for c in unicodedata.normalize(
-                    "NFD",
-                    text_norm,
-                )
-                if unicodedata.category(c) != "Mn"
-            )
-
-            text_norm = text_norm.replace(
-                "qu",
-                "k",
-            )
-
-            text_norm = text_norm.replace(
-                "ce",
-                "se",
-            ).replace(
-                "ci",
-                "si",
-            )
-
-            text_norm = text_norm.replace(
-                "c",
-                "k",
-            )
-
-            text_norm = text_norm.replace(
-                "z",
-                "s",
-            )
-
-            text_norm = text_norm.replace(
-                "v",
-                "b",
-            )
-
-            text_norm = text_norm.replace(
-                "j",
-                "h",
-            )
-
-            text_norm = text_norm.replace(
-                "ll",
-                "j",
-            ).replace(
-                "y",
-                "j",
-            )
-
-            text_norm = text_norm.replace(
-                "\u00f1",
-                "nj",
-            )
-
-            text_norm = text_norm.replace(
-                "g",
-                "\u0261",
-            )
-
-            text_norm = text_norm.replace(
-                "r",
-                "\u0279",
-            )
-
-            text_norm = text_norm.replace(
-                "h",
-                "",
-            )
-
-            text_norm = text_norm.replace(
-                "\u00bf",
-                "",
-            ).replace(
-                "\u00a1",
-                "",
-            )
-
-            words = text_norm.split()
+            words = spanish_sounds(text).split()
 
             phoneme_words = []
 
             for word in words:
                 match = re.search(
-                    r"[a-z\u0261\u0279]",
+                    r"[a-z\u0261\u0272\u0279\u02a7]",
                     word,
                 )
 
@@ -594,6 +554,15 @@ class Mouth:
             logger.error("[VOICE] No hay vector de estilo cargado.")
             return None
 
+        spoken = None
+        for piece in split_for_speech(spell_numbers(text)):
+            spoken = self._synthesize_onnx(piece, selected_voice)
+            if spoken is None:
+                return None
+        return spoken
+
+    def _synthesize_onnx(self, text: str, selected_voice: str) -> Optional[str]:
+        """Sintetiza con Kokoro un trozo que cabe entero y lo reproduce."""
         tokens_input = self._text_to_tokens(
             text,
             selected_voice,
@@ -657,33 +626,25 @@ class Mouth:
             temp_path = temp_file.name
             temp_file.close()
 
-            sf.write(
-                temp_path,
-                audio[0],
-                24000,
-            )
-
-            logger.debug(
-                "[+] Audio temporal generado: %s | voz=%s",
-                temp_path,
-                selected_voice,
-            )
-
-            winsound.PlaySound(
-                temp_path,
-                winsound.SND_FILENAME,
-            )
-
-            logger.debug(r"[+] Audio reproducido")
-
             try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
+                sf.write(
+                    temp_path,
+                    audio[0],
+                    SAMPLE_RATE,
+                )
 
-                    logger.debug("[-] Archivo de audio temporal eliminado")
+                logger.debug(
+                    "[+] Audio temporal generado: %s | voz=%s",
+                    temp_path,
+                    selected_voice,
+                )
 
-            except Exception as e:
-                logger.debug("Mouth.speak: %s", e)
+                _play_wav(temp_path, len(audio[0]) / SAMPLE_RATE)
+
+                logger.debug(r"[+] Audio reproducido")
+            finally:
+                # Tambien si la reproduccion falla: el WAV no se queda en la carpeta temporal.
+                _remove_quietly(temp_path)
 
             return temp_path
 

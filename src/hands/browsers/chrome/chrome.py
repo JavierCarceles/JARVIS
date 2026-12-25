@@ -12,12 +12,11 @@ import os
 from pathlib import Path
 import subprocess
 import time
-import webbrowser
-from typing import List, Optional, Any
+from typing import Any, Dict, List, Optional
 
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import lazy_module as _lazy_module
 
 if _sys.platform == "win32":
     import pyautogui
@@ -34,6 +33,41 @@ logger = get_logger(__name__)
 # ============================================================================
 # APERTURA DE CHROME
 # ============================================================================
+#
+# Una accion que no puede hacer lo que se le pide lanza una excepcion: un texto
+# devuelto cuenta como exito para quien la ejecuta (14.7.2).
+
+
+def _common_actions() -> Any:
+    """Las acciones comunes de aplicaciones si las ventanas van por el contrato de escritorio; en Windows, None.
+
+    ``ScreenManager`` busca las ventanas de Chrome con pygetwindow y Win32, que
+    en macOS no las dan: alli Chrome se maneja como cualquier otra aplicacion.
+    """
+    # Import diferido: applications_core registra sus acciones al importarse.
+    from src.hands.apps import applications_core
+
+    return applications_core if applications_core._window_actions_by_contract() else None
+
+
+def _or_raise(result: Dict[str, Any]) -> None:
+    """Las acciones comunes cuentan su fallo en ``error``; aqui un fallo es una excepcion."""
+    if result.get("error"):
+        raise RuntimeError(str(result["error"]))
+
+
+def _monitor_or_raise(screen_manager: Any, pantalla: int) -> Any:
+    """Monitor ``pantalla`` (1..N); ``ValueError`` con el motivo si no existe."""
+    if pantalla < 1:
+        raise ValueError("El n\u00famero de pantalla debe ser mayor que 0.")
+    screen_manager.refresh_monitors()
+    monitor = screen_manager.get_monitor(pantalla)
+    if monitor is None:
+        total_monitores = len(getattr(screen_manager, "monitors", []) or [])
+        raise ValueError(
+            f"La pantalla {pantalla} no existe. Hay {total_monitores} pantalla(s) detectada(s)."
+        )
+    return monitor
 
 
 @register_action(
@@ -44,17 +78,17 @@ logger = get_logger(__name__)
     confidence_threshold=0.9,
 )
 def abrir_chrome() -> str:
-    """Abre especificamente Google Chrome, sin depender del navegador predeterminado."""
-    logger.info("[CHROME] Abriendo Chrome...")
-    try:
-        if not _abrir_chrome_desde_ruta():
-            return "No se pudo abrir Google Chrome."
+    """Abre Google Chrome por el flujo comun de apertura.
 
-        logger.info("[CHROME] Chrome abierto exitosamente")
-        return "He abierto Google Chrome en tu pantalla predeterminada."
-    except Exception as exc:
-        logger.error(f"[CHROME] Error al abrir Chrome: {exc}")
-        return f"Error al abrir Chrome: {exc}"
+    Es ``open_application("Chrome")``: catalogo, preflight, reutiliza la
+    ventana si ya esta abierto y verifica que aparece, en Windows y en macOS.
+    Antes lanzaba siempre un proceso nuevo y, sin Chrome, abria el navegador
+    por defecto diciendo que era Chrome.
+    """
+    # Import diferido: applications_core registra sus acciones al importarse.
+    from src.hands.apps.applications_core import open_application
+
+    return open_application("Chrome")
 
 
 @register_action(
@@ -64,40 +98,29 @@ def abrir_chrome() -> str:
     parameters={
         "pantalla": {
             "type": "int",
-            "description": "N\u00famero de pantalla disponible",
-            "required": True,
+            # "en la otra pantalla", "en la segunda": sin numero es la 2.
+            "description": "N\u00famero de pantalla disponible; sin decirlo, la segunda",
+            "required": False,
+            "default": 2,
         }
     },
     confidence_threshold=0.9,
 )
-def abrir_chrome_pantalla(pantalla: int = 1) -> str:
+def abrir_chrome_pantalla(pantalla: int = 2) -> str:
     """Abre Chrome en un monitor especifico."""
-    try:
-        if pantalla < 1:
-            return "Error: el n\u00famero de pantalla debe ser mayor que 0."
-
-        screen_manager = get_screen_manager()
-        screen_manager.refresh_monitors()
-        monitor = screen_manager.get_monitor(pantalla)
-
-        if monitor is None:
-            total_monitores = len(getattr(screen_manager, "monitors", []) or [])
-            return (
-                f"Error: la pantalla {pantalla} no existe. "
-                f"Hay {total_monitores} pantalla(s) detectada(s)."
-            )
-
-        open_method = getattr(screen_manager, "open_chrome_on_monitor", None)
-        if not callable(open_method):
-            return "Error: ScreenManager no dispone de apertura de Chrome por monitor."
-
-        if open_method(pantalla):
-            return f"He abierto Google Chrome en tu pantalla {pantalla}."
-
-        return f"No se pudo abrir Chrome en pantalla {pantalla}."
-    except Exception as exc:
-        logger.debug("abrir_chrome_pantalla: %s", exc)
-        return f"Error al abrir Chrome en pantalla {pantalla}: {exc}"
+    screen_manager = get_screen_manager()
+    _monitor_or_raise(screen_manager, pantalla)
+    common = _common_actions()
+    if common is not None:
+        common.open_application("Chrome")
+        _or_raise(common.move_application_to_monitor("Chrome", pantalla))
+        return f"He abierto Google Chrome en tu pantalla {pantalla}."
+    open_method = getattr(screen_manager, "open_chrome_on_monitor", None)
+    if not callable(open_method):
+        raise RuntimeError("ScreenManager no dispone de apertura de Chrome por monitor.")
+    if not open_method(pantalla):
+        raise RuntimeError(f"No se pudo abrir Chrome en pantalla {pantalla}.")
+    return f"He abierto Google Chrome en tu pantalla {pantalla}."
 
 
 # ============================================================================
@@ -107,29 +130,28 @@ def abrir_chrome_pantalla(pantalla: int = 1) -> str:
 
 @register_action(
     name="cerrar_chrome",
-    description="Cierra todas las ventanas de Google Chrome",
+    description="Cerrar todas las ventanas de Google Chrome",
     action_type=ActionType.APPLICATION,
     parameters={},
     confidence_threshold=0.9,
+    # Puede perder pestanas y trabajo sin guardar: el flujo de voz pregunta antes.
+    tags=["chrome", "destructive"],
 )
 def cerrar_chrome() -> str:
     """Cierra las ventanas de Google Chrome."""
     logger.info(r"[CHROME] Cerrando Chrome...")
-    try:
-        screen_manager = get_screen_manager()
-        close_method = getattr(screen_manager, "close_chrome", None)
-        if not callable(close_method):
-            return "Error: ScreenManager no dispone de cierre de Chrome."
-
-        if close_method():
-            logger.info(r"[CHROME] Chrome cerrado exitosamente")
-            return "He cerrado todas las ventanas de Google Chrome."
-
-        logger.warning(r"[CHROME] No se encontraron ventanas de Chrome para cerrar")
-        return "No se encontraron ventanas de Chrome abiertas."
-    except Exception as exc:
-        logger.debug("cerrar_chrome: %s", exc)
-        return f"Error al cerrar Chrome: {exc}"
+    common = _common_actions()
+    if common is not None:
+        return common.close_application("Chrome")
+    close_method = getattr(get_screen_manager(), "close_chrome", None)
+    if not callable(close_method):
+        raise RuntimeError("ScreenManager no dispone de cierre de Chrome.")
+    if close_method():
+        logger.info(r"[CHROME] Chrome cerrado exitosamente")
+        return "He cerrado todas las ventanas de Google Chrome."
+    # No habia nada que cerrar: lo pedido ya se cumple.
+    logger.warning(r"[CHROME] No se encontraron ventanas de Chrome para cerrar")
+    return "No se encontraron ventanas de Chrome abiertas."
 
 
 # ============================================================================
@@ -160,30 +182,21 @@ def calibrar_chrome(pantalla: int = 0) -> str:
     deteccion de monitor, captura y analisis visual son exactamente las mismas
     que para cualquier otra aplicacion.
     """
-    try:
-        if pantalla < 0:
-            return "Error: el n\u00famero de pantalla no puede ser negativo."
+    if pantalla < 0:
+        raise ValueError("El n\u00famero de pantalla no puede ser negativo.")
 
-        from src.hands.calibration.calibration_manager import get_calibration_manager
+    from src.hands.calibration.calibration_manager import get_calibration_manager
 
-        manager = get_calibration_manager()
-        requested = None if int(pantalla) == 0 else int(pantalla)
-        result = manager.calibrate_application("chrome", requested)
+    requested = None if int(pantalla) == 0 else int(pantalla)
+    result = get_calibration_manager().calibrate_application("chrome", requested)
+    if not result.success:
+        raise RuntimeError(f"Error en calibraci\u00f3n: {result.error or 'Error desconocido'}")
 
-        if result.success:
-            monitor = int(result.screen_number or 0)
-            count = int(result.elements_count or 0)
-            if monitor > 0:
-                return (
-                    "Calibraci\u00f3n de Chrome completada en pantalla "
-                    f"{monitor}. Detectados {count} elementos."
-                )
-            return f"Calibraci\u00f3n de Chrome completada. Detectados {count} elementos."
-
-        return f"Error en calibraci\u00f3n: {result.error or 'Error desconocido'}"
-    except Exception as exc:
-        logger.debug("calibrar_chrome: %s", exc)
-        return f"Error al calibrar Chrome: {exc}"
+    monitor = int(result.screen_number or 0)
+    count = int(result.elements_count or 0)
+    if monitor > 0:
+        return f"Calibraci\u00f3n de Chrome completada en pantalla {monitor}. Detectados {count} elementos."
+    return f"Calibraci\u00f3n de Chrome completada. Detectados {count} elementos."
 
 
 # ============================================================================
@@ -198,53 +211,40 @@ def calibrar_chrome(pantalla: int = 0) -> str:
     parameters={
         "pantalla": {
             "type": "int",
-            "description": "N\u00famero de pantalla disponible",
-            "required": True,
+            # "en la otra pantalla", "en la segunda": sin numero es la 2.
+            "description": "N\u00famero de pantalla disponible; sin decirlo, la segunda",
+            "required": False,
+            "default": 2,
         }
     },
     confidence_threshold=0.9,
 )
-def mover_chrome_pantalla(pantalla: int) -> str:
+def mover_chrome_pantalla(pantalla: int = 2) -> str:
     """Mueve una ventana de Chrome al monitor solicitado."""
+    screen_manager = get_screen_manager()
+    _monitor_or_raise(screen_manager, pantalla)
+    common = _common_actions()
+    if common is not None:
+        _or_raise(common.move_application_to_monitor("Chrome", pantalla))
+        return f"He movido Google Chrome a tu pantalla {pantalla}."
+    chrome_windows = _get_chrome_windows(screen_manager)
+    if not chrome_windows:
+        raise RuntimeError("No se encontr\u00f3 ninguna ventana de Chrome para mover.")
+    move_method = getattr(screen_manager, "move_window_to_monitor", None)
+    if not callable(move_method):
+        raise RuntimeError("ScreenManager no dispone de movimiento de ventanas entre monitores.")
+
+    window = _select_preferred_chrome_window(screen_manager, chrome_windows)
+    # Preferir HWND/objeto de ventana cuando ScreenManager lo soporte.
     try:
-        if pantalla < 1:
-            return "Error: el n\u00famero de pantalla debe ser mayor que 0."
-
-        screen_manager = get_screen_manager()
-        screen_manager.refresh_monitors()
-        monitor = screen_manager.get_monitor(pantalla)
-
-        if monitor is None:
-            total_monitores = len(getattr(screen_manager, "monitors", []) or [])
-            return (
-                f"Error: la pantalla {pantalla} no existe. "
-                f"Hay {total_monitores} pantalla(s) detectada(s)."
-            )
-
-        chrome_windows = _get_chrome_windows(screen_manager)
-        if not chrome_windows:
-            return "No se encontr\u00f3 ninguna ventana de Chrome para mover."
-
-        move_method = getattr(screen_manager, "move_window_to_monitor", None)
-        if not callable(move_method):
-            return "Error: ScreenManager no dispone de movimiento de ventanas entre monitores."
-
-        window = _select_preferred_chrome_window(screen_manager, chrome_windows)
-
-        # Preferir HWND/objeto de ventana cuando ScreenManager lo soporte.
-        try:
-            moved = bool(move_method(window, pantalla))
-        except Exception:
-            # Compatibilidad con la API historica basada en titulo.
-            moved = bool(move_method("Google", pantalla))
-
-        if moved:
-            return f"He movido Google Chrome a tu pantalla {pantalla}."
-
-        return f"No se pudo mover Chrome a pantalla {pantalla}."
+        moved = bool(move_method(window, pantalla))
     except Exception as exc:
-        logger.debug("mover_chrome_pantalla: %s", exc)
-        return f"Error al mover Chrome: {exc}"
+        # Compatibilidad con la API historica basada en titulo.
+        logger.debug("mover_chrome_pantalla por ventana: %s", exc)
+        moved = bool(move_method("Google", pantalla))
+    if not moved:
+        raise RuntimeError(f"No se pudo mover Chrome a pantalla {pantalla}.")
+    return f"He movido Google Chrome a tu pantalla {pantalla}."
 
 
 # ============================================================================
@@ -262,27 +262,22 @@ def mover_chrome_pantalla(pantalla: int) -> str:
 def maximizar_chrome() -> str:
     """Maximiza la ventana de Chrome preferentemente la que esta en primer plano."""
     logger.info(r"[CHROME] Maximizando Chrome...")
-    try:
-        screen_manager = get_screen_manager()
-        chrome_windows = _get_chrome_windows(screen_manager)
-
-        if not chrome_windows:
-            logger.warning(r"[CHROME] No se encontro ventana de Chrome para maximizar")
-            return "No se encontr\u00f3 ventana de Chrome para maximizar."
-
-        win = _select_preferred_chrome_window(screen_manager, chrome_windows)
-
-        maximize = getattr(win, "maximize", None)
-        if not callable(maximize):
-            return "No se pudo maximizar la ventana de Chrome."
-
-        maximize()
-        time.sleep(1)
-        logger.info(r"[CHROME] Chrome maximizado exitosamente")
+    common = _common_actions()
+    if common is not None:
+        _or_raise(common.maximize_or_restore_application("Chrome"))
         return "He maximizado la ventana de Google Chrome."
-    except Exception as exc:
-        logger.debug("maximizar_chrome: %s", exc)
-        return f"Error al maximizar Chrome: {exc}"
+    screen_manager = get_screen_manager()
+    chrome_windows = _get_chrome_windows(screen_manager)
+    if not chrome_windows:
+        raise RuntimeError("No se encontr\u00f3 ventana de Chrome para maximizar.")
+
+    maximize = getattr(_select_preferred_chrome_window(screen_manager, chrome_windows), "maximize", None)
+    if not callable(maximize):
+        raise RuntimeError("No se pudo maximizar la ventana de Chrome.")
+    maximize()
+    time.sleep(1)
+    logger.info(r"[CHROME] Chrome maximizado exitosamente")
+    return "He maximizado la ventana de Google Chrome."
 
 
 # ============================================================================
@@ -310,29 +305,6 @@ def _get_chrome_executable() -> Optional[str]:
             return expanded
 
     return None
-
-
-def _abrir_chrome_desde_ruta() -> bool:
-    """Abre Chrome directamente; solo usa webbrowser como ultimo fallback."""
-    try:
-        chrome_exe = _get_chrome_executable()
-        if chrome_exe:
-            subprocess.Popen([chrome_exe, "https://www.google.com"])
-            time.sleep(2)
-            return True
-
-        # Algunos sistemas tienen chrome.exe resoluble por PATH.
-        try:
-            subprocess.Popen(["chrome", "https://www.google.com"])
-            time.sleep(2)
-            return True
-        except (FileNotFoundError, OSError):
-            pass
-
-        return bool(webbrowser.open("https://www.google.com"))
-    except Exception as exc:
-        logger.debug("_abrir_chrome_desde_ruta: %s", exc)
-        return False
 
 
 def _get_chrome_windows(screen_manager: Any) -> List[Any]:

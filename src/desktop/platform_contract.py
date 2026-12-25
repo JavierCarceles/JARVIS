@@ -193,6 +193,10 @@ class PlatformError:
     def __str__(self) -> str:
         return "%s[%s]: %s" % (self.operation or "operacion", self.code.value, self.message)
 
+    def for_user(self) -> str:
+        """El motivo y como arreglarlo, sin codigos: para decirlo en voz alta."""
+        return "%s. %s" % (self.message.rstrip("."), self.instructions) if self.instructions else self.message
+
 
 class PlatformOperationError(Exception):
     """Excepcion que transporta un ``PlatformError`` (uso interno/opcional)."""
@@ -664,6 +668,9 @@ LOGICAL_KEYS = frozenset({
     "enter", "return", "escape", "tab", "space", "backspace", "delete",
     "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    # Solo en los sistemas que tienen la tecla (hoy, Windows).
+    "insert", "printscreen", "capslock", "numlock", "apps",
+    "volumemute", "volumedown", "volumeup",
 })
 
 # Acciones de accesibilidad normalizadas (ver src.desktop.accessibility_model).
@@ -791,7 +798,9 @@ class DesktopPlatformAdapter:
         """Maximiza la ventana en su monitor actual y devuelve su geometria real.
 
         En macOS "maximizar" es ajustar el frame a ``visibleFrame`` via AX
-        (no pantalla completa nativa, que crea otro Space).
+        (no pantalla completa nativa, que crea otro Space). Una ventana de
+        tamano fijo, o que solo crece hasta un limite, se deja entera dentro
+        del area util y el resultado lleva ``details["resizable"] = False``.
         """
         return self._unsupported("maximize_window")
 
@@ -867,6 +876,14 @@ class DesktopPlatformAdapter:
     def click(self, button: str = "left", count: int = 1) -> PlatformResult[None]:
         """Click en la posicion actual del puntero."""
         return self._unsupported("click")
+
+    def drag_pointer(self, x: float, y: float, button: str = "left") -> PlatformResult[None]:
+        """Arrastra desde la posicion actual del puntero hasta (x, y).
+
+        Pulsa el boton donde esta el puntero, lo mueve con el boton pulsado y
+        lo suelta en el destino. El boton nunca queda pulsado, tampoco si falla.
+        """
+        return self._unsupported("drag_pointer")
 
     def scroll(self, amount: int, horizontal: bool = False) -> PlatformResult[None]:
         return self._unsupported("scroll")

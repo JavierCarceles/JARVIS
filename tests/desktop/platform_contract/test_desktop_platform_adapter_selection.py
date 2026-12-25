@@ -100,16 +100,19 @@ class TestLazyNativeImports:
             # En Windows se carga sin error.
             _ = modulo_win.is_available()
         else:
+            # ``is_available`` responde sin lanzar; el error claro llega al usarlo.
+            assert modulo_win.is_available() is False
             with pytest.raises(NativeDependencyUnavailable):
-                modulo_win.is_available()
+                _ = modulo_win.getAllWindows
 
     def test_lazy_windll_solo_windows(self) -> None:
         dll = LazyWinDLL("user32")
         if is_windows():
             assert dll.is_available()
         else:
+            assert dll.is_available() is False
             with pytest.raises(NativeDependencyUnavailable):
-                dll.is_available()
+                _ = dll.GetForegroundWindow
 
     def test_current_platform_name_valido(self) -> None:
         nombre = current_platform_name()

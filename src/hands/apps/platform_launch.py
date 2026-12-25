@@ -57,7 +57,7 @@ preflight | ApplicationPreflight.check: PowerShell shell:AppsFolder        | App
           | uiAccess)                                                       | com.apple.quarantine, spctl
           |                                                                | --assess) como motivo de bloqueo
 classify  | LaunchClassifier: subsistema PE, GetFileVersionInfoW           | LaunchType.BUNDLE para .app
-          | (ctypes.windll.version), .lnk via PowerShell Shell.Application |
+          | (ctypes.windll.version), .lnk via PowerShell WScript.Shell |
 launch    | applications_core: subprocess.Popen([exe]) / webbrowser;       | open -b <bundle_id> (lista de
           | CalibrationManager: explorer.exe shell:AppsFolder\\<AUMID>;    | argumentos) o NSWorkspace
           | aqui: os.startfile(.lnk / URI admitida)                        |
@@ -379,6 +379,8 @@ class ApplicationLaunchAdapter:
     """
 
     platform_name: str = ""
+    # En macOS, al cerrar su ultima ventana el programa sigue abierto (en el Dock).
+    outlives_its_windows: bool = False
 
     def __init__(self, desktop: Any = None, poll_interval: float = 0.25) -> None:
         self._desktop = desktop
@@ -451,8 +453,11 @@ class ApplicationLaunchAdapter:
                     evidence=evidence,
                 )
             if target.target_type == TARGET_URL:
-                scheme = uri_scheme(target.target)
-                if scheme not in ("http", "https"):
+                # La misma regla que la memoria de dominio: http(s), con dominio
+                # y sin espacios ("http://" a secas no se abre).
+                from src.memory.storage import valid_http_url
+
+                if valid_http_url(target.target) is None:
                     return LaunchOutcome.failed(
                         OperationError(OperationStage.LAUNCH, ErrorCode.UNSUPPORTED_URI,
                                        "Solo se abren URL http/https como destino web"),
@@ -552,10 +557,12 @@ class ApplicationLaunchAdapter:
                         evidence={"verified_pids": [window.pid],
                                   "window_match": "nueva_ventana_de_proceso_existente"},
                     )
-            if not pids and not names and preexisting_window_ids is not None and target is not None:
+            shortcut = target is not None and target.target_type == TARGET_LNK
+            if ((not pids and not names) or shortcut) and preexisting_window_ids is not None and target is not None:
                 # Primero por identidad del paquete (AUMID del proceso de la
                 # ventana): no depende del idioma ni del titulo. Si el
-                # adaptador no puede leerla, por titulo.
+                # adaptador no puede leerla, por titulo. Tambien un acceso
+                # directo, que puede apuntar a un programa que arranca otro.
                 window = self._new_window_by_app_id(desktop, preexisting_window_ids, target.app_id)
                 if window is not None:
                     return LaunchOutcome(
@@ -598,12 +605,76 @@ class ApplicationLaunchAdapter:
             evidence={"verified_pids": []},
         )
 
+    def quit_process(self, pid: int) -> bool:
+        """Pide a un programa que salga, sin forzarlo. Solo donde ``outlives_its_windows``."""
+        del pid  # firma del contrato: aqui el programa sale al cerrar su ventana
+        return False
+
     def find_running(self, target: LaunchTarget) -> List[int]:
         """PIDs en ejecucion del destino (por nombre de proceso esperado)."""
         return sorted(self._pids_by_names(target.process_names))
 
     def find_windows_for_pids(self, pids: Sequence[int]) -> Optional[WindowInfo]:
         return self._first_window(self._get_desktop(), list(pids))
+
+    def windows_of_target(self, target: LaunchTarget) -> List[WindowInfo]:
+        """Ventanas visibles que son de ``target`` en este equipo, sin abrir nada.
+
+        Las de sus procesos en ejecucion y, si el destino tiene identidad de
+        paquete, las que el adaptador sabe atribuirle por ella (en Windows,
+        las alojadas en ``ApplicationFrameHost``).
+        """
+        desktop = self._get_desktop()
+        if desktop is None:
+            return []
+        found: Dict[int, WindowInfo] = {}
+        for pid in self.find_running(target):
+            for window in self._windows_of_pid(desktop, pid):
+                found.setdefault(int(window.window_id), window)
+        # Cada busqueda descarta las ya encontradas; el tope evita un bucle sin fin.
+        for _ in range(8):
+            hosted = self._new_window_by_app_id(desktop, list(found), target.app_id) if target.app_id else None
+            if hosted is None:
+                break
+            found[int(hosted.window_id)] = hosted
+        return list(found.values())
+
+    @staticmethod
+    def _windows_of_pid(desktop: Any, pid: int) -> List[WindowInfo]:
+        """Ventanas de aplicacion visibles del proceso ``pid``; vacia si el escritorio no responde.
+
+        Sin el fondo ni la barra de tareas de Windows, que son de ``explorer.exe``.
+        """
+        if desktop is None:
+            return []
+        try:
+            result = desktop.list_windows(pid=int(pid), visible_only=True)
+        except Exception as exc:
+            logger.debug("list_windows(pid=%s) fallo: %s", pid, exc)
+            return []
+        windows = (result.value or []) if getattr(result, "ok", False) else []
+        return [window for window in windows if not _is_shell_window(window)]
+
+    @staticmethod
+    def _open_windows_of_pid(desktop: Any, pid: int) -> Optional[List[WindowInfo]]:
+        """Las ventanas abiertas de ``pid``, tambien las que ahora no se ven; ``None`` si no se puede mirar."""
+        windows = ApplicationLaunchAdapter._windows_of_pid(desktop, pid)
+        known = {int(window.window_id) for window in windows}
+        try:
+            result = desktop.list_windows(pid=int(pid), visible_only=False)
+            if not getattr(result, "ok", False):
+                return None
+            for listed in result.value or []:
+                if int(listed.window_id) in known:
+                    continue
+                # Releida: en macOS la lista no dice cuales son ventanas de verdad y cuales auxiliares.
+                current = desktop.get_window(int(listed.window_id))
+                if getattr(current, "ok", False) and _is_out_of_sight(current.value):
+                    windows.append(current.value)
+        except Exception as exc:
+            logger.debug("No se pudieron leer todas las ventanas del proceso %s: %s", pid, exc)
+            return None
+        return windows
 
     # ------------------------------------------------------------------
     # Ayudas comunes
@@ -623,19 +694,10 @@ class ApplicationLaunchAdapter:
 
     @staticmethod
     def _first_window(desktop: Any, pids: Sequence[int]) -> Optional[WindowInfo]:
-        if desktop is None:
-            return None
         for pid in pids:
-            try:
-                result = desktop.list_windows(pid=int(pid), visible_only=True)
-            except Exception as exc:
-                logger.debug("list_windows(pid=%s) fallo: %s", pid, exc)
-                continue
-            if getattr(result, "ok", False) and result.value:
-                for window in result.value:
-                    if getattr(window, "is_visible", False) and not getattr(window, "is_minimized", False):
-                        return window
-                return result.value[0]
+            windows = ApplicationLaunchAdapter._windows_of_pid(desktop, pid)
+            if windows:
+                return next((window for window in windows if _is_showing(window)), windows[0])
         return None
 
     def _snapshot_window_ids(self) -> List[int]:
@@ -656,21 +718,10 @@ class ApplicationLaunchAdapter:
         desktop: Any, pids: Sequence[int], before_window_ids: Sequence[int]
     ) -> Optional[WindowInfo]:
         """Primera ventana visible de `pids` que no estaba en `before_window_ids`."""
-        if desktop is None or not pids:
-            return None
         known = set(int(w) for w in before_window_ids)
         for pid in pids:
-            try:
-                result = desktop.list_windows(pid=int(pid), visible_only=True)
-            except Exception as exc:
-                logger.debug("list_windows(pid=%s) fallo: %s", pid, exc)
-                continue
-            if not getattr(result, "ok", False):
-                continue
-            for window in result.value or []:
-                if int(window.window_id) in known:
-                    continue
-                if getattr(window, "is_visible", False) and not getattr(window, "is_minimized", False):
+            for window in ApplicationLaunchAdapter._windows_of_pid(desktop, pid):
+                if int(window.window_id) not in known and _is_showing(window):
                     return window
         return None
 
@@ -804,6 +855,100 @@ def get_launch_adapter(platform: Optional[str] = None, app_manager: Any = None, 
 # ============================================================================
 
 
+# Ventanas del propio escritorio de Windows: son del proceso del Explorador,
+# pero cerrarlas no cierra una carpeta (Progman responde con el dialogo de apagar).
+_SHELL_WINDOW_CLASSES = frozenset({"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"})
+_FOLDER_WINDOW_CLASSES = frozenset({"cabinetwclass", "explorewclass"})
+
+
+# Procesos de navegador: una entrada del catalogo con URL y uno de estos
+# ejecutables es una pagina web, no una aplicacion con proceso propio.
+_BROWSER_PROCESS_NAMES = frozenset({
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "safari", "chromium",
+})
+
+
+def hosted_in_browser(app: Any) -> bool:
+    """True si la entrada del catalogo es una pagina que se abre dentro de un navegador.
+
+    Tiene URL y, como ejecutable, ninguno o el de un navegador, y no es el
+    propio navegador (el Chrome del catalogo tambien declara una URL).
+    """
+    kind = getattr(app, "type", "")
+    if str(getattr(kind, "value", kind) or "").lower() == "browser":
+        return False
+    executable = str(getattr(app, "executable", None) or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if executable.endswith(".exe"):
+        executable = executable[:-4]
+    return bool(getattr(app, "url", None)) and (not executable or executable in _BROWSER_PROCESS_NAMES)
+
+
+def _is_shell_window(window: Any) -> bool:
+    """True si la ventana es el escritorio o la barra de tareas, no una ventana de aplicacion.
+
+    De ``explorer.exe`` solo son de aplicacion las carpetas: el resto son piezas
+    del escritorio que cambian con cada version de Windows.
+    """
+    extra = getattr(window, "extra", None)
+    class_name = str((extra.get("class_name") if isinstance(extra, dict) else None) or "").lower()
+    if class_name and str(getattr(window, "app_identity", "") or "").lower() == "explorer.exe":
+        return class_name not in _FOLDER_WINDOW_CLASSES
+    return class_name in _SHELL_WINDOW_CLASSES
+
+
+# Marco y contenido de las aplicaciones de la Store: Windows los deja escondidos al suspenderlas.
+_STORE_WINDOW_CLASSES = frozenset({"applicationframewindow", "windows.ui.core.corewindow"})
+
+
+def _is_out_of_sight(window: Any) -> bool:
+    """Ventana abierta que el usuario no ve, y no una auxiliar de las que nunca se ensenan.
+
+    En macOS, minimizada o de una aplicacion escondida (la accesibilidad la da
+    como ventana suya); en Windows, en otro escritorio virtual.
+    """
+    extra = getattr(window, "extra", None) or {}
+    if extra.get("minimized_source") == "ax":
+        return True
+    return (
+        bool(extra.get("is_cloaked")) and bool(getattr(window, "title", "")) and not extra.get("is_tool_window")
+        and str(extra.get("class_name") or "").casefold() not in _STORE_WINDOW_CLASSES
+        and not _is_shell_window(window)
+    )
+
+
+def _is_showing(window: Any) -> bool:
+    return bool(getattr(window, "is_visible", False)) and not getattr(window, "is_minimized", False)
+
+
+# Proceso anfitrion de las aplicaciones de la Store: su version es la de Windows.
+_PACKAGED_APP_HOST = "applicationframehost.exe"
+
+
+def version_of(outcome: Any) -> str:
+    """Version de la aplicacion abierta; ``""`` si no se sabe.
+
+    La que dice su destino o, si no la dice (las del catalogo en Windows), la
+    del ejecutable del proceso que se ha abierto.
+    """
+    evidence = getattr(getattr(outcome, "target", None), "evidence", None) or {}
+    declared = str(evidence.get("version") or "")
+    pid = getattr(outcome, "pid", None)
+    if declared or not pid or sys.platform != "win32":
+        return declared
+    try:
+        import psutil
+
+        executable = psutil.Process(int(pid)).exe()
+    except Exception as exc:
+        logger.debug("Sin ejecutable del proceso %s: %s", pid, exc)
+        return ""
+    if os.path.basename(executable).casefold() == _PACKAGED_APP_HOST:
+        return ""
+    from src.hands.apps.application_launch_classifier import leer_version_archivo_windows
+
+    return str((leer_version_archivo_windows(executable) or {}).get("ProductVersion") or "")
+
+
 class ApplicationLaunchService:
     """Flujo unico de apertura y cierre de aplicaciones.
 
@@ -848,6 +993,8 @@ class ApplicationLaunchService:
         self._owned: Dict[str, List[int]] = {}
         # Ventanas concretas verificadas al abrir (las unicas que close() cierra).
         self._owned_windows: Dict[str, List[int]] = {}
+        # Destino local ya resuelto de cada aplicacion (None si este equipo no la tiene).
+        self._resolved_targets: Dict[str, Optional[LaunchTarget]] = {}
 
     # ------------------------------------------------------------------
     # Dependencias perezosas
@@ -879,15 +1026,26 @@ class ApplicationLaunchService:
     # API publica
     # ------------------------------------------------------------------
 
-    def open(self, app_name: str, timeout: float = 15.0) -> LaunchOutcome:
-        """Abre (o reutiliza) una aplicacion por nombre por el flujo unico."""
+    def open(
+        self, app_name: str, timeout: float = 15.0, cancel_event: Optional[threading.Event] = None
+    ) -> LaunchOutcome:
+        """Abre (o reutiliza) una aplicacion por nombre por el flujo unico.
+
+        ``cancel_event`` permite cancelar: puesto antes de lanzar, no se lanza
+        ni se toca nada; puesto mientras se abria, se cierran las ventanas que
+        JARVIS acaba de abrir (nunca las que ya existian). En los dos casos el
+        resultado es un fallo ``cancelled``.
+        """
         name = str(app_name or "").strip()
-        if not name or not is_safe_launch_text(name):
+        # Se abre por nombre, nunca por ruta: "..\\algo" o "C:\\x\\algo" sacaria la busqueda de PATH.
+        if not name or not is_safe_launch_text(name) or _looks_like_path(name):
             return LaunchOutcome.failed(
                 OperationError(OperationStage.RESOLUTION, ErrorCode.INVALID_ARGUMENT,
                                "Nombre de aplicacion vacio o con caracteres no admitidos"),
                 app_name=name,
             )
+        if cancel_event is not None and cancel_event.is_set():
+            return self._cancelled_outcome(name)
         key = self.OPEN_KEY_PREFIX + normalize_app_key(name)
         done, cached = self.registry.get(key)
         if done and isinstance(cached, LaunchOutcome):
@@ -907,43 +1065,52 @@ class ApplicationLaunchService:
             if plan.success:
                 self._remember_success(key, plan)
             return plan
-        target = plan
-        outcome = self._launch_and_verify(name, target, timeout, key)
+        if cancel_event is not None and cancel_event.is_set():
+            # El preflight puede tardar: se vuelve a mirar justo antes de lanzar.
+            return self._cancelled_outcome(name)
+        outcome = self._launch_and_verify(name, plan, timeout, key)
+        if outcome.launched and cancel_event is not None and cancel_event.is_set():
+            return self._cancelled_outcome(name, outcome)
         return outcome
 
-    def close(self, app_name: str, only_owned: bool = True) -> LaunchOutcome:
-        """Cierra de forma ordenada SOLO las ventanas que este servicio abrio y
-        verifico (``only_owned=True``). Nunca fuerza el cierre.
+    def _cancelled_outcome(self, name: str, launched: Optional[LaunchOutcome] = None) -> LaunchOutcome:
+        """Resultado de una apertura cancelada. Si ya se habia lanzado, cierra lo propio."""
+        evidence: Dict[str, Any] = {"cancelled": True, "launched": launched is not None}
+        if launched is not None:
+            # Solo las ventanas que este servicio abrio y verifico; nada del usuario.
+            cleanup = self.close(name)
+            evidence["closed_windows"] = list(cleanup.evidence.get("closed_windows", []))
+            logger.info("Apertura de %s cancelada tras lanzar; ventanas propias cerradas: %s",
+                        redact_text(name), evidence["closed_windows"])
+        return LaunchOutcome.failed(
+            OperationError(OperationStage.LAUNCH, ErrorCode.CANCELLED,
+                           "Apertura de %s cancelada" % name, evidence=evidence),
+            app_name=name, **evidence,
+        )
 
-        Se cierran las ventanas concretas registradas al abrir, y solo si siguen
-        perteneciendo al proceso propio registrado. No se cierran el resto de
-        ventanas de ese proceso: un proceso anfitrion compartido (por ejemplo
-        ``ApplicationFrameHost`` de las apps UWP) puede tener ventanas del
-        usuario.
+    def close(self, app_name: str, only_owned: bool = True) -> LaunchOutcome:
+        """Cierra de forma ordenada las ventanas de la aplicacion. Nunca fuerza el cierre.
+
+        Con ``only_owned=True`` solo las que JARVIS abrio y verifico, y solo si
+        siguen perteneciendo al proceso propio registrado: no se cierran el
+        resto de ventanas de ese proceso, porque un proceso anfitrion
+        compartido (``ApplicationFrameHost`` de las apps UWP) puede tener
+        ventanas del usuario. Con ``only_owned=False`` todas las que
+        ``windows_of`` identifica como suyas, tambien las minimizadas y las de
+        otro escritorio virtual (lo pide el usuario al decir "cierra X").
         """
         key = normalize_app_key(app_name)
-        with self._owned_lock:
-            pids = list(self._owned.get(key, []))
-            window_ids = list(self._owned_windows.get(key, []))
+        pids, window_ids = self._owned_of(key)
         if only_owned and not pids:
             return LaunchOutcome.failed(
                 OperationError(OperationStage.PROCESS, ErrorCode.NOT_FOUND,
                                "No hay procesos de %s abiertos por JARVIS en esta sesion" % app_name),
                 app_name=app_name,
             )
-        desktop = self.adapter._get_desktop()
-        closed: List[int] = []
-        if desktop is not None:
-            for window_id in window_ids:
-                try:
-                    current = desktop.get_window(int(window_id))
-                    window = current.value if getattr(current, "ok", False) else None
-                    if window is None or int(getattr(window, "pid", 0) or 0) not in pids:
-                        continue  # ya cerrada o el identificador ya no es de un proceso propio
-                    if getattr(desktop.close_window(int(window_id)), "ok", False):
-                        closed.append(int(window_id))
-                except Exception as exc:
-                    logger.warning("No se pudo cerrar la ventana %s: %s", window_id, exc)
+        if not only_owned:
+            # Antes de olvidar la apertura: windows_of la usa para identificarlas.
+            window_ids = [int(window.window_id) for window in self.windows_of(app_name, include_hidden=True)]
+        closed = self._close_window_ids(window_ids, pids if only_owned else None)
         self.registry.forget(self.OPEN_KEY_PREFIX + key)
         with self._owned_lock:
             self._owned.pop(key, None)
@@ -955,6 +1122,187 @@ class ApplicationLaunchService:
                            "No se encontraron ventanas propias que cerrar"),
             app_name=app_name,
         )
+
+    def quit_own(self, app_name: str, timeout: float = 5.0) -> bool:
+        """Sale del programa que abrio JARVIS cuando ya no le queda ninguna ventana.
+
+        Solo hace algo en macOS. Se pide, no se fuerza: con algo sin guardar
+        pregunta el propio programa. Los que ya estaban abiertos no se tocan.
+        """
+        if not self.adapter.outlives_its_windows:
+            return False
+        key = normalize_app_key(app_name)
+        with self._owned_lock:
+            # No ``_owned_of``: la apertura recordada puede ser una ventana nueva en un programa del usuario.
+            pids = list(self._owned.get(key, []))
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        quitted = [pid for pid in pids if self._quit_idle(pid, deadline)]
+        if quitted:
+            self.registry.forget(self.OPEN_KEY_PREFIX + key)
+            with self._owned_lock:
+                self._owned.pop(key, None)
+                self._owned_windows.pop(key, None)
+        return bool(quitted)
+
+    def _quit_idle(self, pid: int, deadline: float) -> bool:
+        """Espera a que ``pid`` se quede sin ventanas, le pide salir y espera a que termine."""
+        if not self._wait_for(lambda: not self._has_open_windows(pid), deadline):
+            return False
+        return self.adapter.quit_process(pid) and self._wait_for(lambda: not self.adapter._pid_alive(pid), deadline)
+
+    def _wait_for(self, condition: Callable[[], bool], deadline: float) -> bool:
+        while not condition():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(self.adapter.poll_interval)
+        return True
+
+    def _has_open_windows(self, pid: int) -> bool:
+        """Le queda alguna ventana, aunque no se vea; si no se puede mirar, se supone que si."""
+        windows = self.adapter._open_windows_of_pid(self.adapter._get_desktop(), pid)
+        return windows is None or bool(windows)
+
+    def _owned_of(self, key: str) -> Tuple[List[int], List[int]]:
+        """Procesos y ventanas que JARVIS abrio para ``key``.
+
+        Los de este servicio o, si no los tiene (la apertura la hizo otro
+        servicio de la misma sesion), los de la apertura vigente del registro,
+        salvo que aquella apertura reutilizase una ventana del usuario.
+        """
+        with self._owned_lock:
+            pids = list(self._owned.get(key, []))
+            window_ids = list(self._owned_windows.get(key, []))
+        if pids:
+            return pids, window_ids
+        present, remembered = self.registry.get(self.OPEN_KEY_PREFIX + key)
+        if not present or getattr(remembered, "reused_existing", False) or not getattr(remembered, "pid", None):
+            return [], []
+        window = getattr(remembered, "window", None)
+        return [int(remembered.pid)], ([int(window.window_id)] if window is not None else [])
+
+    def _close_window_ids(self, window_ids: Sequence[int], owner_pids: Optional[Sequence[int]]) -> List[int]:
+        """Pide el cierre de cada ventana que siga existiendo; devuelve las cerradas.
+
+        Con ``owner_pids`` solo se cierra la ventana cuyo proceso es uno de ellos.
+        """
+        desktop = self.adapter._get_desktop()
+        closed: List[int] = []
+        if desktop is None:
+            return closed
+        for window_id in window_ids:
+            try:
+                current = desktop.get_window(int(window_id))
+                window = current.value if getattr(current, "ok", False) else None
+                if window is None:
+                    continue  # ya cerrada
+                if owner_pids is not None and int(getattr(window, "pid", 0) or 0) not in owner_pids:
+                    continue  # el identificador ya no es de un proceso propio
+                if getattr(desktop.close_window(int(window_id)), "ok", False):
+                    closed.append(int(window_id))
+            except Exception as exc:
+                logger.warning("No se pudo cerrar la ventana %s: %s", window_id, exc)
+        return closed
+
+    # ------------------------------------------------------------------
+    # Ventanas de una aplicacion
+    # ------------------------------------------------------------------
+
+    def windows_of(self, app_name: str, include_hidden: bool = False) -> List[WindowInfo]:
+        """Ventanas visibles de la aplicacion ``app_name``, sin abrir nada.
+
+        La de la apertura vigente hecha por JARVIS, las de los procesos del
+        ejecutable que declara el catalogo y, si con eso no aparece ninguna,
+        las del destino local de la aplicacion (el de su apertura o el que
+        resuelve este equipo). Vacia si no hay contrato de escritorio o no se
+        identifica ninguna: nunca se devuelve una ventana por parecerse el titulo.
+
+        ``include_hidden``: tambien las abiertas que no se ven (minimizadas en
+        macOS, en otro escritorio virtual en Windows). Hay que saberlo antes de
+        dar por hecho que no hay nada que cerrar.
+        """
+        name = str(app_name or "").strip()
+        desktop = self.adapter._get_desktop() if name else None
+        if desktop is None:
+            return []
+        present, remembered = self.registry.get(self.OPEN_KEY_PREFIX + normalize_app_key(name))
+        remembered = remembered if present else None
+        found: Dict[int, WindowInfo] = {}
+        window = getattr(remembered, "window", None)
+        if window is not None:
+            # Releida: la que se recordo al abrir tiene el estado de entonces
+            # (maximizada, minimizada) y no el de ahora.
+            found[int(window.window_id)] = self._current_window(desktop, window)
+        for other in self._process_windows(name, remembered, desktop, include_hidden):
+            found.setdefault(int(other.window_id), other)
+        return list(found.values())
+
+    @staticmethod
+    def _current_window(desktop: Any, window: WindowInfo) -> WindowInfo:
+        """La ventana tal como esta ahora en el escritorio; la recordada si no se puede leer."""
+        try:
+            current = desktop.get_window(int(window.window_id))
+        except Exception as exc:
+            logger.debug("get_window(%s) fallo: %s", window.window_id, exc)
+            return window
+        value = getattr(current, "value", None)
+        return value if getattr(current, "ok", False) and value is not None else window
+
+    def window_of(self, app_name: str) -> Optional[WindowInfo]:
+        """La ventana de la aplicacion: la primera visible sin minimizar o, si no, la primera."""
+        windows = self.windows_of(app_name)
+        for window in windows:
+            if getattr(window, "is_visible", False) and not getattr(window, "is_minimized", False):
+                return window
+        return windows[0] if windows else None
+
+    def _process_windows(
+        self, name: str, remembered: Any, desktop: Any, include_hidden: bool = False
+    ) -> List[WindowInfo]:
+        """Ventanas de los procesos de la aplicacion (catalogo y, si no, su destino local)."""
+        windows_of_pid = self.adapter._open_windows_of_pid if include_hidden else self.adapter._windows_of_pid
+        app = self._catalog_lookup(name)
+        executable = str(getattr(app, "executable", None) or "").strip()
+        if hosted_in_browser(app):
+            # Una pagina web del catalogo (YouTube, GitHub) declara el ejecutable
+            # del navegador: sus ventanas son las del navegador entero, no suyas.
+            # Solo cuenta la de su apertura recordada.
+            return []
+        windows: List[WindowInfo] = []
+        if executable:
+            for pid in sorted(ApplicationLaunchAdapter._pids_by_names(expected_process_names(executable))):
+                windows.extend(windows_of_pid(desktop, pid) or [])
+        if windows:
+            return windows
+        target = self._local_target(getattr(app, "name", None) or name, remembered)
+        if target is None:
+            return []
+        try:
+            windows = self.adapter.windows_of_target(target)
+            for pid in self.adapter.find_running(target) if include_hidden else ():
+                windows.extend(windows_of_pid(desktop, pid) or [])
+            return windows
+        except Exception as exc:
+            logger.warning("No se pudieron identificar las ventanas de %s: %s", redact_text(name), exc)
+            return []
+
+    def _local_target(self, name: str, remembered: Any) -> Optional[LaunchTarget]:
+        """Destino local de la aplicacion: el de su apertura vigente o el que resuelve este equipo.
+
+        La resolucion (inventario y fuentes del sistema) se hace una vez por
+        servicio y aplicacion, tambien cuando no encuentra nada.
+        """
+        target = getattr(remembered, "target", None)
+        if target is not None:
+            return target
+        key = normalize_app_key(name)
+        if key not in self._resolved_targets:
+            resolution = self._resolve_locally(name)
+            if getattr(resolution, "status", None) == RESOLUTION_ERROR:
+                # Un fallo pasajero (fuente caida, consulta agotada) no se
+                # recuerda: la siguiente consulta lo vuelve a intentar.
+                return None
+            self._resolved_targets[key] = resolution.target if resolution.resolved else None
+        return self._resolved_targets[key]
 
     # ------------------------------------------------------------------
     # Catalogo global
@@ -979,6 +1327,7 @@ class ApplicationLaunchService:
             "logged_in": metadata.get("logged_in", None),
             "resources_available": metadata.get("resources_available", None),
             "url": getattr(app, "url", None),
+            "executable": None if hosted_in_browser(app) else getattr(app, "executable", None),
         }
 
     def _is_open(self, name: str, app: Any) -> bool:
@@ -1008,8 +1357,14 @@ class ApplicationLaunchService:
         display = str(getattr(app, "name", name) or name)
         metadata = getattr(app, "metadata", None) or {}
         entity_id = metadata.get("entity_id")
-        preflight_raw = self.preflight.check(self.catalog_preflight_dict(app))
+        # Abrir no exige tener la sesion iniciada: la propia aplicacion muestra
+        # su pantalla de acceso. El login es requisito de lo que se haga dentro
+        # y del calibrado; como nadie observa el estado de sesion, exigirlo
+        # aqui impedia abrir siempre las aplicaciones que lo declaran.
+        preflight_raw = self.preflight.check({**self.catalog_preflight_dict(app), "login_required": False})
         decision = LaunchPreflight.from_preflight_dict(preflight_raw)
+        # El requisito declarado sigue a la vista en la evidencia.
+        decision.details["login_required"] = bool(getattr(app, "login_required", False))
         # Cuando el preflight no resuelve un ejecutable para el nombre del
         # catalogo (a menudo localizado) y la entidad no trae un destino propio
         # verificable en este equipo, se intenta la resolucion local por nombre
@@ -1037,6 +1392,11 @@ class ApplicationLaunchService:
                     app_name=display,
                 )
 
+        if hosted_in_browser(app):
+            # Una pagina (YouTube) se abre por su direccion. Lanzar "su" ejecutable abria
+            # el navegador a secas y, si ya estaba abierto, se daba la pagina por abierta.
+            return self._url_target(app, display, entity_id, decision)
+
         # Ruta del ejecutable que el propio preflight resolvio y valido en este
         # equipo (shell:AppsFolder, inventario por machine_id, PATH o App Paths).
         preflight_path = str(decision.details.get("executable_path") or "").strip()
@@ -1044,30 +1404,18 @@ class ApplicationLaunchService:
             preflight_path = ""
 
         requirements = list(getattr(app, "preflight_requirements", None) or [])
-        if ("application_available" in requirements and not self._available(app)
-                and not preflight_path):
+        # Si se va a buscar en este equipo, es esa busqueda la que dice si falta.
+        if ("application_available" in requirements and not resolver_localmente
+                and not self._available(app) and not preflight_path):
             return LaunchOutcome.failed(
                 OperationError(OperationStage.RESOLUTION, ErrorCode.NOT_INSTALLED,
                                "La aplicacion %s no esta disponible" % display),
                 app_name=display,
             )
 
-        if self._is_open(name, app):
-            open_cap = None
-            try:
-                open_cap = app.get_capability("open")
-            except Exception as exc:
-                logger.debug("get_capability(open) fallo: %s", exc)
-            preconditions = list(getattr(open_cap, "preconditions", None) or []) if open_cap else []
-            if any("closed" in str(p).lower() for p in preconditions):
-                return LaunchOutcome.failed(
-                    OperationError(
-                        OperationStage.PREFLIGHT, ErrorCode.ALREADY_OPEN_REQUIRES_CLOSED,
-                        "La aplicacion %s ya esta abierta pero su contrato requiere cerrarla "
-                        "primero (precondiciones: %s)" % (display, preconditions),
-                    ),
-                    app_name=display,
-                )
+        # Una capacidad de abrir con la precondicion "<app>_closed" dice de que estado parte el
+        # planificador; pedir que se abra lo que ya esta abierto es reutilizarlo, no un error.
+        if not resolver_localmente and getattr(app, "executable", None) and self._is_open(name, app):
             window = self._existing_window_for(app)
             if window is not None or not self._running_without_window(app):
                 return LaunchOutcome(
@@ -1081,19 +1429,7 @@ class ApplicationLaunchService:
             logger.info("%s esta en ejecucion sin ventana visible; se abre una ventana nueva", display)
 
         if resolver_localmente:
-            resolution = self._resolve_locally(name)
-            if not resolution.resolved:
-                if resolution.status == AMBIGUOUS:
-                    return self._ambiguity_outcome(display, resolution)
-                return self._catalog_unresolved_outcome(display, app, resolution, decision)
-            target = resolution.target
-            assert target is not None
-            if entity_id and not target.catalog_entity_id:
-                target.catalog_entity_id = entity_id
-            gate = self._target_preflight(target)
-            if isinstance(gate, LaunchOutcome):
-                return gate
-            return target
+            return self._plan_locally(name, app, display, decision)
 
         executable = str(getattr(app, "executable", None) or "").strip()
         url = str(getattr(app, "url", None) or "").strip()
@@ -1140,20 +1476,15 @@ class ApplicationLaunchService:
                 evidence={"preflight": decision.to_dict()},
             )
         if url:
-            return LaunchTarget(
-                identity=str(entity_id or "catalogo:%s" % normalize_app_key(display)),
-                display_name=display,
-                target_type=TARGET_URL,
-                target=url,
-                platform=sys.platform,
-                source="catalogo_global",
-                catalog_entity_id=entity_id,
-                evidence={"preflight": decision.to_dict()},
-            )
+            return self._url_target(app, display, entity_id, decision)
 
         # Entidad del catalogo sin ejecutable ni URL (p. ej. auto-registrada por
         # el descubrimiento): el destino SOLO se obtiene de la resolucion local
         # por machine_id; nunca de la ruta observada guardada en el catalogo.
+        return self._plan_locally(name, app, display, decision)
+
+    def _plan_locally(self, name: str, app: Any, display: str, decision: LaunchPreflight) -> Any:
+        """Plan de una aplicacion del catalogo cuyo destino se busca en este equipo."""
         resolution = self._resolve_locally(name)
         if not resolution.resolved:
             if resolution.status == AMBIGUOUS:
@@ -1161,12 +1492,24 @@ class ApplicationLaunchService:
             return self._catalog_unresolved_outcome(display, app, resolution, decision)
         target = resolution.target
         assert target is not None
+        entity_id = (getattr(app, "metadata", None) or {}).get("entity_id")
         if entity_id and not target.catalog_entity_id:
             target.catalog_entity_id = entity_id
-        gate = self._target_preflight(target)
-        if isinstance(gate, LaunchOutcome):
-            return gate
-        return target
+        return self._target_preflight(target) or self._reuse_or_launch(target)
+
+    @staticmethod
+    def _url_target(app: Any, display: str, entity_id: Any, decision: LaunchPreflight) -> LaunchTarget:
+        """Destino web de una entrada del catalogo: se abre en el navegador predeterminado."""
+        return LaunchTarget(
+            identity=str(entity_id or "catalogo:%s" % normalize_app_key(display)),
+            display_name=display,
+            target_type=TARGET_URL,
+            target=str(app.url).strip(),
+            platform=sys.platform,
+            source="catalogo_global",
+            catalog_entity_id=entity_id,
+            evidence={"preflight": decision.to_dict()},
+        )
 
     @staticmethod
     def _catalog_unresolved_outcome(
@@ -1283,18 +1626,26 @@ class ApplicationLaunchService:
             return LaunchOutcome.failed(error, app_name=name)
         target = resolution.target
         assert target is not None
-        gate = self._target_preflight(target)
-        if isinstance(gate, LaunchOutcome):
-            return gate
+        return self._target_preflight(target) or self._reuse_or_launch(target)
+
+    def _reuse_or_launch(self, target: LaunchTarget) -> Any:
+        """La ventana que el destino ya tenga abierta o, si no tiene ninguna, el destino para lanzarlo.
+
+        Hay que mirarlo antes: relanzar una aplicacion de instancia unica no da
+        proceso ni ventana nuevos, y la verificacion lo daria por fallido.
+        """
         running = self.adapter.find_running(target)
+        window = self.adapter.find_windows_for_pids(running) if running else None
+        if window is None and not running and target.app_id:
+            # Un paquete (Configuracion, Store) no da nombre de proceso: se reconoce por la ventana.
+            window = next(iter(self.adapter.windows_of_target(target)), None)
+        if window is not None:
+            return LaunchOutcome(
+                True, pid=window.pid, window=window, reused_existing=True,
+                target=target, app_name=target.display_name, process_verified=True,
+                window_verified=True, evidence={"reuse": "instancia_existente"},
+            )
         if running:
-            window = self.adapter.find_windows_for_pids(running)
-            if window is not None:
-                return LaunchOutcome(
-                    True, pid=window.pid, window=window, reused_existing=True,
-                    target=target, app_name=target.display_name, process_verified=True,
-                    window_verified=True, evidence={"reuse": "instancia_existente"},
-                )
             # Procesos residentes sin ventana visible: se lanza para obtener una.
             logger.info(
                 "%s esta en ejecucion sin ventana visible; se abre una ventana nueva",
@@ -1469,7 +1820,15 @@ class ApplicationLaunchService:
             except Exception as exc:
                 logger.debug("get_window(%s) fallo: %s", window_id, exc)
                 return False
-            return bool(getattr(current, "ok", False) and getattr(current, "value", None) is not None)
+            value = getattr(current, "value", None)
+            if not getattr(current, "ok", False) or value is None:
+                return False
+            if getattr(value, "is_visible", True):
+                return True
+            # Una aplicacion de la Store cerrada deja su ventana escondida: no hay nada que reutilizar. Y en
+            # macOS toda ventana fuera de la pantalla consta como minimizada si la accesibilidad no la conoce.
+            source = (getattr(value, "extra", None) or {}).get("minimized_source")
+            return bool(getattr(value, "is_minimized", False)) and source != "cg_offscreen"
 
         if pid:
             self.registry.mark_success(key, outcome, ttl_seconds=None, still_valid=still_valid)
@@ -1630,6 +1989,7 @@ __all__ = [
     "ApplicationLaunchAdapter",
     "UnsupportedLaunchAdapter",
     "ApplicationLaunchService",
+    "version_of",
     "get_launch_adapter",
     "is_safe_launch_text",
     "uri_scheme",

@@ -115,10 +115,8 @@ class TestAdaptiveCaptureGuiReal(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
-            raise RuntimeError(
-                "Test GUI real de AdaptiveCapture requiere JARVIS_TEST_GUI_REAL=1 "
-                "(abre una unica ventana de Notepad en el monitor secundario derecho). "
-                "No se skipea: ejecutar con JARVIS_TEST_GUI_REAL=1."
+            raise unittest.SkipTest(
+                "Test GUI real de AdaptiveCapture: abre una ventana de Notepad; requiere JARVIS_TEST_GUI_REAL=1"
             )
         if _gui_lock_activo_adaptive():
             raise RuntimeError(

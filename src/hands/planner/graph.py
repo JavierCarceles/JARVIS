@@ -8,10 +8,10 @@ se simulan sobre copias para que la busqueda no altere el estado del llamador.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import heapq
 import json
-import logging
 import math
 import pickle
 import time
@@ -21,12 +21,11 @@ from datetime import date, datetime
 from enum import Enum
 from itertools import count
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from src.hands.planner.node import Node, Goal, NodeType
+from src.hands.planner.node import Node, Goal, NodeType, atom_state_changes
 from src.hands.planner.heuristic import Heuristic, HeuristicType
 from src.hands.planner.preconditions_effects import (
-    PreconditionsEffectsManager,
     Condition,
     Effect,
 )
@@ -44,8 +43,6 @@ class SearchStrategy(Enum):
     BFS = "bfs"
     DFS = "dfs"
     GREEDY = "greedy"
-    # Alias historico conservado para compatibilidad.
-    Dijkstra = DIJKSTRA
 
 
 @dataclass
@@ -84,8 +81,6 @@ def _copy_state(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not isinstance(state, dict):
         return {}
     try:
-        import copy
-
         result = copy.deepcopy(state)
         return result if isinstance(result, dict) else dict(state)
     except Exception:
@@ -95,6 +90,69 @@ def _copy_state(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 def _type_value(value: Any) -> Any:
     """Devuelve el valor estable de un Enum sin modificar otros objetos."""
     return value.value if isinstance(value, Enum) else value
+
+
+def _set_value(state: Dict[str, Any], key: str, value: Any) -> None:
+    state[key] = value
+
+
+def _increment(state: Dict[str, Any], key: str, value: Any) -> None:
+    state[key] = _safe_float(state.get(key), 0.0) + _safe_float(value, 1.0)
+
+
+def _decrement(state: Dict[str, Any], key: str, value: Any) -> None:
+    state[key] = _safe_float(state.get(key), 0.0) - _safe_float(value, 1.0)
+
+
+def _list_of(state: Dict[str, Any], key: str) -> List[Any]:
+    current = state.get(key, [])
+    return list(current) if isinstance(current, list) else []
+
+
+def _remove_item(state: Dict[str, Any], key: str, value: Any) -> None:
+    items = _list_of(state, key)
+    if value in items:
+        items.remove(value)
+    state[key] = items
+
+
+def _append_item(state: Dict[str, Any], key: str, value: Any) -> None:
+    state[key] = _list_of(state, key) + [value]
+
+
+# Tipo de un efecto en forma de diccionario -> como cambia el estado.
+_DICT_EFFECTS: Dict[str, Callable[[Dict[str, Any], str, Any], None]] = {
+    "state_set": _set_value,
+    "set": _set_value,
+    "state_increment": _increment,
+    "increment": _increment,
+    "state_decrement": _decrement,
+    "decrement": _decrement,
+    "state_remove": _remove_item,
+    "remove": _remove_item,
+    "state_append": _append_item,
+    "append": _append_item,
+}
+
+
+def effects_from_declared(effects: Any) -> List[Any]:
+    """Efectos de una arista a partir de los que declara un nodo.
+
+    Un efecto de texto ("chrome_open") pasa a ser un ``Effect`` que pone ese
+    hecho a True y, si es un estado de aplicacion, sus contrarios a False
+    ("chrome_closed"); sin esto ninguna ruta de mas de un salto era transitable.
+    Los demas efectos se conservan como llegan.
+    """
+    result: List[Any] = []
+    for effect in effects or []:
+        if not isinstance(effect, str):
+            result.append(effect)
+            continue
+        result.extend(
+            Effect(type="state_set", key=key, value=value)
+            for key, value in atom_state_changes(effect).items()
+        )
+    return result
 
 
 @dataclass
@@ -107,7 +165,8 @@ class GraphEdge:
     transition_type: str = "normal"
     conditions: List[Any] = field(default_factory=list)
     preconditions: List[Condition] = field(default_factory=list)
-    effects: List[Effect] = field(default_factory=list)
+    # ``Effect``, diccionarios declarativos o cualquier objeto con ``apply``.
+    effects: List[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.source_id = str(self.source_id)
@@ -215,73 +274,53 @@ class GraphEdge:
         return True
 
     def apply_effects(self, current_state: Dict[str, Any]) -> Dict[str, Any]:
-        """Aplica efectos a una copia del estado, registrando los fallos reales."""
+        """Aplica todos los efectos a una copia del estado, o ninguno si uno falla."""
         state = _copy_state(current_state)
-        for effect in self.effects:
+        try:
+            for effect in self.effects:
+                state = self._apply_effect(effect, state)
+        except Exception as exc:
+            logger.warning(
+                "[GRAPH] No se pudo aplicar efecto en %s -> %s: %s",
+                self.source_id,
+                self.target_id,
+                exc,
+            )
+            # Una transicion se aplica entera o no se aplica: un estado a medias
+            # haria creer a la busqueda que el salto se completo.
+            return _copy_state(current_state)
+        return state
+
+    def _apply_effect(self, effect: Any, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Estado tras un efecto. Lanza si el efecto falla; uno no aplicable se ignora."""
+        apply_method = getattr(effect, "apply", None)
+        if callable(apply_method):
             try:
-                apply_method = getattr(effect, "apply", None)
-                if callable(apply_method):
-                    try:
-                        updated = apply_method(state)
-                    except TypeError:
-                        # Algunas APIs antiguas aceptan un segundo contexto opcional.
-                        updated = apply_method(state, {})
-                    if isinstance(updated, dict):
-                        state = updated
-                    continue
+                updated = apply_method(state)
+            except TypeError:
+                # Algunas APIs antiguas aceptan un segundo contexto opcional.
+                updated = apply_method(state, {})
+            return updated if isinstance(updated, dict) else state
+        if isinstance(effect, dict):
+            return self._apply_dict_effect(effect, state)
+        logger.debug("[GRAPH] Efecto no aplicable (%s -> %s): %r", self.source_id, self.target_id, effect)
+        return state
 
-                if isinstance(effect, dict):
-                    key = effect.get("key", effect.get("state"))
-                    value = effect.get("value")
-                    effect_type = str(_type_value(effect.get("type", "state_set"))).lower()
-                    if not key and effect_type != "composite":
-                        logger.warning(
-                            "[GRAPH] Efecto sin clave en %s -> %s",
-                            self.source_id,
-                            self.target_id,
-                        )
-                        continue
-                    if effect_type in {"state_set", "set"}:
-                        state[str(key)] = value
-                    elif effect_type in {"state_increment", "increment"}:
-                        state[str(key)] = _safe_float(state.get(str(key)), 0.0) + _safe_float(value, 1.0)
-                    elif effect_type in {"state_decrement", "decrement"}:
-                        state[str(key)] = _safe_float(state.get(str(key)), 0.0) - _safe_float(value, 1.0)
-                    elif effect_type in {"state_remove", "remove"}:
-                        items = list(state.get(str(key), [])) if isinstance(state.get(str(key), []), list) else []
-                        if value in items:
-                            items.remove(value)
-                        state[str(key)] = items
-                    elif effect_type in {"state_append", "append"}:
-                        items = list(state.get(str(key), [])) if isinstance(state.get(str(key), []), list) else []
-                        items.append(value)
-                        state[str(key)] = items
-                    elif effect_type == "composite":
-                        params = effect.get("parameters", {}) or {}
-                        for nested in params.get("effects", []):
-                            state = GraphEdge(
-                                self.source_id,
-                                self.target_id,
-                                self.cost,
-                                effects=[nested],
-                            ).apply_effects(state)
-                    else:
-                        logger.debug("[GRAPH] Tipo de efecto no soportado: %s", effect_type)
-                    continue
-
-                logger.debug(
-                    "[GRAPH] Efecto no aplicable (%s -> %s): %r",
-                    self.source_id,
-                    self.target_id,
-                    effect,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[GRAPH] No se pudo aplicar efecto en %s -> %s: %s",
-                    self.source_id,
-                    self.target_id,
-                    exc,
-                )
+    def _apply_dict_effect(self, effect: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        effect_type = str(_type_value(effect.get("type", "state_set"))).lower()
+        if effect_type == "composite":
+            for nested in (effect.get("parameters", {}) or {}).get("effects", []):
+                state = self._apply_effect(nested, state)
+            return state
+        key = effect.get("key", effect.get("state"))
+        if not key:
+            logger.warning("[GRAPH] Efecto sin clave en %s -> %s", self.source_id, self.target_id)
+            return state
+        change = _DICT_EFFECTS.get(effect_type)
+        if change is None:
+            logger.debug("[GRAPH] Tipo de efecto no soportado: %s", effect_type)
+            return state
+        change(state, str(key), effect.get("value"))
         return state
 
     def get_total_cost(self, current_state: Optional[Dict[str, Any]] = None) -> float:
@@ -417,11 +456,10 @@ class StateGraph:
         self.edges: List[GraphEdge] = []
         self.heuristic = heuristic or Heuristic(HeuristicType.GOAL_DISTANCE)
         self.graph_cache: Dict[str, Any] = {}
-        self.preconditions_effects_manager = PreconditionsEffectsManager()
         self.last_search_iterations = 0
         self.last_search_elapsed = 0.0
         self._graph_revision = 0
-        logger.info("[GRAPH] Grafo de estados inicializado")
+        logger.debug("[GRAPH] Grafo de estados inicializado")
 
     @property
     def graph_revision(self) -> int:
@@ -478,9 +516,10 @@ class StateGraph:
         conditions: Optional[List[Any]] = None,
         transition_type: str = "normal",
         preconditions: Optional[List[Condition]] = None,
-        effects: Optional[List[Effect]] = None,
+        effects: Optional[List[Any]] = None,
     ) -> bool:
-        if source_id not in self.nodes or target_id not in self.nodes:
+        """Anade una transicion; ``effects`` admite tambien hechos de texto ("chrome_open")."""
+        if not self._known_nodes(source_id, target_id):
             return False
         numeric_cost = _safe_float(cost, float("inf"))
         if not math.isfinite(numeric_cost) or numeric_cost < 0:
@@ -492,7 +531,7 @@ class StateGraph:
             transition_type=transition_type or "normal",
             conditions=list(conditions or []),
             preconditions=list(preconditions or []),
-            effects=list(effects or []),
+            effects=effects_from_declared(effects),
         )
         # Conserva las aristas paralelas si difieren en tipo/condiciones, pero evita
         # duplicar accidentalmente la misma transicion declarativa.
@@ -533,6 +572,19 @@ class StateGraph:
         self._invalidate_search_cache()
         return True
 
+    def _known_nodes(self, *node_ids: Any) -> bool:
+        """True si todos los ids son nodos del grafo; un id que no puede ser clave no lo es."""
+        try:
+            return all(node_id in self.nodes for node_id in node_ids)
+        except TypeError:
+            return False
+
+    def _search_error(self, limit: int) -> str:
+        """Por que la ultima busqueda no dio ruta: se agoto el limite o no la hay."""
+        if self.last_search_iterations >= limit:
+            return f"B\u00fasqueda detenida al llegar al l\u00edmite de {limit} iteraciones sin encontrar ruta"
+        return "No se encontr\u00f3 una ruta dentro de los l\u00edmites indicados"
+
     @staticmethod
     def _conditions_equivalent(left: List[Any], right: List[Any]) -> bool:
         try:
@@ -565,9 +617,9 @@ class StateGraph:
             selected = self._normalize_strategy(strategy)
         except ValueError as exc:
             return self._route_error(start_node_id, goal_node_id, str(strategy), state, str(exc), started)
-        if start_node_id not in self.nodes:
+        if not self._known_nodes(start_node_id):
             return self._route_error(start_node_id, goal_node_id, selected.value, state, f"Nodo inicial no encontrado: {start_node_id}", started)
-        if goal_node_id not in self.nodes:
+        if not self._known_nodes(goal_node_id):
             return self._route_error(start_node_id, goal_node_id, selected.value, state, f"Nodo objetivo no encontrado: {goal_node_id}", started)
         limit = self._normalize_max_iterations(max_iterations)
         alternatives_limit = self._normalize_alternative_count(alternative_count)
@@ -600,7 +652,7 @@ class StateGraph:
             elapsed_time=time.perf_counter() - started,
             initial_state=state,
             final_state=final_state,
-            error=None if success else "No se encontr\u00f3 una ruta dentro de los l\u00edmites indicados",
+            error=None if success else self._search_error(limit),
         )
 
     @staticmethod
@@ -695,15 +747,17 @@ class StateGraph:
         heapq.heappush(heap, (self._estimate_heuristic(start_node_id, initial, goal), 0.0, next(sequence), start_node_id, initial))
         best_g: Dict[Tuple[str, str], float] = {start_key: 0.0}
         parent: Dict[Tuple[str, str], Optional[Tuple[Tuple[str, str], str]]] = {start_key: None}
-        closed: Set[Tuple[str, str]] = set()
         iterations = 0
         while heap and iterations < max_iterations:
             _, g_cost, _, current_id, state = heapq.heappop(heap)
             iterations += 1
             current_key = (current_id, self._state_signature(state))
-            if g_cost > best_g.get(current_key, float("inf")) + 1e-12 or current_key in closed:
+            # Solo se descarta la entrada superada por otra mejor. Un conjunto de
+            # cerrados impedia volver a expandir un estado al que se llegaba mas
+            # barato despues (heuristica no consistente) y la ruta devuelta no
+            # correspondia a su coste.
+            if g_cost > best_g.get(current_key, float("inf")) + 1e-12:
                 continue
-            closed.add(current_key)
             if current_id == goal_node_id:
                 self.last_search_iterations = iterations
                 return self._reconstruct_state_path(current_key, parent), g_cost
@@ -936,31 +990,31 @@ class StateGraph:
         path: List[str],
         current_state: Optional[Dict[str, Any]] = None,
     ) -> List[GraphEdge]:
-        """Obtiene una arista por salto; con paralelas elige la primera valida."""
+        """Obtiene una arista por salto; con paralelas, la transitable mas barata."""
         if len(path) < 2:
             return []
         result: List[GraphEdge] = []
         state: Dict[str, Any] = _copy_state(current_state)
         for source_id, target_id in zip(path, path[1:]):
-            candidates = [
-                edge for edge in self.edges
-                if edge.source_id == source_id and edge.target_id == target_id
-            ]
-            if not candidates:
+            edge = self._edge_for_hop(source_id, target_id, state) or self.get_edge(source_id, target_id)
+            if edge is None:
                 continue
-            edge = next((candidate for candidate in candidates if candidate.can_traverse(state)), candidates[0])
             result.append(edge)
             state = edge.apply_effects(state)
         return result
 
+    def _edge_for_hop(self, source_id: str, target_id: str, state: Dict[str, Any]) -> Optional[GraphEdge]:
+        """Arista transitable de menor coste entre dos nodos (la que elige la busqueda), o None."""
+        candidates = [
+            edge for edge in self.edges
+            if edge.source_id == source_id and edge.target_id == target_id and edge.can_traverse(state)
+        ]
+        return min(candidates, key=lambda edge: edge.get_total_cost(state)) if candidates else None
+
     def apply_path_effects(self, path: List[str], current_state: Dict[str, Any]) -> Dict[str, Any]:
         state = _copy_state(current_state)
         for source_id, target_id in zip(path, path[1:]):
-            candidates = [
-                edge for edge in self.edges
-                if edge.source_id == source_id and edge.target_id == target_id
-            ]
-            edge = next((candidate for candidate in candidates if candidate.can_traverse(state)), None)
+            edge = self._edge_for_hop(source_id, target_id, state)
             if edge is None:
                 logger.warning("[GRAPH] No se puede reproducir el salto %s -> %s; se detiene la simulacion", source_id, target_id)
                 break
@@ -1226,7 +1280,6 @@ class StateGraph:
         self.graph_nodes = staged.graph_nodes
         self.edges = staged.edges
         self.heuristic = staged.heuristic
-        self.preconditions_effects_manager = staged.preconditions_effects_manager
         self.graph_cache.clear()
         self._invalidate_search_cache()
 
@@ -1265,7 +1318,6 @@ class StateGraph:
                 self.edges = imported.edges
                 self.heuristic = imported.heuristic
                 self.graph_cache = dict(getattr(imported, "graph_cache", {}) or {})
-                self.preconditions_effects_manager = imported.preconditions_effects_manager
                 self._invalidate_search_cache()
             else:
                 return False
@@ -1486,61 +1538,107 @@ class StateGraph:
         return hashlib.sha256(canonical.encode("utf-8", errors="replace")).hexdigest()
 
 
+# Transiciones fijas de cada dominio: (origen, destino, coste, condiciones, tipo).
+_DOMAIN_EDGES: Dict[str, Tuple[Tuple[str, str, float, Tuple[str, ...], str], ...]] = {
+    "navigation": (
+        ("chrome.closed", "chrome.open", 10.0, ("chrome_closed",), "normal"),
+        ("chrome.open", "chrome.activate", 2.0, ("chrome_open",), "normal"),
+        ("chrome.activate", "focus_address_bar", 1.0, ("chrome_active",), "normal"),
+        ("focus_address_bar", "type_url", 1.0, ("address_bar_focused",), "normal"),
+        ("type_url", "press_enter", 1.0, ("url_typed",), "normal"),
+        ("press_enter", "destination.loaded", 1.0, ("destination_loaded",), "normal"),
+        ("chrome.activate", "click_address_bar", 1.5, ("chrome_active",), "alternative"),
+        ("click_address_bar", "type_url", 1.0, ("address_bar_clicked",), "alternative"),
+        ("chrome.activate", "hotkey_ctrl_l", 0.5, ("chrome_active",), "alternative"),
+        ("hotkey_ctrl_l", "focus_address_bar", 0.0, (), "alternative"),
+        ("chrome.activate", "search_google", 3.0, ("chrome_active",), "alternative"),
+        ("search_google", "destination.loaded", 1.0, ("search_performed",), "normal"),
+    ),
+    "application": (
+        ("application.closed", "application.open", 5.0, ("app_closed",), "normal"),
+        ("application.open", "application.active", 1.0, ("app_open",), "normal"),
+        ("application.active", "application.inactive", 0.5, ("app_active",), "alternative"),
+        ("application.inactive", "application.active", 1.0, ("app_inactive",), "normal"),
+        ("application.active", "element.focused", 1.0, ("app_active",), "normal"),
+        ("element.focused", "text.typed", 1.0, ("element_focused",), "normal"),
+        ("text.typed", "action.executed", 0.5, ("text_typed",), "normal"),
+    ),
+}
+# Transicion de entrada de cada dominio: (origen, destino, hecho que exige, hecho
+# que deja si el nodo destino no declara efectos).
+_DOMAIN_ENTRY: Dict[str, Tuple[str, str, str, str]] = {
+    "navigation": ("chrome.closed", "chrome.open", "chrome_closed", "chrome_open"),
+    "application": ("application.closed", "application.open", "app_closed", "app_open"),
+}
+
+
+def _detached_node(node: Any) -> Any:
+    """Copia del nodo con la adyacencia vacia (el propio nodo si no se puede copiar)."""
+    try:
+        clone = copy.copy(node)
+        clone.in_edges, clone.out_edges, clone.edge_costs = [], [], {}
+    except (AttributeError, TypeError):
+        return node
+    return clone
+
+
 class GraphBuilder:
-    """Constructores de grafos basicos de navegacion y estado de aplicacion."""
+    """Construye un grafo: transiciones fijas del dominio mas las que declaran los nodos."""
+
+    @staticmethod
+    def build(
+        nodes: Dict[str, Node],
+        domain: str = "navigation",
+        heuristic: Optional[Heuristic] = None,
+        declared_edges: Optional[Callable[[StateGraph, Dict[str, Node]], None]] = None,
+    ) -> StateGraph:
+        """Grafo de ``domain`` con ``heuristic`` sobre copias de ``nodes``.
+
+        Cada transicion fija lleva los efectos que declara su nodo destino, para
+        que la ruta se pueda recorrer salto a salto. ``declared_edges(grafo,
+        nodos)`` anade las transiciones que salen de las dependencias y
+        precondiciones de los nodos. El grafo trabaja con copias: no escribe en
+        los nodos del catalogo y reconstruirlo no arrastra relaciones viejas.
+        """
+        graph = StateGraph(heuristic)
+        own = {key: _detached_node(node) for key, node in nodes.items()}
+        for node in own.values():
+            graph.add_node(node)
+        table = _DOMAIN_EDGES.get(domain, ())
+        added = 0
+        for source, target, cost, conditions, transition in table:
+            if source in own and target in own and graph.add_edge(
+                source, target, cost, list(conditions), transition,
+                effects=list(getattr(own[target], "effects", []) or []),
+            ):
+                added += 1
+        GraphBuilder._complete_entry_edge(graph, domain)
+        if declared_edges is not None:
+            declared_edges(graph, own)
+        logger.info(
+            "[GRAPH] Grafo %s: %d nodos, %d aristas (%d de %d transiciones fijas)",
+            domain, len(graph.nodes), len(graph.edges), added, len(table),
+        )
+        return graph
+
+    @staticmethod
+    def _complete_entry_edge(graph: StateGraph, domain: str) -> None:
+        entry = _DOMAIN_ENTRY.get(domain)
+        edge = graph.get_edge(entry[0], entry[1]) if entry else None
+        if entry is None or edge is None:
+            return
+        edge.preconditions.append(Condition(type=ConditionType.STATE_TRUE, key=entry[2]))
+        if not edge.effects:
+            edge.effects.append(Effect(type="state_set", key=entry[3], value=True))
+        graph._invalidate_search_cache()
 
     @staticmethod
     def build_navigation_graph(nodes: Dict[str, Node]) -> StateGraph:
-        graph = StateGraph()
-        for node in nodes.values():
-            graph.add_node(node)
-        edges = [
-            ("chrome.closed", "chrome.open", 10.0, ["chrome_closed"], "normal"),
-            ("chrome.open", "chrome.activate", 2.0, ["chrome_open"], "normal"),
-            ("chrome.activate", "focus_address_bar", 1.0, ["chrome_active"], "normal"),
-            ("focus_address_bar", "type_url", 1.0, ["address_bar_focused"], "normal"),
-            ("type_url", "press_enter", 1.0, ["url_typed"], "normal"),
-            ("press_enter", "destination.loaded", 1.0, ["destination_loaded"], "normal"),
-            ("chrome.activate", "click_address_bar", 1.5, ["chrome_active"], "alternative"),
-            ("click_address_bar", "type_url", 1.0, ["address_bar_clicked"], "alternative"),
-            ("chrome.activate", "hotkey_ctrl_l", 0.5, ["chrome_active"], "alternative"),
-            ("hotkey_ctrl_l", "focus_address_bar", 0.0, [], "alternative"),
-            ("chrome.activate", "search_google", 3.0, ["chrome_active"], "alternative"),
-            ("search_google", "destination.loaded", 1.0, ["search_performed"], "normal"),
-        ]
-        for source, target, cost, conditions, transition in edges:
-            if source in nodes and target in nodes:
-                graph.add_edge(source, target, cost, conditions, transition)
-        edge = graph.get_edge("chrome.closed", "chrome.open")
-        if edge is not None:
-            edge.preconditions.append(Condition(type=ConditionType.STATE_TRUE, key="chrome_closed"))
-            edge.effects.append(Effect(type="state_set", key="chrome_open", value=True))
-            graph._invalidate_search_cache()
-        return graph
+        return GraphBuilder.build(nodes, "navigation")
 
     @staticmethod
     def build_application_graph(nodes: Dict[str, Node]) -> StateGraph:
-        graph = StateGraph()
-        for node in nodes.values():
-            graph.add_node(node)
-        edges = [
-            ("application.closed", "application.open", 5.0, ["app_closed"], "normal"),
-            ("application.open", "application.active", 1.0, ["app_open"], "normal"),
-            ("application.active", "application.inactive", 0.5, ["app_active"], "alternative"),
-            ("application.inactive", "application.active", 1.0, ["app_inactive"], "normal"),
-            ("application.active", "element.focused", 1.0, ["app_active"], "normal"),
-            ("element.focused", "text.typed", 1.0, ["element_focused"], "normal"),
-            ("text.typed", "action.executed", 0.5, ["text_typed"], "normal"),
-        ]
-        for source, target, cost, conditions, transition in edges:
-            if source in nodes and target in nodes:
-                graph.add_edge(source, target, cost, conditions, transition)
-        edge = graph.get_edge("application.closed", "application.open")
-        if edge is not None:
-            edge.preconditions.append(Condition(type=ConditionType.STATE_TRUE, key="app_closed"))
-            edge.effects.append(Effect(type="state_set", key="app_open", value=True))
-            graph._invalidate_search_cache()
-        return graph
+        return GraphBuilder.build(nodes, "application")
 
 
 class CacheEntry:
@@ -1663,7 +1761,7 @@ class AdvancedStateGraph(StateGraph):
         state = _copy_state(current_state)
         limit = self._normalize_max_iterations(max_iterations)
         alternatives_limit = self._normalize_alternative_count(alternative_count)
-        if start_node_id not in self.nodes or goal_node_id not in self.nodes:
+        if not self._known_nodes(start_node_id, goal_node_id):
             self.last_search_iterations = 0
             self.last_search_elapsed = time.perf_counter() - started
             return [], float("inf"), []
@@ -1755,7 +1853,7 @@ class AdvancedStateGraph(StateGraph):
             elapsed_time=time.perf_counter() - started,
             initial_state=state,
             final_state=self.apply_path_effects(path, state) if success else state,
-            error=None if success else "No se encontr\u00f3 una ruta dentro de los l\u00edmites indicados",
+            error=None if success else self._search_error(self._normalize_max_iterations(max_iterations)),
         )
 
     def build_route(self, *args: Any, **kwargs: Any) -> RouteResult:
@@ -1868,4 +1966,5 @@ __all__ = [
     "CacheEntry",
     "PerformanceMetrics",
     "AdvancedStateGraph",
+    "effects_from_declared",
 ]

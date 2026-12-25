@@ -339,7 +339,8 @@ class TestInternalFunctionsConsumerCompatibility:
     def test_open_application_resolves_from_model(self):
         """open_application resuelve la app desde el modelo y accede app.name, app.executable,
         app.preflight_requirements - API consumida por el executor/accion registrada."""
-        with patch("src.hands.apps.applications_core._spawn_application_process") as mock_spawn, \
+        with _preflight_permitido(), \
+             patch("src.hands.apps.applications_core._spawn_application_process") as mock_spawn, \
              patch(
                  "src.hands.apps.applications_core._check_application_available",
                  return_value=True,

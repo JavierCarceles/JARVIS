@@ -243,16 +243,12 @@ class OptimizationManager:
                 cached_result.execution_time = time.perf_counter() - start_time
                 return cached_result
 
-        planning_result = self.planner.plan(
-            goal,
-            state,
-            available_nodes,
-            budget,
-            find_alternatives=True,
-            use_optimization=False,
-        )
+        if available_nodes is None:
+            planning_result = self.planner.plan(goal, state, None, budget, use_optimization=False)
+        else:
+            planning_result = self.planner.base_plan(goal, state, available_nodes, budget)
         if planning_result is None or not hasattr(planning_result, "status"):
-            raise TypeError("Planner.plan() no devolvio un PlanningResult valido")
+            raise TypeError("El planificador no devolvio un PlanningResult valido")
 
         # Trabajar siempre con copias; nunca alterar la lista de plan original.
         original_plan = copy.deepcopy(getattr(planning_result, "plan", []) or [])

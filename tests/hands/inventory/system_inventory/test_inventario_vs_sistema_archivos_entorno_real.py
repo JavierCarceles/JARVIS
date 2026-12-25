@@ -37,12 +37,12 @@ from src.hands.inventory.system_inventory import (
     escanear_ruta,
     generate_machine_id,
     InventoryEntry,
+    ResultadoValidacionDestino,
     validar_destino,
 )
 from src.hands.inventory.system_inventory_storage import (
     SCAN_MODE_FULL,
     SCAN_RESULT_OK,
-    ResultadoValidacionDestino,
     SystemInventoryStorage,
 )
 

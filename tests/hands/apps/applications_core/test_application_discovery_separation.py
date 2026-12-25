@@ -21,6 +21,7 @@ con un memory manager falsificado.
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Dict, List
 
 import pytest
@@ -175,7 +176,7 @@ class TestApplicationKnowledgeUnverifiedCapabilities:
         cap = _capability(ApplicationCapability.OPEN, "open_notepad", "Abre bloc de notas")
         app = manager.register_discovered_application(
             name="Notepad", type="utility",
-            executable=r"C:\Windows\notepad.exe",
+            executable=sys.executable,  # un ejecutable que existe en cualquier equipo
             capabilities=[cap],
         )
         assert app.is_capable(ApplicationCapability.OPEN) is True

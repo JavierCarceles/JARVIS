@@ -1,0 +1,135 @@
+DECISIONES TOMADAS MIENTRAS NO ESTABAS (24 y 25 de diciembre de 2026)
+Cada una dice que decidi y que pasa si me equivoque. Se puede cambiar cualquiera.
+Nada de esto se ha ejecutado todavia, ni aqui ni en Windows: esta escrito y releido. Lo que falle saldra en la prueba global.
+
+NECESITO QUE LO DECIDAS TU
+ 1. Retirar 35 ficheros sin uso (unas 14.300 lineas): el plan exacto esta en mejora/plan_limpieza_fase21.txt. No he borrado ninguno.
+ 2. "Jarvis mejorate": usa la API de OpenAI (de pago), no la pagina de ChatGPT. Hace falta tu clave en la variable de entorno
+    OPENAI_API_KEY, el modelo en config/automejora.json y revisar la extension de VS Code. Sin eso no hace nada.
+ 3. Guardar y subir todo este trabajo a GitHub: hecho, cuando lo pediste.
+ 4. Siete ficheros que JARVIS escribe en cada equipo (catalogo aprendido, conversacion, estado, evidencia de lanzamiento, manifiesto
+    del inventario y dos informes de calibracion) dejan de estar en git: chocaban en cada git pull y alguno llevaba frases tuyas. No se
+    borran de este Mac. En el historial antiguo siguen estando: quitarlos de ahi obliga a reescribirlo.
+    LA PRIMERA VEZ que actualices en Windows, git los borra de alli. Para no perderlos, en la carpeta de JARVIS y de una en una:
+        robocopy data\memory ..\jarvis_memoria /E
+        git stash push -- data tests/hands/calibration
+        git pull
+        robocopy ..\jarvis_memoria data\memory /E
+    La primera los guarda en la carpeta jarvis_memoria, al lado de la de JARVIS, y la ultima los devuelve a su sitio.
+
+LO QUE CAMBIA PARA TI AL USARLO
+ - Si le preguntas algo que no es una orden, contesta lo que dice el modelo (antes respondia siempre "no entendi tu solicitud"). Con
+   Ollama cerrado te lo dice.
+ - Cerrar un programa o una ventana pregunta antes. Si molesta: es una frase mas en cada cierre.
+ - "Cierra X" cierra de forma ordenada y nunca mata un programa que tiene una ventana abierta esperando (por ejemplo, por guardar),
+   aunque este minimizada o en otro escritorio de Windows. Si me equivoque: "cierra X" no cierra y te lo dice.
+ - "Abre X" y "cierra X" se planifican, se ejecutan y se comprueban. Si me equivoque: tarda algo mas que antes.
+ - "Abre X" con X ya abierto la trae al frente, tambien si estaba minimizada o en la bandeja. Antes decia que ya estaba hecho o, con
+   Chrome y Spotify, daba un error.
+ - "Cierra el explorador" cierra las carpetas y nunca el escritorio ni la barra de tareas.
+ - "Escribe...", "copia esto" o "cierra la ventana" con la ventana de JARVIS delante: se niega y te lo dice. Antes se escribia a si
+   mismo o se apagaba. Si lo lanzas desde VS Code, si escribe en VS Code, pero no lo cierra.
+ - Las capturas van a Imagenes, carpeta JARVIS, y te lo dice. Sin decir pantalla, la de la ventana activa.
+ - "Abre una pestana nueva" vale sin decir el navegador: el que tengas delante.
+ - En el Mac, "control c" o "control s" son Cmd+C y Cmd+S, y "en la pantalla 2" ya funciona con dos monitores.
+ - Lo que dictas ("escribe...") no se guarda en el historial ni en los registros.
+ - "Abre Chrome en la otra pantalla" y "en la segunda" valen: es la pantalla 2.
+ - La voz dice los numeros (antes se los saltaba), la enie y la jota. Suena distinto: eso no lo he podido escuchar.
+ - Tienes 60 segundos para contestar una pregunta desde que termina de decirla. Si en vez de contestar das otra orden ("abre Chrome",
+   "no, mejor abre Chrome"), olvida la pregunta y hace la orden.
+ - A "que hora es" y "que dia es hoy" contesta con la hora del ordenador: antes se la inventaba. "Busca gatos" abre la busqueda en
+   Google. Las dos cosas las decide el modelo, asi que son de las que hay que ver funcionar.
+ - Lo que no sabe hacer lo dice. Antes decia "el sistema lo procesara proximamente" y nadie lo hacia.
+ - "Ayuda" dice lo que puede hacer. "Calibra la calculadora", con articulo y sin "a fondo", ya funciona.
+ - Calibrar en modo amplio pulsa botones y enlaces, pero nunca los que dan una orden con efecto (enviar, tramitar, vender, colgar,
+   suscribete...), ni tus pestanas del navegador. Si me equivoque con alguno: dime el texto del boton y lo anado a la lista.
+ - En el Mac, al acabar de calibrar sale de los programas que abrio el; los que ya tenias abiertos no los toca.
+ - Una pagina web (YouTube, Gmail) no se calibra: te lo dice sin abrirla.
+ - "Cambia de ventana", el volumen y el menu Inicio funcionan tambien con la ventana de JARVIS delante.
+ - Si conectas el microfono despues de arrancar, lo encuentra sin reiniciar.
+ - Las paginas (YouTube, Gmail...) se abren por su direccion en tu navegador predeterminado y nunca digo que "ya estan abiertas".
+ - El primer inventario solo recorre los discos del ordenador, no los de red ni los USB.
+ - Cuento las aplicaciones que me pides abrir; el tiempo que pasas en cada una solo si dices "activa el perfil de uso". "Desactiva el
+   perfil de uso" lo para todo, y borrarlo borra tambien lo que he aprendido de lo que tarda cada una.
+ - "Jarvis mejorate" dice que unidad del roadmap va a trabajar, porque la cierra si sus pruebas pasan. Cancelar una mejora a medias
+   pide otro "si"; con cualquier otra respuesta se queda como estaba.
+ - Un programa solo cuenta como calibrado con una calibracion hecha y comprobada en este equipo. Si me equivoque: habra que recalibrar
+   alguno que dabas por hecho.
+ - Al abrir "X en la pantalla 2" o "X maximizado" lo entiendo sin preguntar al modelo. "Abre X y escribe hola" lo decide el modelo.
+ - No se puede cancelar por voz una accion en marcha: haria falta escuchar y actuar a la vez, y es un cambio grande.
+ - Consolas y herramientas del sistema (registro, llaveros, monitor de actividad...) no se calibran ni se manejan.
+ - La voz por defecto es am_eric: la que ponia la configuracion no existe.
+
+COMO FUNCIONA POR DENTRO
+ - Un coste aprendido necesita 5 ejecuciones buenas y se mueve como mucho un 20 %. Si me equivoque: tarda mas en adaptarse.
+ - El perfil de uso y los costes van en ficheros propios que no se suben, no en data/knowledge ni en la base de datos como pedia el
+   roadmap: el primero es publico. Si me equivoque: no viajan de un equipo a otro.
+ - La memoria predictiva esta arreglada y con pruebas escritas, pero main.py no le guarda tus ordenes: nadie las consulta.
+ - La optimizacion del plan queda apagada hasta medirla.
+ - El catalogo inicial (52 aplicaciones, paginas y canales) va en un fichero aparte y nunca pisa lo tuyo.
+ - He quitado 7 aplicaciones de prueba que se habian colado en tu catalogo, y ya no esta en git: lo que habia (Chrome, Spotify, la
+   calculadora y el bloc de notas) lo vuelve a crear JARVIS. Si me equivoque: lo que aprenda en un equipo no pasa al otro.
+ - El catalogo ya no guarda en que carpeta esta cada programa: cada equipo lo resuelve solo.
+ - Un fichero de datos que en ese momento no se puede leer no se toca en toda la sesion. Si me equivoque: lo aprendido esa vez se pierde.
+ - De las conversaciones se guardan las ultimas 1.000.
+ - Si se cierra JARVIS durante el primer recorrido del disco, lo que quedo a medias se borra antes de repetirlo (eran varios GB por
+   intento).
+ - He tapado el nombre y el identificador de tu PC en los registros de mejora/.
+ - cerrar_unidad.bat tapa tu usuario, tu equipo, correos y titulos de ventana antes de subir, y corta un paso que pase de 2 horas.
+ - Una accion que devuelve "nada" cuenta como fallo; la que no dice lo contrario, como exito.
+ - He borrado codigo que no usaba nadie dentro de ficheros que estaba arreglando (11 funciones de teclado repetidas, calibradores
+   antiguos, estadisticas). Esta en el historial de git.
+ - 288 frases que llevaban a "mejorarse" con acciones que no existian estan fuera.
+ - Lo imprescindible para instalar es solo lo que impide arrancar. Si me equivoque: la instalacion dice "completada" sin voz ni vision,
+   aunque lo avisa.
+ - No he creado tres pruebas que nombra el roadmap en la fase 22 porque repetian otras que ya existen (README_TESTS, seccion 15).
+ - La prueba global va en serie, sin capturas, audio ni titulos de tus ventanas en el resultado, porque el repositorio es publico. Si me
+   equivoque: tarda mas, y algun fallo visual habra que ensenarlo aparte.
+
+MAS DECISIONES, POR SI ALGO FALLA Y HAY QUE BUSCAR POR QUE
+ - Si a un plan le falta la calibracion de una aplicacion, JARVIS la calibra antes sin preguntar. Si me equivoque: abre y explora una
+   aplicacion que no esperabas (se quita borrando una linea de Planner.plan).
+ - Un mapa de una aplicacion caduca cuando cambia su version mayor (Chrome 143 a 144), no con cada actualizacion. Si me equivoque: algo
+   cambiado en una version menor no se encuentra y hay que recalibrar.
+ - Una exploracion que se corta por un error o se cancela no borra el mapa bueno que ya habia: le anade lo nuevo. Si me equivoque: el
+   mapa tarda mas en ponerse al dia.
+ - Si queda una pestana o una ventana de mas despues de calibrar, es a proposito: ante la duda no cierra nada que pueda ser tuyo.
+ - Un paso que acaba en duda (sin tiempo o sin confirmar) no se repite ni se intenta por otra via. Si me equivoque: se rinde antes.
+ - Lo que declara un paso confirmado se da por hecho en los siguientes. Si me equivoque: puede saltarse algo que no quedo hecho.
+ - Un plan nuevo a mitad sustituye al viejo entero, salvo que empiece por el paso que acaba de fallar.
+ - Un objetivo abortado no se reintenta: hay que pedirlo otra vez.
+ - Un comando que falla dice siempre el error, y uno que sale bien sin texto no dice nada (antes decia "True").
+ - Un plan solo ejecuta acciones registradas. Si me equivoque: falla en vez de llamar a una funcion interna.
+ - Las ventanas se reconocen por su proceso, nunca por el titulo. Si me equivoque: no encuentra la de algun programa que no abrio el.
+ - Abrir un programa no exige tener la sesion iniciada. Un acceso directo cuyo destino no se puede comprobar no se abre.
+ - Solo se abren direcciones http y https.
+ - "Cierra la pestana" solo cierra si JARVIS abrio alguna en esa ventana.
+ - Leer y escribir ficheros por voz, solo dentro de data/. Sobrescribir pregunta antes.
+ - Un programa de Windows abierto como administrador no recibe lo que se teclea: ahora lo dice en vez de darlo por hecho.
+ - Insertar, impr pant, bloq mayus, bloq num y volumen: solo en Windows.
+ - El arrastre con el raton esta escrito para los dos sistemas y no lo ha ejecutado nadie: es de lo primero que puede fallar.
+ - El umbral del microfono se mide una vez por sesion, con un techo de 0,03.
+ - La consola ensena siempre la conversacion, aunque el nivel de avisos sea bajo.
+ - Las capturas temporales van a la carpeta temporal del sistema y el identificador del equipo a data/machine_id.
+ - Dos pruebas de verdad (la del ciclo completo y la de Discord) exigian VS Code abierto para empezar. Ya no: siguen comprobando que
+   no se ha cerrado ninguno. Si me equivoque: con VS Code cerrado, esas dos no demuestran que se respete.
+ - El resultado de la prueba global lleva el nombre del sistema (resultado_windows_01.txt, resultado_macos_01.txt): uno no pisa al otro.
+ - La automejora trabaja en una copia aparte, una unidad cada vez, y solo trae al proyecto lo que pasa sus pruebas.
+ - Validar un plan escrito por otro puede dar por bueno el efecto de otra aplicacion; con los planes propios no pasa.
+
+DETALLES QUE HE DEJADO PARA MAS ADELANTE
+ - La primera vez que se abre en Windows un programa que no esta en el catalogo tarda unos segundos: hay que preguntar a PowerShell por
+   cada candidato. Las siguientes, no.
+ - "En X pulsa Y" no llega a la barra de menus del Mac (Archivo, Edicion...): no es de la ventana. Tampoco vale todavia en los programas
+   que no dicen que botones tienen (juegos y lienzos), aunque si se pueden explorar.
+ - "Abre YouTube en la pantalla 2" abre la pagina, pero no la mueve: el navegador no dice cual es su ventana. Te lo dice.
+ - Nombres de programas con & o $ se rechazan por seguridad.
+ - El umbral para decidir que una ventana ha dejado de moverse hay que medirlo en Windows.
+ - Mover y maximizar ventanas usa dos caminos distintos en Windows y en macOS hasta comprobar el comun en Windows.
+ - Los modulos de src/experimental crean carpetas y bases de datos al cargarse; nada de JARVIS los carga.
+ - Una respuesta de Ollama que se abandona por tardar sigue ocupandolo hasta que termina: la orden siguiente espera detras.
+ - La voz de respaldo del sistema no tiene limite de tiempo.
+ - Una frase que el modelo acierta por casualidad queda aprendida, y no hay orden para olvidarla.
+ - En el Mac con teclado espanol, los atajos con simbolos (Cmd y menos) pueden pulsar otra tecla.
+ - El permiso para borrar ficheros durante una mejora acepta el primer "vale" que se oiga.
+ - Traer al frente una aplicacion ya abierta cuenta como abrirla en los costes aprendidos.

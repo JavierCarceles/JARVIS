@@ -23,6 +23,7 @@ from src.hands.planner.preconditions_effects_types import (
     Condition,
     ConditionType,
     Effect,
+    evaluate_condition as evaluate_typed_condition,
 )
 from src.core.log import get_logger
 
@@ -290,11 +291,9 @@ class PreconditionsEffectsManager:
 
         try:
             safe_state = _safe_state_copy(current_state)
-            if isinstance(condition, Condition):
-                evaluator = getattr(condition, "evaluate", None)
-                if not callable(evaluator):
-                    raise TypeError("Condition no expone evaluate(state)")
-                return bool(evaluator(safe_state))
+            if isinstance(condition, Condition) or (isinstance(condition, dict) and "type" in condition):
+                # Condiciones tipadas: la implementacion unica del modulo de tipos.
+                return evaluate_typed_condition(condition, safe_state)
 
             if callable(condition):
                 return bool(condition(safe_state))

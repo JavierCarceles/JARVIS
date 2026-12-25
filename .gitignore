@@ -39,6 +39,8 @@ htmlcov/
 .idea/
 .supercomplete/
 .claude/
+.claude-flow/
+.swarm/
 
 # --- Temporales ---------------------------------------------------------------
 temp/
@@ -70,6 +72,50 @@ data/_bbdd_tmp/
 
 # --- Mapas de navegacion calibrados (coordenadas de cada equipo) -----------
 data/ui_maps/
+
+# --- Coordenadas heredadas de cada equipo (calibrador manual) y su copia -----
+data/macros_coords.json
+data/macros_coords.json.bak
+
+# --- Voz: correcciones aprendidas y corpus de evaluacion (datos personales) --
+data/ear/
+
+# --- Memoria personal que JARVIS crea al usarse (habitos, preferencias, ------
+# --- historial). ---------------------------------------------------------------
+data/prediction_memory.json
+data/learning_costs.json*
+data/application_usage.json*
+data/user_preferences.json
+data/domain_knowledge_persistence.json
+data/conversational_memory.json
+data/jarvis_memory.json
+data/jarvis_learned_aliases.json
+data/voice_preference.json
+data/memory/user_preferences.json
+data/memory/executions.json
+data/memory/learning_stats.json
+data/memory/relationships.json
+data/memory/plans.json
+data/memory/domain_knowledge.json
+data/memory/applications.json
+data/**/*.corrupto-*
+
+# --- Estado de cada equipo: identificador, catalogo aprendido, lo que se dice a --
+# --- JARVIS, ultimo lanzamiento y resumen del inventario. JARVIS los escribe al ---
+# --- usarse: en git, cada actualizacion chocaba con ellos. El catalogo con el que --
+# --- se empieza es data/knowledge/catalogo_inicial.json. ---------------------------
+data/machine_id
+data/memory/entities.json
+data/memory/conversational_memory.json
+data/memory/world_state.json
+data/launch_evidence.json
+data/system_inventory_manifest.json
+data/automejora/
+tests/hands/calibration/informe_*.json
+resultado_prueba_global/_trabajo/
+
+# Escrituras cortadas a medias (src/core/atomic_write.py): pueden llevar datos personales
+.tmp_*
 
 # --- Notas locales de trabajo (no se suben) ----------------------------------
 HANDOFF_CALIBRACION.txt

@@ -11,6 +11,7 @@ capa que verifica su resultado, no al registro.
 
 from __future__ import annotations
 
+import copy
 import logging
 import importlib
 import inspect
@@ -37,8 +38,15 @@ from typing import (
     get_type_hints,
 )
 
-from src.hands.planner.preconditions_effects_types import Condition, Effect
-from src.memory.prediction import get_prediction_memory
+from src.hands.planner.preconditions_effects_types import (
+    Condition,
+    Effect,
+    apply_effects,
+    condition_text,
+    evaluate_condition,
+    unmet_conditions,
+)
+from src.core.operation_errors import OperationFailed
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
@@ -54,6 +62,8 @@ class ActionType(Enum):
 
 StateCondition = Union[Dict[str, Any], List[Any], Callable[[Any], bool], None]
 SuccessChecker = Callable[..., bool]
+# (accion, parametros, si salio bien, segundos que tardo)
+OutcomeObserver = Callable[["ActionInfo", Dict[str, Any], bool, float], None]
 
 
 # ---------------------------------------------------------------------------
@@ -267,61 +277,13 @@ def _get_state_value(state: Any, key: Any, default: Any = None) -> Any:
 # ---------------------------------------------------------------------------
 # Preconditions and effects
 # ---------------------------------------------------------------------------
-def _condition_from_dict(condition: Dict[str, Any]) -> Optional[Condition]:
-    """Convierte un diccionario tipado al modelo canonico ``Condition``."""
-    if "type" not in condition:
-        return None
-
-    raw_type = condition.get("type")
-    try:
-        from src.hands.planner.preconditions_effects_types import ConditionType
-
-        if isinstance(raw_type, ConditionType):
-            condition_type = raw_type
-        else:
-            raw = str(getattr(raw_type, "value", raw_type)).strip()
-            try:
-                condition_type = ConditionType(raw.lower())
-            except ValueError:
-                condition_type = ConditionType[raw.upper()]
-    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
-        return None
-
-    key = condition.get("key", condition.get("state"))
-    expected = condition.get(
-        "expected_value",
-        condition.get("equals", condition.get("expected", condition.get("value"))),
-    )
-    function = condition.get("function")
-    parameters = condition.get("parameters") or {}
-    if not isinstance(parameters, Mapping):
-        return None
-
-    try:
-        return Condition(
-            type=condition_type,
-            key=key,
-            expected_value=expected,
-            function=function if callable(function) else None,
-            description=str(condition.get("description", "")),
-            parameters=dict(parameters),
-        )
-    except (TypeError, ValueError):
-        return None
-
-
-def _evaluate_condition_object(state: Any, condition: Condition) -> bool:
-    try:
-        return bool(condition.evaluate(_state_to_mapping(state)))
-    except Exception as exc:
-        logger.warning(f"No se pudo evaluar una precondicion: {exc}")
-        return False
-
-
 def _match_condition(state: Any, condition: Any) -> bool:
     """Evalua una condicion simple, compuesta, funcional o canonica."""
-    if isinstance(condition, Condition):
-        return _evaluate_condition_object(state, condition)
+    if isinstance(condition, Condition) or (isinstance(condition, Mapping) and "type" in condition):
+        # Las condiciones tipadas tienen una sola implementacion; un tipo
+        # desconocido bloquea la accion.
+        typed = condition if isinstance(condition, Condition) else dict(condition)
+        return evaluate_condition(typed, _state_to_mapping(state))
 
     if callable(condition):
         try:
@@ -334,12 +296,6 @@ def _match_condition(state: Any, condition: Any) -> bool:
         return bool(_get_state_value(state, condition, False))
 
     if isinstance(condition, Mapping):
-        # Si declara un tipo, no convertir una condicion desconocida a legacy:
-        # un tipo invalido debe bloquear la accion de forma conservadora.
-        if "type" in condition:
-            condition_obj = _condition_from_dict(dict(condition))
-            return False if condition_obj is None else _evaluate_condition_object(state, condition_obj)
-
         # Forma compuesta declarativa: {conditions: [...], operator/op: and|or}.
         if "conditions" in condition:
             operator = str(condition.get("operator", condition.get("op", "and"))).strip().lower()
@@ -371,7 +327,29 @@ def _match_condition(state: Any, condition: Any) -> bool:
     if isinstance(condition, (list, tuple, set)):
         return all(_match_condition(state, child) for child in condition)
 
-    return bool(condition)
+    # Un numero o un objeto cualquiera no es una condicion: antes bastaba con
+    # que fuera "verdadero" para dejar pasar la accion.
+    return condition is True
+
+
+def _unmet_detail(condition: Any, mapping: Dict[str, Any]) -> Dict[str, str]:
+    """Nombre y motivo de una condicion que el registro ya ha dado por no cumplida."""
+    detail: List[Dict[str, str]] = []
+    if isinstance(condition, Mapping) and "type" in condition:
+        detail = unmet_conditions([dict(condition.items())], mapping)
+    elif isinstance(condition, (Condition, str)):
+        detail = unmet_conditions([condition], mapping)
+    # Las formas antiguas (mapa, clave y valor, lista) solo las entiende el registro.
+    return detail[0] if detail else {"condition": condition_text(condition), "reason": "false"}
+
+
+def _function_holds(function: Any, state: Any) -> bool:
+    """True si una precondicion funcional se cumple; una que falla o no es funcion no se cumple."""
+    try:
+        return callable(function) and bool(function(state))
+    except Exception as exc:
+        logger.warning(f"Fallo una precondicion funcional: {exc}")
+        return False
 
 
 def _matches_conditions(state: Any, conditions: Any) -> bool:
@@ -390,66 +368,19 @@ def _apply_effect_value(
     current_state: Dict[str, Any],
     execution_result: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Aplica un efecto canonico, funcional o legacy sobre una copia del estado."""
-    state = dict(current_state)
-
-    if isinstance(effect, Effect):
+    """Aplica un efecto declarativo o funcional; lanza si no se puede aplicar."""
+    function = effect.get("function") if isinstance(effect, Mapping) else effect
+    if callable(function) and not isinstance(effect, Effect):
         updated = _call_compatible(
-            effect.apply,
-            [((state, execution_result), {}), ((state,), {})],
-        )
-        if not isinstance(updated, dict):
-            raise TypeError("Effect.apply debe devolver un dict de estado")
-        return updated
-
-    if callable(effect):
-        updated = _call_compatible(
-            effect,
-            [((state, execution_result), {}), ((state,), {})],
+            function,
+            [((current_state, execution_result), {}), ((current_state,), {})],
         )
         if not isinstance(updated, dict):
             raise TypeError("Un efecto funcional debe devolver un dict de estado")
         return updated
-
-    if isinstance(effect, str):
-        effect_obj = Effect(type="state_set", key=effect, value=True)
-        updated = _call_compatible(
-            effect_obj.apply,
-            [((state, execution_result), {}), ((state,), {})],
-        )
-        if not isinstance(updated, dict):
-            raise TypeError("Effect.apply debe devolver un dict de estado")
-        return updated
-
     if isinstance(effect, Mapping):
-        function = effect.get("function")
-        if callable(function):
-            return _apply_effect_value(function, state, execution_result)
-
-        effect_type = effect.get("type", "state_set")
-        key = effect.get("key", effect.get("state"))
-        if key is None and str(getattr(effect_type, "value", effect_type)).lower() != "composite":
-            return state
-        parameters = effect.get("parameters") or {}
-        if not isinstance(parameters, Mapping):
-            raise TypeError("Los parametros de un efecto deben ser un mapping")
-        effect_obj = Effect(
-            type=effect_type,
-            key=key,
-            value=effect.get("value"),
-            description=str(effect.get("description", "")),
-            parameters=dict(parameters),
-            cumulative=bool(effect.get("cumulative", False)),
-        )
-        updated = _call_compatible(
-            effect_obj.apply,
-            [((state, execution_result), {}), ((state,), {})],
-        )
-        if not isinstance(updated, dict):
-            raise TypeError("Effect.apply debe devolver un dict de estado")
-        return updated
-
-    raise TypeError(f"Efecto no soportado: {type(effect).__name__}")
+        effect = dict(effect)
+    return apply_effects([effect], current_state, execution_result)
 
 
 @dataclass
@@ -534,6 +465,27 @@ class ActionInfo:
                 return False
         return True
 
+    def unmet_preconditions(self, state: Any) -> List[Dict[str, str]]:
+        """Precondiciones que no se cumplen en ``state``, cada una con su motivo.
+
+        ``reason`` es ``false``, ``missing`` (el estado no tiene el dato) o
+        ``invalid`` (no es una condicion que se entienda). Lista vacia si la
+        accion se puede ejecutar.
+        """
+        declared = [] if self.preconditions is None else self.preconditions
+        if not isinstance(declared, (list, tuple, set, frozenset)):
+            declared = [declared]
+        mapping = _state_to_mapping(state)
+        unmet: List[Dict[str, str]] = []
+        for condition in declared:
+            if not _match_condition(state, condition):
+                unmet.append(_unmet_detail(condition, mapping))
+        return unmet + [
+            {"condition": condition_text(function), "reason": "false" if callable(function) else "invalid"}
+            for function in self.preconditions_functions
+            if not _function_holds(function, state)
+        ]
+
     def verify_success(self, result: Any = None, *args: Any, **kwargs: Any) -> bool:
         """Ejecuta el verificador configurado sin invocarlo mas de una vez."""
         if self.success_checker is None:
@@ -553,9 +505,14 @@ class ActionInfo:
         current_state: Dict[str, Any],
         execution_result: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Aplica efectos de forma acumulativa o devuelve el estado original."""
+        """Aplica todos los efectos o devuelve el estado original (ninguno a medias)."""
         original_state = dict(current_state or {})
-        state = dict(original_state)
+        try:
+            # Copia profunda: un efecto funcional que falla a medias no deja
+            # tocados los diccionarios anidados de quien llama.
+            state = copy.deepcopy(original_state)
+        except Exception:
+            state = dict(original_state)
         result = dict(execution_result or {})
 
         try:
@@ -715,7 +672,51 @@ class ActionRegistry:
         self._success_count = 0
         self._error_count = 0
         self._lock = threading.RLock()
+        # Puerta que se consulta antes de despachar cada accion (11.7).
+        self._preflight_gate: Optional[Callable[[ActionInfo, Dict[str, Any]], Any]] = None
+        self._outcome_observer: Optional[OutcomeObserver] = None
         logger.info("[ACTION-REGISTRY] Registro de acciones inicializado")
+
+    def set_preflight_gate(self, gate: Optional[Callable[[ActionInfo, Dict[str, Any]], Any]]) -> None:
+        """Fija (o quita con ``None``) la comprobacion previa a despachar una accion.
+
+        ``gate(action_info, parametros)`` devuelve ``None`` si la accion puede
+        ejecutarse o un ``OperationError`` con el motivo. Con un motivo la
+        funcion de la accion no se llama y ``execute_action`` lanza
+        ``OperationFailed``.
+        """
+        self._preflight_gate = gate
+
+    def set_outcome_observer(self, observer: Optional[OutcomeObserver]) -> None:
+        """Fija (o quita con ``None``) quien se entera de como acaba cada accion despachada.
+
+        ``observer(action_info, parametros, exito, segundos)`` se llama una vez
+        por accion que ha llegado a ejecutarse; un rechazo previo no cuenta. Si
+        falla, se avisa en el log y la accion no se ve afectada.
+        """
+        self._outcome_observer = observer
+
+    def _notify_outcome(
+        self, action_info: ActionInfo, parameters: Dict[str, Any], success: bool, seconds: float
+    ) -> None:
+        if self._outcome_observer is None:
+            return
+        try:
+            self._outcome_observer(action_info, dict(parameters), success, seconds)
+        except Exception as exc:
+            logger.warning(f"No se pudo anotar el resultado de {action_info.name}: {exc}")
+
+    def _preflight_error(self, action_info: ActionInfo, parameters: Dict[str, Any]) -> Any:
+        """Motivo que da la puerta para no despachar, o None. Sin puerta no hay motivo."""
+        gate = self._preflight_gate
+        if gate is None:
+            return None
+        try:
+            return gate(action_info, dict(parameters))
+        except Exception as exc:
+            # Una puerta rota no decide: si no sabe decir que no, la accion sigue.
+            logger.error(f"[ACTION-REGISTRY] El preflight de {action_info.name} fallo: {exc}")
+            return None
 
     @staticmethod
     def _extract_parameters(func: Callable) -> Dict[str, Any]:
@@ -1069,17 +1070,6 @@ class ActionRegistry:
             error_number = self._error_count
         logger.log(logging.INFO if success else logging.ERROR, f"[ACTION-REGISTRY] Ejecucion #{execution_number}: {'correcta' if success else f'fallida (error #{error_number})'}")
 
-    @staticmethod
-    def _record_prediction(prediction_memory: Any, action_name: str, success: bool) -> None:
-        if prediction_memory is None:
-            return
-        try:
-            recorder = getattr(prediction_memory, "record_command", None)
-            if callable(recorder):
-                recorder(command=action_name, success=success, source="action_registry")
-        except Exception as exc:
-            logger.warning(f"No se pudo registrar el resultado en memoria predictiva: {exc}")
-
     def execute_action(
         self,
         action_name: str,
@@ -1090,40 +1080,39 @@ class ActionRegistry:
         No actualiza el World State: el Executor/Verification debe confirmar el
         resultado y aplicar despues los efectos declarativos correspondientes.
         """
-        try:
-            prediction_memory = get_prediction_memory()
-        except Exception:
-            prediction_memory = None
-
         action_info = self.get_action(action_name)
         if action_info is None:
             self._record_execution(False)
-            self._record_prediction(prediction_memory, action_name, False)
             raise ValueError(f"Accion no encontrada: {action_name}")
         if action_info.function is None:
             self._record_execution(False)
-            self._record_prediction(prediction_memory, action_name, False)
             raise ValueError(f"La accion no tiene funcion ejecutable: {action_name}")
 
         if parameters is not None and not isinstance(parameters, Mapping):
             self._record_execution(False)
-            self._record_prediction(prediction_memory, action_name, False)
             raise ValueError(f"Los parametros de {action_name} deben ser un mapping")
         safe_parameters = dict(parameters or {})
         if not self.validate_action(action_name, safe_parameters):
             self._record_execution(False)
-            self._record_prediction(prediction_memory, action_name, False)
             raise ValueError(f"Parametros invalidos para la accion: {action_name}")
 
+        blocked = self._preflight_error(action_info, safe_parameters)
+        if blocked is not None:
+            self._record_execution(False)
+            raise OperationFailed(blocked)
+
+        started = time.perf_counter()
         try:
             result = action_info.function(**safe_parameters)
         except Exception:
             self._record_execution(False)
-            self._record_prediction(prediction_memory, action_name, False)
+            self._notify_outcome(action_info, safe_parameters, False, time.perf_counter() - started)
             raise
 
-        self._record_execution(True)
-        self._record_prediction(prediction_memory, action_name, True)
+        # Que no lance no basta: el veredicto es el comun (False o un error son fallo).
+        succeeded = bool(normalize_action_result(result)["success"])
+        self._record_execution(succeeded)
+        self._notify_outcome(action_info, safe_parameters, succeeded, time.perf_counter() - started)
         return result
 
     def list_actions(self, category: Optional[str] = None) -> List[str]:
@@ -1172,6 +1161,82 @@ class ActionRegistry:
 
 _action_registry: Optional[ActionRegistry] = None
 _action_registry_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Resultado comun de una accion (14.7.2)
+# ---------------------------------------------------------------------------
+
+_SUCCESS_STATUSES = frozenset({"success", "completed", "ok"})
+_SUCCESS_TEXTS = frozenset({"1", "true", "yes", "success", "completed", "ok"})
+_NO_SUCCESS = "La acci\u00f3n dijo que no tuvo \u00e9xito"
+
+
+def _says_yes(value: Any) -> bool:
+    """Un campo de exito afirma: verdadero, numero distinto de cero o texto afirmativo."""
+    if isinstance(value, str):
+        return value.strip().lower() in _SUCCESS_TEXTS
+    return bool(value)
+
+
+def _status_failure(status: Any) -> Optional[str]:
+    """Motivo de fallo de un estado final; None si es un estado de exito."""
+    status = getattr(status, "value", status)
+    if str(status).strip().lower() in _SUCCESS_STATUSES:
+        return None
+    return f"Estado final: {status}"
+
+
+def _dict_failure(result: Dict[str, Any]) -> Optional[str]:
+    error = result.get("error") or result.get("error_message")
+    if error:
+        return str(error)
+    if "success" in result:
+        return None if _says_yes(result["success"]) else _NO_SUCCESS
+    if result.get("status") is not None:
+        return _status_failure(result["status"])
+    if result.get("verified") is False:
+        return "La acci\u00f3n no se pudo verificar"
+    return None
+
+
+def _failure_reason(result: Any) -> Optional[str]:
+    """Por que el resultado de una accion es un fallo; None si es un exito."""
+    if result is None:
+        return "La acci\u00f3n no devolvi\u00f3 nada"
+    if isinstance(result, bool):
+        return None if result else "La acci\u00f3n devolvi\u00f3 falso"
+    if isinstance(result, dict):
+        return _dict_failure(result)
+    status = getattr(result, "status", None)
+    if status is not None:
+        return _status_failure(status)
+    success = getattr(result, "success", None)
+    if success is None or callable(success):
+        # En resultados como ``PlatformResult``, ``success`` es un constructor
+        # y el veredicto esta en ``ok``.
+        success = getattr(result, "ok", None)
+    if success is None or _says_yes(success):
+        return None
+    return str(getattr(result, "error", None) or _NO_SUCCESS)
+
+
+def normalize_action_result(result: Any) -> Dict[str, Any]:
+    """Forma comun del resultado de una accion registrada, igual para todos los ejecutores.
+
+    Una accion que falla lanza una excepcion; lo que devuelve sin lanzar es un
+    exito salvo que diga lo contrario: ``None``, ``False``, un diccionario con
+    ``error``, con ``success`` falso, con un ``status`` que no es de exito o
+    con ``verified`` falso, o un objeto con ``status`` o ``success`` negativos.
+
+    Devuelve ``success``, ``message`` (el texto para el usuario, si lo hay),
+    ``error`` (por que falla, o None) y ``data`` (lo que devolvio la accion).
+    """
+    error = _failure_reason(result)
+    message = result if isinstance(result, str) else ""
+    if isinstance(result, dict) and isinstance(result.get("message"), str):
+        message = result["message"]
+    return {"success": error is None, "message": message, "error": error, "data": result}
 
 
 def get_action_registry() -> ActionRegistry:
@@ -1240,6 +1305,7 @@ __all__ = [
     "StateCondition",
     "SuccessChecker",
     "get_action_registry",
+    "normalize_action_result",
     "register_action",
     "register_module",
 ]

@@ -138,6 +138,11 @@ class ApplicationPreflight:
         "resources",
     )
 
+    # Motivos que dicen que el destino no esta en este equipo. Cualquier otro
+    # bloqueo deja la disponibilidad como estaba: la aplicacion existe (o no se
+    # sabe) y lo que falta es una condicion (login, recursos, permisos).
+    UNAVAILABLE_REASONS = frozenset({"executable_not_resolved", "package_not_verified", "bundle_not_found"})
+
     # Enumerar shell:AppsFolder con ExtendedProperty recorre todas las apps del
     # menu Inicio; en un equipo cargado puede pasar de 10 s y entonces una app
     # instalada (Calculadora por AUMID) se rechazaba como no verificable.
@@ -471,8 +476,9 @@ class ApplicationPreflight:
         * ``exe``: destino admitido + manifest sin elevacion ni uiAccess.
         * ``command``: nombre de comando resuelto por PATH (``shutil.which``) y
           tratado como ``exe``.
-        * ``lnk``: acceso directo existente; si su destino se resuelve a un
-          ejecutable, tambien se inspecciona su manifest.
+        * ``lnk``: acceso directo existente que lleva a un ejecutable, del que
+          tambien se inspecciona su manifest; si no se puede saber a que lleva,
+          se rechaza.
         * ``aumid``: paquete verificado en ``shell:AppsFolder``.
         * ``uri``/``url``: esquema admitido (``url`` solo http/https).
         * ``bundle`` (macOS): bundle existente, identidad coherente y
@@ -576,11 +582,14 @@ class ApplicationPreflight:
                 logger.debug("No se pudo resolver el destino del acceso directo: %s", exc)
             if lnk_target:
                 return self._executable_decision(lnk_target, login_required, logged_in, resources_available)
+            # Un .lnk puede llevar a un .bat, un .ps1 o una consola .msc: si no se
+            # puede comprobar que es un programa, no se abre.
             return self._result(
-                allowed=True,
-                reason="Acceso directo existente admitido; destino interno no inspeccionable",
+                allowed=False,
+                reason="No se pudo comprobar a que programa lleva el acceso directo",
                 confidence="medium",
                 availability="available",
+                blocked_by="launch_destination_invalid",
                 **common,
             )
         return self._executable_decision(
@@ -608,7 +617,10 @@ class ApplicationPreflight:
         if bundle_path or bundle_id:
             return self._check_bundle_target(application, bundle_path or bundle_id, **common)
         url = str(application.get("url", "") or "").strip()
-        if url and self.validate_launch_destination(url).get("valid"):
+        executable = str(application.get("executable", "") or "").strip()
+        # Con ejecutable propio la URL no basta: Chrome se daba por bueno y se lanzaba
+        # el comando "chrome", que en macOS no existe. Hay que buscar su bundle.
+        if url and not executable and self.validate_launch_destination(url).get("valid"):
             return self._result(
                 allowed=True,
                 reason="Se permite URI de aplicacion como destino de lanzamiento",
@@ -832,6 +844,10 @@ class ApplicationPreflight:
     # ======================================================================
     # NOMBRES
     # ======================================================================
+
+    def is_administrative_name(self, name: str) -> bool:
+        """True si el nombre es de una herramienta administrativa o tecnica sobre la que no se actua."""
+        return bool(str(name or "").strip()) and self._name_is_blocked(name)
 
     def _name_is_blocked(self, name: str) -> bool:
         normalized = self._normalize(name)
@@ -1104,8 +1120,10 @@ class ApplicationPreflight:
         name: str,
         app_id: str,
     ) -> Optional[str]:
+        # Sin fijar la salida, la ruta de un usuario con tilde en el nombre llegaba rota y no se encontraba.
         script = r"""
 $ErrorActionPreference = "SilentlyContinue"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $shell = New-Object -ComObject Shell.Application
 $folder = $shell.Namespace("shell:AppsFolder")
@@ -1180,7 +1198,7 @@ foreach ($item in $items) {
             if process.returncode != 0:
                 return None
 
-            output = process.stdout.strip()
+            output = process.stdout.strip().lstrip("\ufeff")
             if not output:
                 return None
 
@@ -1627,6 +1645,8 @@ if ($found) { exit 0 } else { exit 1 }
         resources_available: Optional[bool] = None,
         blocked_by: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if blocked_by in ApplicationPreflight.UNAVAILABLE_REASONS and str(availability) == "unknown":
+            availability = "unavailable"
         return PreflightResult(
             allowed=bool(allowed),
             reason=str(reason),

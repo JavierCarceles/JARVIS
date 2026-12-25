@@ -11,13 +11,12 @@ borrarlas todas.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.core.atomic_write import set_aside_unreadable, write_text_atomic
 from src.core.log import get_logger
 from src.ear.correction import normalize_text
 
@@ -43,6 +42,7 @@ class LearnedCorrections:
         self.min_evidence = max(1, int(min_evidence))
         self._lock = threading.RLock()
         self._data: Optional[Dict[str, Dict[str, Any]]] = None
+        self._can_save = True
 
     def _load(self) -> Dict[str, Dict[str, Any]]:
         if self._data is not None:
@@ -55,19 +55,17 @@ class LearnedCorrections:
                 data = {str(k): v for k, v in raw.items() if isinstance(v, dict) and v.get("entity")}
         except FileNotFoundError:
             pass
-        except Exception as exc:
-            logger.warning("Correcciones aprendidas ilegibles en %s: %s", self.path, exc)
+        except (OSError, ValueError) as exc:
+            self._can_save = set_aside_unreadable(self.path, exc)
         self._data = data
         return data
 
     def _save(self) -> bool:
         data = self._load()
+        if not self._can_save:
+            return False
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".learned_", suffix=".json", dir=str(self.path.parent))
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=True, indent=2, sort_keys=True)
-            os.replace(tmp, self.path)
+            write_text_atomic(self.path, json.dumps(data, ensure_ascii=True, indent=2, sort_keys=True))
             return True
         except Exception as exc:
             logger.warning("No se pudieron guardar las correcciones aprendidas: %s", exc)

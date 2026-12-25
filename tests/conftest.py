@@ -30,18 +30,6 @@ for _path in (_SRC_DIR, _ROOT_DIR):
         sys.path.insert(0, _path)
 
 
-# Los 4 ficheros test__init__.py (brain/, ear/, eyes/, hands/) comparten
-# basename -> pytest falla con "import file mismatch" si se recolectan todos.
-# Se ignoran de forma explicita. Los de brain/, ear/ y eyes/ contienen tests que
-# por ello no se ejecutan (ver docs/readme/README_TESTS.md, problemas conocidos).
-collect_ignore = [
-    "brain/test__init__.py",
-    "ear/test__init__.py",
-    "eyes/test__init__.py",
-    "hands/test__init__.py",
-]
-
-
 # ---------------------------------------------------------------------------
 # AISLAMIENTO DEL CWD (sandbox global de la suite)
 # ---------------------------------------------------------------------------
@@ -77,9 +65,82 @@ def pytest_configure(config):
             _cand = os.path.join(_CWD_ORIGINAL, _head)
             if os.path.exists(_cand):
                 config.args[_i] = _cand + _sep + _tail
+        # --ignore tambien se resuelve al recolectar, ya dentro del sandbox: relativo no ignoraba nada.
+        config.option.ignore = [os.path.join(_CWD_ORIGINAL, _ruta) for _ruta in config.option.ignore or []]
         _SANDBOX_ACTIVO = True
         _activar_catalogo_memoria_de_prueba()
     os.chdir(_SANDBOX_DIR)
+
+
+# Pruebas que abren y cierran programas de Windows de verdad (o miran sus rutas) y
+# no comprueban ellas mismas si pueden ejecutarse. En otro sistema solo podian fallar.
+_ABREN_PROGRAMAS_DE_WINDOWS = frozenset({
+    "test_aplicacion_ya_abierta_entorno_real.py",
+    "test_apertura_aplicacion_cerrada_entorno_real.py",
+    "test_apertura_aplicaciones_inocuas_entorno_real.py",
+    "test_adaptive_capture_gui_real.py",
+    "test_casos_edge_lanzamiento_entorno_real.py",
+    "test_ciclo_completo_apertura_cerrar_entorno_real.py",
+    "test_ciclo_vida_gui_entorno_real.py",
+    "test_detectar_ventana_por_proceso_entorno_real.py",
+    "test_espera_ventana_timeout_entorno_real.py",
+    "test_estados_lanzamiento_aplicacion_entorno_real.py",
+    "test_lanzamiento_discord_entorno_real.py",
+    "test_verificar_ventana_visible_aplicacion_entorno_real.py",
+})
+_SOLO_WINDOWS = frozenset({
+    "test_clasificacion_tipos_lanzamiento_entorno_real.py",
+    "test_inventario_no_altera_entidades_entorno_real.py",
+    "test_matriz_sistemas_operativos_adaptadores_entorno_real.py",
+    "test_registro_candidato_autorizado_entorno_real.py",
+})
+# Clases y pruebas sueltas que necesitan algo que solo hay en Windows (dxcam, user32, los .exe del
+# inventario) o en ese PC (su segundo monitor). El resto de su fichero vale en los dos sistemas.
+_PARTES_SOLO_WINDOWS = {
+    # El preflight de un .exe: en macOS la misma llamada busca un .app, y eso tiene sus propias pruebas.
+    "test_application_preflight.py": {
+        "TestCheckElevationRejection", "TestElevacionNoPermedidaManifest", "TestUiAccessNoPermedido",
+        "TestDestinoEjecucionNoVerificable", "test_check_normal_app_passes_preflight",
+        "test_check_unresolved_executable_without_url_is_rejected",
+        "test_check_unresolved_executable_with_valid_app_id_is_allowed_for_package",
+        "test_check_resolved_executable_that_is_directory_is_rejected",
+        "test_check_resolved_executable_nonexistent_path_is_rejected",
+        "test_check_application_returns_preflight_result", "test_safe_app",
+        "test_manifiesto_real_notepad_es_asinvocador", "test_destino_real_notepad_es_valido"},
+    "test_application_preflight_availability.py": {"test_available_app"},
+    "test_application_entities_sqlite_registro_real.py": {
+        "test_existen_candidatos_exe_en_sqlite_real", "test_auto_registro_candidatos_reales_sqlite"},
+    "test_dxcam_capture_core.py": {
+        "TestAdaptiveCaptureReal", "test_evaluate_dxgi_available_on_this_machine", "test_evaluate_winrt_not_available",
+        "test_cursor_position_via_os_api", "test_capture_monitor_devuelve_frame_real",
+        "test_capture_region_devuelve_frame_real", "test_mss_captura_monitor_secundario_real",
+        "test_dxcam_no_disponible_degrada_a_mss_real"},
+    "test_dxcam_capture_integration.py": {
+        "test_init_con_dxcam_marca_disponible", "test_cursor_position_via_api_del_so",
+        "test_mss_captura_monitor_secundario_real"},
+    "test_element_classification_integration.py": {"TestClasificacionIntegracionNotepad"},
+    "test_preflight_gatekeeper_entorno_real.py": {"test_directorio_no_es_lanzable"},
+    "test_visual_ui_detector_fusion.py": {
+        "TestVisualUIDetectorFusionNotepadReal", "TestVisualUIDetectorFusionQwen3VLReal",
+        "TestIntegracionUIAVisualFixtureReal"},
+}
+
+
+def _solo_windows(item) -> bool:
+    nombres = {item.name.partition("[")[0], getattr(getattr(item, "cls", None), "__name__", "")}
+    return item.path.name in _SOLO_WINDOWS or bool(nombres & _PARTES_SOLO_WINDOWS.get(item.path.name, set()))
+
+
+def pytest_collection_modifyitems(items):
+    """Salta esas pruebas fuera de Windows y, las que abren programas, sin JARVIS_TEST_GUI_REAL=1."""
+    en_windows = sys.platform == "win32"
+    con_gui = en_windows and os.environ.get("JARVIS_TEST_GUI_REAL") == "1"
+    for item in items:
+        nombre = item.path.name
+        if not en_windows and _solo_windows(item):
+            item.add_marker(pytest.mark.skip(reason="solo Windows"))
+        elif nombre in _ABREN_PROGRAMAS_DE_WINDOWS and not con_gui:
+            item.add_marker(pytest.mark.skip(reason="abre programas de Windows: requiere JARVIS_TEST_GUI_REAL=1"))
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -156,8 +217,13 @@ def ollama_server():
 # ---------------------------------------------------------------------------
 # La ruta por defecto de `MemoryManager` es ABSOLUTA
 # (`get_project_root() / "data" / "memory"`), asi que el sandbox del CWD no la
-# cubre. `data/memory/` es local de cada equipo (no esta en el repositorio):
+# cubre. `data/memory/` es de cada equipo (en el repositorio no va nada de ella):
 # puede no existir, tener otro contenido o acumular escrituras de las pruebas.
+#
+# Lo mismo con lo demas que JARVIS guarda en `data/` al usarse: los costes
+# aprendidos, el perfil de uso, la memoria de prediccion, la conversacional (con una copia de `data/knowledge/`, que solo se
+# lee) y el identificador del equipo (con una copia del real, si existe, para que
+# las pruebas de entorno real encuentren su inventario).
 #
 # Durante toda la sesion (desde `pytest_configure`, antes de la recoleccion y
 # de los `setUpClass`), la ruta por defecto de `MemoryManager` apunta a un
@@ -174,22 +240,51 @@ _RAIZ_MEMORIA_PRUEBA = tempfile.mkdtemp(prefix="jarvis_pytest_memoria_")
 _FIXTURE_MEMORIA = os.path.join(_TESTS_DIR, "fixtures", "memoria")
 
 
+_CONSERVAR_EN_DATA = ("knowledge", "machine_id")
+
+
 def _restaurar_catalogo_memoria():
     import shutil
 
-    memoria = os.path.join(_RAIZ_MEMORIA_PRUEBA, "data", "memory")
-    shutil.rmtree(memoria, ignore_errors=True)
-    shutil.copytree(_FIXTURE_MEMORIA, memoria)
+    data = os.path.join(_RAIZ_MEMORIA_PRUEBA, "data")
+    for nombre in os.listdir(data) if os.path.isdir(data) else ():
+        ruta = os.path.join(data, nombre)
+        if nombre in _CONSERVAR_EN_DATA:
+            continue
+        if os.path.isdir(ruta):
+            shutil.rmtree(ruta, ignore_errors=True)
+            continue
+        try:
+            os.remove(ruta)
+        except OSError:  # lo tiene abierto un hilo de la prueba anterior (Windows) o ya lo ha borrado el
+            pass
+    memoria = os.path.join(data, "memory")
+    shutil.copytree(_FIXTURE_MEMORIA, memoria, dirs_exist_ok=True)
     return memoria
 
 
 def _activar_catalogo_memoria_de_prueba():
     from pathlib import Path
 
+    import shutil
+
+    import src.hands.inventory.system_inventory as _inventory_mod  # noqa: E402
+    import src.hands.planner.learning_system as _learning_mod  # noqa: E402
+    import src.memory.application_usage as _usage_mod  # noqa: E402
+    import src.memory.conversation as _conversation_mod  # noqa: E402
+    import src.memory.prediction as _prediction_mod  # noqa: E402
     import src.memory.storage as _storage_mod  # noqa: E402
 
     _restaurar_catalogo_memoria()
-    _storage_mod.get_project_root = lambda: Path(_RAIZ_MEMORIA_PRUEBA)
+    data = Path(_RAIZ_MEMORIA_PRUEBA) / "data"
+    shutil.copytree(os.path.join(_ROOT_DIR, "data", "knowledge"), data / "knowledge", dirs_exist_ok=True)
+    if _inventory_mod.MACHINE_ID_FILE.exists():
+        shutil.copy(_inventory_mod.MACHINE_ID_FILE, data / "machine_id")
+    _inventory_mod.MACHINE_ID_FILE = data / "machine_id"
+    for _modulo in (_storage_mod, _conversation_mod, _prediction_mod, _learning_mod, _usage_mod):
+        _modulo.get_project_root = lambda: Path(_RAIZ_MEMORIA_PRUEBA)
+    # El catalogo de las pruebas es el de tests/fixtures/memoria, sin el inicial.
+    _storage_mod.SEED_CATALOG_NAME = "sin_catalogo_inicial.json"
 
 
 @pytest.fixture(autouse=True)
@@ -206,17 +301,26 @@ def _reset_global_singletons_between_tests(_catalogo_memoria_de_prueba):
     import src.memory.storage as _storage_mod  # noqa: E402
     import src.hands.planner.application_integration as _app_integration_mod  # noqa: E402
 
-    _applications_core_mod._app_manager = None
-    _storage_mod._memory_manager = None
-    _app_integration_mod._app_integrator = None
+    import src.hands.planner.learning_system as _learning_mod  # noqa: E402
+    import src.memory.application_usage as _usage_mod  # noqa: E402
+    import src.memory.prediction as _prediction_mod  # noqa: E402
+
+    def _reiniciar():
+        _applications_core_mod._app_manager = None
+        _storage_mod._memory_manager = None
+        _app_integration_mod._app_integrator = None
+        # Lo aprendido en una prueba cambiaria los planes de la siguiente.
+        _prediction_mod._enhanced_prediction_memory = None
+        _learning_mod._learning_system = None
+        _usage_mod._profile = None
+
+    _reiniciar()
 
     yield
 
     # Teardown defensivo: si la prueba termina con error antes de restaurar el
     # estado ella misma, la siguiente prueba parte de singletons limpios.
-    _applications_core_mod._app_manager = None
-    _storage_mod._memory_manager = None
-    _app_integration_mod._app_integrator = None
+    _reiniciar()
 
 
 # ---------------------------------------------------------------------------

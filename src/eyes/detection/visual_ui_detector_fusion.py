@@ -55,7 +55,7 @@ ALL_SOURCES = (
 # Patrones UIA que indican capacidad de interaccion. Solo se consulta su
 # disponibilidad durante el descubrimiento; nunca se invocan.
 ACTIONABLE_PATTERNS = frozenset({
-    "Invoke", "Value", "Toggle", "Selection", "ExpandCollapse",
+    "Invoke", "Value", "Toggle", "Selection", "SelectionItem", "ExpandCollapse",
     "Scroll", "Window", "Transform",
 })
 
@@ -395,18 +395,41 @@ class VisualUIDetectorFusion:
             if ra != rb:
                 parent[rb] = ra
 
-        for i in range(n):
-            for j in range(i + 1, n):
-                if self._should_merge(candidates[i], candidates[j]):
-                    union(i, j)
+        # Primero los pares que mejor encajan: asi cada texto se une a su control y no al
+        # de al lado. Un grupo nunca reune dos controles de UI Automation distintos.
+        pairs = [
+            (i, j) for i in range(n) for j in range(i + 1, n)
+            if self._should_merge(candidates[i], candidates[j])
+        ]
+        pairs.sort(key=lambda pair: self._closeness(candidates[pair[0]], candidates[pair[1]]))
+        controls = {i: [i] if candidates[i].source == SOURCE_UIA else [] for i in range(n)}
+        for i, j in pairs:
+            ra, rb = find(i), find(j)
+            if ra == rb or not all(
+                self._should_merge(candidates[a], candidates[b]) for a in controls[ra] for b in controls[rb]
+            ):
+                continue
+            union(ra, rb)
+            controls[ra] = controls[ra] + controls[rb]
 
         clusters: Dict[int, List[DetectedCandidate]] = {}
         for i in range(n):
             clusters.setdefault(find(i), []).append(candidates[i])
         return list(clusters.values())
 
+    @staticmethod
+    def _closeness(a: DetectedCandidate, b: DetectedCandidate) -> Tuple[float, float]:
+        """Orden de los pares: antes el de mayor solapamiento y, a igualdad, el de centros mas cercanos."""
+        distance = _center_distance(a.bbox, b.bbox)
+        return -_iou(a.bbox, b.bbox), float("inf") if distance is None else distance
+
     def _should_merge(self, a: DetectedCandidate, b: DetectedCandidate) -> bool:
         """Decide si dos candidatos son el mismo elemento visual."""
+        # Cada detector ya da sus elementos separados: dos botones de una barra estan
+        # cerca y pueden llamarse casi igual. Solo es el mismo si ocupa el mismo sitio.
+        if a.source == b.source:
+            return _iou(a.bbox, b.bbox) >= self.iou_threshold
+
         # Mismo identificador estable de UI Automation (automation_id)
         a_id = self._raw_id(a)
         b_id = self._raw_id(b)
@@ -512,8 +535,12 @@ class VisualUIDetectorFusion:
         text = self._merged_text(cluster, primary)
         description = self._merged_description(cluster, primary)
 
-        # Geometria: union de cajas (cubre toda la evidencia); centro derivado
-        merged_bbox = _merge_bboxes([ev.bbox for ev in source_evidence])
+        # Geometria: la del control si lo ve UI Automation (es exacta); si no, la
+        # union de cajas (cubre toda la evidencia). Centro derivado.
+        exact: List[Optional[List[int]]] = [
+            ev.bbox for ev in source_evidence if ev.source == SOURCE_UIA and ev.bbox
+        ]
+        merged_bbox = _merge_bboxes(exact or [ev.bbox for ev in source_evidence])
         merged_center = _box_center(merged_bbox) if merged_bbox else None
 
         # Confianza fusionada: media de fuentes disponibles, sin dejar que una

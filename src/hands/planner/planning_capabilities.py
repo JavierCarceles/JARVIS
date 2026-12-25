@@ -23,21 +23,25 @@ El modulo no ejecuta acciones ni lanza aplicaciones. Las dependencias pesadas
 (ActionRegistry, contrato de escritorio, servicio de vigencia de calibracion)
 se importan de forma perezosa e inyectable.
 
-Relacion con el mapa de estados UI (3.8.6.12): los recursos que publica el
-servicio de vigencia ya incluyen los elementos observados en la exploracion;
-aqui solo se relacionan aplicacion -> elementos -> accion -> resultado esperado
-(efectos de la accion registrada) sin duplicar registros.
+Relacion con el mapa de estados UI (3.8.6.12, 3.8.7.3): ``ui_relation`` une
+aplicacion -> elementos observados -> accion -> resultado esperado leyendo los
+recursos calibrados vigentes y el mapa navegable del equipo donde ya estan
+guardados; aqui no se copia ningun registro.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
+
+# Cuanto vale lo leido del sistema (permisos y capacidades) antes de volver a mirarlo.
+OS_STATUS_SECONDS = 30.0
 
 REASON_ACTION_MISSING = "action_missing"
 REASON_ELEMENT_NOT_CALIBRABLE = "element_not_calibrable"
@@ -50,6 +54,8 @@ CAPABILITY_ACTION_HINTS: Dict[str, Sequence[str]] = {
     "open": ("open_application",),
     "close": ("close_application",),
     "wait": ("wait_for_application_state",),
+    # Pulsar un elemento de la interfaz: clic verificado con el mapa navegable.
+    "click": ("activar_elemento_aplicacion",),
 }
 
 # Capacidad declarada -> capacidades del adaptador del SO necesarias.
@@ -106,12 +112,15 @@ class CapabilityExposure:
     required_ui_elements: List[str] = field(default_factory=list)
     calibrated_resources: List[str] = field(default_factory=list)
     expected_effects: List[str] = field(default_factory=list)
+    # Parametros de la accion registrada que la propia aplicacion ya da.
+    action_parameters: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "app_id": self.app_id,
             "capability": self.capability,
             "action_name": self.action_name,
+            "action_parameters": dict(self.action_parameters),
             "supported": self.supported,
             "reason": self.reason,
             "reason_code": self.reason_code,
@@ -153,12 +162,19 @@ class PlanningCapabilityService:
         validity: Any = None,
         app_manager: Any = None,
         launch_adapter: Any = None,
+        map_loader: Any = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """``map_loader(clave_de_calibracion)`` devuelve el mapa navegable de la
+        aplicacion o ``None``; por defecto, el de este equipo en ``data/ui_maps``."""
+        self._clock = clock
+        self._os_status_at = 0.0
         self._registry = registry
         self._desktop = desktop
         self._validity = validity
         self._app_manager = app_manager
         self._launch_adapter = launch_adapter
+        self._map_loader = map_loader
         self._os_status_cache: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------
@@ -219,8 +235,12 @@ class PlanningCapabilityService:
     # ------------------------------------------------------------------
 
     def _os_statuses(self) -> Dict[str, Any]:
-        """Mapa capacidad -> (estado, detalle, instrucciones) del SO actual."""
-        if self._os_status_cache is not None:
+        """Mapa capacidad -> (estado, detalle, instrucciones) del SO actual.
+
+        Se vuelve a leer cada ``OS_STATUS_SECONDS``: si no, un permiso concedido
+        con JARVIS en marcha no contaba hasta reiniciarlo.
+        """
+        if self._os_status_cache is not None and self._clock() - self._os_status_at < OS_STATUS_SECONDS:
             return self._os_status_cache
         statuses: Dict[str, Any] = {}
         desktop = self._get_desktop()
@@ -240,6 +260,7 @@ class PlanningCapabilityService:
             except Exception as exc:
                 logger.warning("No se pudieron leer las capacidades de lanzamiento: %s", exc)
         self._os_status_cache = statuses
+        self._os_status_at = self._clock()
         return statuses
 
     def refresh(self) -> None:
@@ -372,9 +393,57 @@ class PlanningCapabilityService:
                                      exposure.reason, instructions)
         return MissingCapability(app_id, cap, REASON_ACTION_MISSING, "Capacidad no evaluable")
 
+    def ui_relation(self, app_name: str, window_id: Optional[int] = None) -> Dict[str, Any]:
+        """Aplicacion -> elementos observados -> accion -> resultado esperado (3.8.7.3).
+
+        ``elements`` junta los recursos calibrados vigentes para la ventana
+        (``source: calibration``) y los elementos del mapa navegable que la
+        politica deja pulsar (``source: ui_map``, con el estado donde estan y al
+        que llevan). ``action`` es la accion registrada que los pulsa, o ``None``.
+        """
+        app = self._app(app_name)
+        if app is None:
+            return {"app_id": _norm(app_name), "action": None, "expected_effects": [], "elements": [], "map_states": 0}
+        key = self._calibration_key(app, app_name)
+        action = self.find_action(app, "click")
+        elements: List[Dict[str, Any]] = [
+            {
+                "name": res.get("name"), "control_type": res.get("control_type"),
+                "source": "calibration", "state_id": None, "leads_to": None,
+            }
+            for res in self._resources(key, window_id) or [] if isinstance(res, dict)
+        ]
+        data = self._load_map(key) or {}
+        elements.extend(_map_elements(data))
+        return {
+            "app_id": self._app_id(app, app_name),
+            "action": getattr(action, "name", None),
+            "expected_effects": [str(e) for e in (getattr(action, "effects", None) or [])],
+            "elements": elements,
+            "map_states": len(data.get("states") or {}),
+        }
+
+    def _load_map(self, app_key: str) -> Optional[Dict[str, Any]]:
+        try:
+            if self._map_loader is not None:
+                return self._map_loader(app_key)
+            from src.hands.calibration.ui_navigation_map import load_navigation_map
+            from src.hands.inventory.system_inventory import generate_machine_id
+
+            return load_navigation_map(app_key, str(generate_machine_id()))
+        except Exception as exc:
+            logger.warning("No se pudo leer el mapa navegable de %s: %s", app_key, exc)
+            return None
+
     # ------------------------------------------------------------------
     # Evaluacion
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _action_parameters(app: Any, action: Any) -> Dict[str, Any]:
+        """Parametros de la accion registrada que salen de la propia aplicacion."""
+        declared = getattr(action, "parameters", None) or {}
+        return {"app_name": str(getattr(app, "name", "") or "")} if "app_name" in declared else {}
 
     def _resources(self, app_id: str, window_id: Optional[int]) -> Optional[List[Dict[str, Any]]]:
         if window_id is None:
@@ -410,6 +479,7 @@ class PlanningCapabilityService:
                 reason=reason, requires_calibration=needs_calibration, os_capability_status=os_report,
                 reason_code=code, required_ui_elements=list(required),
                 calibrated_resources=list(calibrated), expected_effects=effects,
+                action_parameters=self._action_parameters(app, action),
             )
 
         if action is None:
@@ -448,6 +518,26 @@ class PlanningCapabilityService:
                                 REASON_ELEMENT_NOT_CALIBRABLE)
             return exposure(True, "Accion registrada, SO disponible y recursos vigentes", None, sorted(available_names))
         return exposure(True, "Accion registrada y capacidades del SO disponibles", None)
+
+
+def _map_elements(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Elementos de un mapa navegable que se pueden pulsar, con el estado al que llevan."""
+    leads_to = {
+        (t.get("from_state"), str((t.get("evidence") or {}).get("element_key", ""))): t.get("to_state")
+        for t in data.get("transitions") or []
+    }
+    return [
+        {
+            "name": element.get("name") or element.get("identifier"),
+            "control_type": element.get("control_type"),
+            "source": "ui_map",
+            "state_id": state_id,
+            "leads_to": leads_to.get((state_id, str(element.get("key", "")))),
+        }
+        for state_id, state in (data.get("states") or {}).items()
+        for element in state.get("elements") or []
+        if element.get("exploration_allowed")
+    ]
 
 
 _SERVICE: Optional[PlanningCapabilityService] = None

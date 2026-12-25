@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import lazy_module as _lazy_module
 
 if _sys.platform == "win32":
     import pyautogui
@@ -586,13 +586,12 @@ class ScreenAnalyzer:
         if vision is not None:
             try:
                 visual_state = vision.analyze_screen_for_world_state()
-                world_state = self._convert_visual_world_state(
+                # Vision ya ha guardado lo que ha visto.
+                return self._convert_visual_world_state(
                     visual_state,
                     monitor_numbers,
                     start_time,
                 )
-                self.memory_manager.save_world_state(world_state.to_dict())
-                return world_state
             except Exception as exc:
                 logger.debug("ScreenAnalyzer.build_world_state: %s", exc)
 
@@ -614,7 +613,9 @@ class ScreenAnalyzer:
         )
 
         try:
-            self.memory_manager.save_world_state(world_state.to_dict())
+            # Este WorldState tiene otros campos que el de la memoria: va como un
+            # dato suyo. Guardarlo como el estado entero fallaba siempre.
+            self.memory_manager.update_world_state("screen_snapshot", world_state.to_dict())
         except Exception as exc:
             logger.debug("ScreenAnalyzer.build_world_state: %s", exc)
 
@@ -848,7 +849,7 @@ class ScreenAnalyzer:
         try:
             state = self.memory_manager.storage.load(MemoryType.STATE)
             if isinstance(state, dict):
-                return dict(state.get("calibrated_elements", {}) or {})
+                return dict((state.get("system_info") or {}).get("calibrated_elements") or {})
         except Exception as exc:
             logger.debug("ScreenAnalyzer._get_calibrated_elements: %s", exc)
 

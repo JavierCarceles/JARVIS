@@ -96,6 +96,7 @@ class TestDXcamCaptureInit:
         assert cap.region == (0, 0, 800, 600)
 
     def test_init_with_real_dxcam_marks_available(self):
+        pytest.importorskip("dxcam")  # solo Windows
         cap = DXcamCapture(output_idx=0, backend="dxgi")
         assert cap._dxcam is not None
         assert cap.available is True
@@ -233,6 +234,14 @@ class TestDXcamCaptureMonitorMapping:
         )
         fake_sm = SimpleNamespace(monitors=[m])
         assert cap.match_monitor(fake_sm) is m
+
+    def test_con_dos_monitores_iguales_no_se_elige_uno_al_azar(self, monkeypatch):
+        _install_fake_dxcam(monkeypatch)
+        cap = DXcamCapture(output_idx=1, backend="dxgi")
+        iguales = [SimpleNamespace(monitor_id=n, width=3840, height=2160, is_primary=False) for n in (2, 3)]
+        assert cap.match_monitor(SimpleNamespace(monitors=iguales)) is None
+        otro = SimpleNamespace(monitor_id=4, width=1280, height=720, is_primary=False)
+        assert cap.match_monitor(SimpleNamespace(monitors=[otro])) is None
 
     def test_match_monitor_no_outputs_returns_none(self, monkeypatch):
         _install_fake_dxcam(monkeypatch)
@@ -813,12 +822,14 @@ class TestAdaptiveCaptureUnit(object):
 class TestAdaptiveCaptureReal(object):
     """Pruebas reales con dxcam sobre el equipo (no abren aplicaciones GUI).
 
-    dxcam es una dependencia requerida para estas pruebas reales; no se skipea.
-    Si dxcam no estuviera instalado, la recoleccion de la clase falla con
-    ImportError (no se saltea).
+    En Windows dxcam es imprescindible: si falta, estas pruebas fallan, no se
+    saltan. En otros sistemas no existe y las salta ``tests/conftest.py``.
     """
 
-    import dxcam  # noqa: F401  # requerido para pruebas reales de hardware
+    @pytest.fixture(autouse=True)
+    def _exige_dxcam(self):
+        # Aqui y no al cargar la clase: un import que falla ahi deja sin pasar toda la carpeta.
+        import dxcam  # noqa: F401
 
     def _esperar_frame_real(self, cap, timeout_s=10.0):
         """Espera a una entrega con frame no nulo (dxcam puede devolver None

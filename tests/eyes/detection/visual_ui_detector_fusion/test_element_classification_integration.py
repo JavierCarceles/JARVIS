@@ -28,7 +28,7 @@ from src.eyes.detection.visual_ui_detector_fusion import (
     DetectedCandidate,
     SOURCE_UIA,
 )
-from src.core.ui_element_model import UIElementData, normalize_element_type
+from src.core.ui_element_model import CLASSIFICATION_ACTIONABLE_PATTERNS, UIElementData, normalize_element_type
 
 APP = "notepad.exe"
 WM_CLOSE = 0x0010
@@ -72,7 +72,8 @@ def _cerrar_notepad_compartido():
     if hwnd is not None:
         _post_message(hwnd, WM_CLOSE)
         time.sleep(0.3)
-    _taskkill_pid(pid)
+    if not state.get("proceso_ajeno"):
+        _taskkill_pid(pid)
     if proc is not None:
         try:
             proc.kill()
@@ -85,38 +86,8 @@ def _cerrar_notepad_compartido():
     _ATEXIT_REGISTERED = False
 
 
-def _cerrar_huorfanas_notepad():
-    user32 = ctypes.windll.user32
-    hwnds = []
-
-    def callback(hwnd, _):
-        try:
-            length = user32.GetWindowTextLengthW(ctypes.c_void_p(hwnd))
-            if length == 0:
-                return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, length + 1)
-            if "notepad" in buf.value.lower() or "bloc de notas" in buf.value.lower():
-                pid = ctypes.c_ulong()
-                user32.GetWindowThreadProcessId(
-                    ctypes.c_void_p(hwnd), ctypes.byref(pid)
-                )
-                hwnds.append((int(hwnd), int(pid.value)))
-        except Exception:
-            pass
-        return True
-
-    CBFUNC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    user32.EnumWindows(CBFUNC(callback), 0)
-    for hwnd, pid in hwnds:
-        _post_message(hwnd, WM_CLOSE)
-        _taskkill_pid(pid)
-    if hwnds:
-        time.sleep(0.5)
-
-
-def _buscar_ventana_notepad():
-    """Devuelve (hwnd, pid) de la ventana de Notepad visible, o (None, None)."""
+def _ventanas_notepad():
+    """(hwnd, pid) de las ventanas visibles de Notepad."""
     user32 = ctypes.windll.user32
     encontrados = []
 
@@ -135,17 +106,14 @@ def _buscar_ventana_notepad():
                 user32.GetWindowThreadProcessId(
                     ctypes.c_void_p(hwnd), ctypes.byref(pid)
                 )
-                encontrados.append((int(hwnd), int(pid.value), buf.value))
+                encontrados.append((int(hwnd), int(pid.value)))
         except Exception:
             pass
         return True
 
     CBFUNC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     user32.EnumWindows(CBFUNC(callback), 0)
-    if not encontrados:
-        return None, None
-    # Quedarse con la primera ventana visible de Notepad.
-    return encontrados[0][0], encontrados[0][1]
+    return encontrados
 
 
 def _adquirir_gui_lock():
@@ -168,19 +136,22 @@ def _liberar_gui_lock():
 def _lanzar_notepad_compartido():
     """Lanza (o reusa) una sola ventana de Notepad y devuelve su HWND/PID real."""
     global _ATEXIT_REGISTERED
-    _cerrar_huorfanas_notepad()
-    hwnd, pid = _buscar_ventana_notepad()
-    if hwnd is not None:
-        _SHARED_NOTEPAD["hwnd"] = hwnd
-        _SHARED_NOTEPAD["pid"] = pid
-        return hwnd, pid
+    if _SHARED_NOTEPAD["hwnd"] is not None:
+        return _SHARED_NOTEPAD["hwnd"], _SHARED_NOTEPAD["pid"]
+    # Las que ya estaban son del usuario: ni se cierran ni se usan.
+    del_usuario = _ventanas_notepad()
     proc = subprocess.Popen([APP])
-    # Esperar a que aparezca la ventana (Notepad es de instancia unica).
+    hwnd = pid = None
     for _ in range(50):
         time.sleep(0.2)
-        hwnd, pid = _buscar_ventana_notepad()
-        if hwnd is not None:
+        nuevas = [ventana for ventana in _ventanas_notepad() if ventana not in del_usuario]
+        if nuevas:
+            hwnd, pid = nuevas[0]
             break
+    if hwnd is None and del_usuario:
+        raise unittest.SkipTest("cierra tu Bloc de notas: no se pudo abrir una ventana propia")
+    # El Bloc de notas de Windows 11 usa un proceso para todas sus ventanas.
+    _SHARED_NOTEPAD["proceso_ajeno"] = pid in {ventana[1] for ventana in del_usuario}
     _SHARED_NOTEPAD["hwnd"] = hwnd
     _SHARED_NOTEPAD["pid"] = pid
     _SHARED_NOTEPAD["proc"] = proc
@@ -282,8 +253,6 @@ class TestClasificacionIntegracionNotepad(unittest.TestCase):
         self.assertGreater(len(set(clasificaciones)), 1, "La clasificacion no discrimino categorias")
         self.assertIn("offscreen", clasificaciones, "Esperaba elementos OFFSCREEN en Notepad")
         self.assertIn("disabled", clasificaciones, "Esperaba elementos DISABLED en Notepad")
-        PATRONES_ACCION = ("Invoke", "Value", "Toggle", "Selection", "ExpandCollapse",
-                           "Scroll", "Window", "Transform")
         # Ningun elemento sin patron de accion UIA debe ser UIA_ACTIONABLE.
         for c in resultado.candidates:
             if c.classification == "uia_actionable":
@@ -291,7 +260,7 @@ class TestClasificacionIntegracionNotepad(unittest.TestCase):
                     (s for s in c.sources if s.source == SOURCE_UIA), None
                 )
                 patrones = uia_ev.raw.get("patterns", []) if (uia_ev and uia_ev.raw) else []
-                tiene_patron = any(p in PATRONES_ACCION for p in patrones)
+                tiene_patron = not CLASSIFICATION_ACTIONABLE_PATTERNS.isdisjoint(patrones)
                 self.assertTrue(tiene_patron, "UIA_ACTIONABLE sin patron de accion UIA")
 
 

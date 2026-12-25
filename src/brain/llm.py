@@ -11,26 +11,48 @@ import copy
 import json
 import time
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import ollama
 
-from src.hands.actions.action_registry import ActionType, get_action_registry
+from src.hands.actions.action_registry import get_action_registry
 from src.hands.planner.node import Node, Goal, build_goal, new_goal_id, validate_goal
 from src.hands.planner.preconditions_effects import get_preconditions_effects_manager
 from src.hands.planner.application_integration import get_application_knowledge_integrator
 from src.hands.apps.applications_core import ApplicationCapability
+from src.brain.clarification import OUTCOME_MESSAGES, get_clarification_channel
 from src.brain.htn_integration import get_htn_integration
-from src.memory.storage import get_memory_manager, Entity
+from src.memory.storage import (
+    DEFAULT_USER_ID,
+    Entity,
+    get_memory_manager,
+    resolve_entity_to_url,
+    valid_http_url,
+    without_dictation,
+)
 from src.memory.entity_resolver import EntityResolver, ResolutionContext, EntityResolutionResult
 from src.tools.os_info import get_jarvis_system_context
 from src.core.config import get_timeout_config
+from src.core.deadline import call_with_deadline
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
 
+# Lo que devuelve ``generate_response`` cuando el modelo falla empieza asi.
+MODEL_ERROR = "ERROR: "
+# Las instrucciones con todas las acciones ocupan unos 3.000 tokens: con el contexto corto de algunas
+# versiones de Ollama (2048) se perdian sin avisar.
+CONTEXT_TOKENS = 8192
+# Escritos aqui: ``strftime("%A")`` los da en el idioma del proceso, que suele ser ingles.
+WEEKDAYS = ("lunes", "martes", "mi\u00e9rcoles", "jueves", "viernes", "s\u00e1bado", "domingo")
+
 
 class Brain:
+    # Quien planifica y ejecuta un objetivo y devuelve lo que hay que decir
+    # (``UnifiedExecutor.execute_goal``; lo pone ``main.py``). Sin el, ``think``
+    # devuelve el comando directo de la accion registrada.
+    goal_runner: Optional[Callable[[Any], Optional[str]]] = None
+
     """Cerebro de JARVIS con interpretacion, objetivos y compatibilidad legacy."""
 
     ACTION_ALIASES = {
@@ -94,6 +116,14 @@ class Brain:
 
         return candidate
 
+    @staticmethod
+    def _exploration_level(text: str) -> Optional[str]:
+        """Nivel pedido detras de "a fondo" ("... en modo amplio", "... navegando")."""
+        for stem, level in (("ampli", "amplia"), ("naveg", "navegacion"), ("segur", "segura")):
+            if re.search(r"\b%s" % stem, text):
+                return level
+        return None
+
     def _detect_direct_action(self, prompt: str) -> Optional[Dict[str, Any]]:
         """
         Detecta comandos del sistema que deben resolverse de forma
@@ -118,22 +148,30 @@ class Brain:
             re.IGNORECASE,
         )
         if deep_calibration:
-            app_name = deep_calibration.group("app").strip()
+            # "la calculadora", "la app de Spotify": el nombre va sin lo de delante.
+            app_name = re.sub(
+                r"^(?:tod[oa]s\s)?(?:el|la|los|las)\s"
+                r"(?:(?:programa|aplicaci\u00f3n|aplicacion|app(?!\sstore))\s(?:del?\s)?)?(?=.)", "",
+                deep_calibration.group("app").strip())
             # No confundir con calibracion global de aplicaciones/programas.
-            if app_name.lower() not in ("aplicaciones", "programas", "todos", "todas", "global"):
+            if app_name.lower() not in ("aplicaciones", "programas", "apps", "todos", "todas", "global"):
                 canonical = self._normalize_action_name("calibrar_aplicacion_profunda")
                 if canonical == "calibrar_aplicacion_profunda":
+                    parameters = {"app_name": app_name}
+                    level = self._exploration_level(normalized[deep_calibration.end():])
+                    if level:
+                        parameters["level"] = level
                     return {
                         "type": "action",
                         "data": {
                             "action": canonical,
-                            "parameters": {"app_name": app_name},
+                            "parameters": parameters,
                         },
                         "raw": normalized,
                         "goal": None,
                         "action": {
                             "action": canonical,
-                            "parameters": {"app_name": app_name},
+                            "parameters": dict(parameters),
                         },
                     }
 
@@ -320,6 +358,9 @@ class Brain:
             "calibrar_chrome = calibraci\u00f3n EXCLUSIVA de Google Chrome.",
             "Nunca uses calibrar_chrome para una petici\u00f3n general como 'calibrar aplicaciones'.",
             "Nunca uses calibrate_application_ui para una petici\u00f3n general: esa acci\u00f3n exige una aplicaci\u00f3n concreta.",
+            "Si el usuario no pide ninguna acci\u00f3n (una pregunta, un saludo), contesta con una o dos frases, sin JSON.",
+            "Para buscar algo en internet usa navigate_to_url con https://www.google.com/search?q= y lo que busca,"
+            " con + en lugar de espacios.",
             "",
         ]
 
@@ -356,7 +397,7 @@ class Brain:
                 "{",
                 '  "type": "goal",',
                 '  "goal": {',
-                '    "type": "navigate|open_application|navigate_stream|search|etc",',
+                '    "type": "navigate|open_application|close_application|navigate_stream",',
                 '    "target": "valor o entidad de dominio",',
                 '    "description": "Descripci\u00f3n del objetivo",',
                 '    "priority": 1,',
@@ -378,11 +419,18 @@ class Brain:
                 action_name = action.get("action", "")
                 description = action.get("description", "")
                 if action_name:
-                    lines.append(f" - {action_name}: {description}")
+                    # Con los nombres de sus parametros: sin ellos el modelo se los inventa y la accion se rechaza.
+                    names = ", ".join(action.get("parameters") or {})
+                    lines.append(f" - {action_name}({names}): {description}")
         else:
             lines.append(" - No hay acciones registradas actualmente.")
 
-        lines.extend(["", f"Contexto del sistema: {system_context}"])
+        now = time.localtime()
+        lines.extend([
+            "", f"Contexto del sistema: {system_context}",
+            # Sin esto, a "que hora es" contesta una inventada.
+            f"Ahora es {WEEKDAYS[now.tm_wday]} {time.strftime('%d/%m/%Y, %H:%M', now)}.",
+        ])
         return "\n".join(lines)
 
     def _chat_text(
@@ -399,6 +447,7 @@ class Brain:
             "temperature": temperature,
             "top_p": top_p,
             "num_predict": num_predict,
+            "num_ctx": CONTEXT_TOKENS,
         }
         if stop is not None:
             options["stop"] = stop
@@ -406,7 +455,11 @@ class Brain:
             options["repeat_penalty"] = repeat_penalty
 
         try:
-            response = ollama.chat(model=self.model, messages=messages, options=options)
+            # Con limite: un servidor colgado dejaria el bucle de voz bloqueado para siempre.
+            response = call_with_deadline(
+                lambda: ollama.chat(model=self.model, messages=messages, options=options),
+                self.timeout_config.ollama_call, "jarvis-cerebro",
+            )
             try:
                 content = response["message"]["content"]
             except (KeyError, TypeError) as exc:
@@ -433,7 +486,7 @@ class Brain:
             return result
         except Exception as exc:
             logger.debug("Brain.generate_response: %s", exc)
-            return f"ERROR: {exc}"
+            return f"{MODEL_ERROR}{exc}"
 
     def execute_goal(self, goal_data: Union[Dict[str, Any], "Goal"]) -> Dict[str, Any]:
         if hasattr(goal_data, "to_dict"):
@@ -500,7 +553,10 @@ class Brain:
                     result_data["htn_results"] = [r.__dict__ for r in htn_results]
                 return result_data
             if intent_result["type"] == "action":
-                return {"type": "legacy_execution", "action": intent_result["action"], "parameters": intent_result["parameters"], "reasoning": "Acci\u00f3n legacy lista para ejecuci\u00f3n"}
+                # ``action`` es {"action": nombre, "parameters": {...}}; antes se
+                # leia una clave "parameters" que no existe y siempre daba error.
+                action_data = intent_result.get("action") or {}
+                return {"type": "legacy_execution", "action": action_data.get("action"), "parameters": action_data.get("parameters") or {}, "reasoning": "Acci\u00f3n legacy lista para ejecuci\u00f3n"}
             return intent_result
         except Exception as exc:
             logger.debug("Brain.process_intent_to_execution: %s", exc)
@@ -599,19 +655,29 @@ class Brain:
             return None
         return data
 
+    def _resolution_context(self) -> ResolutionContext:
+        """Contexto para resolver entidades: preferencias generales e historial reciente."""
+        history = [
+            {"message": memory.message, "entities": list(memory.entities or [])}
+            for memory in self.memory_manager.get_conversational_memory(limit=5)
+        ]
+        return ResolutionContext(
+            conversation_history=history,
+            current_intent=None,
+            recent_entities=[],
+            user_preferences={
+                p.preference_key: p.preference_value
+                for p in self.memory_manager.get_user_preferences(DEFAULT_USER_ID, "general")
+            },
+            session_info={"timestamp": time.time()},
+        )
+
     def _extract_entities_from_input(self, user_input: str) -> List[Entity]:
         try:
-            context = ResolutionContext(
-                conversation_history=[],
-                current_intent=None,
-                recent_entities=[],
-                user_preferences={
-                    p.preference_key: p.preference_value
-                    for p in self.memory_manager.get_user_preferences("default", "general")
-                },
-                session_info={"timestamp": time.time()},
-            )
-            resolution_result = self.entity_resolver.resolve_entity(user_input, context, None)
+            resolution_result = self.entity_resolver.resolve_entity(user_input, self._resolution_context(), None)
+            # Una entidad temporal o ambigua no es una entidad de la frase.
+            if not resolution_result.is_resolved:
+                return []
             resolved_entities = [resolution_result.entity]
             resolved_entities.extend(resolution_result.alternatives)
             return resolved_entities
@@ -663,55 +729,108 @@ class Brain:
             logger.debug("Brain._extract_entities_fallback: %s", exc)
             return []
 
+    # Tipo de entidad -> reglas (verbos de la frase, tipo de Goal, descripcion,
+    # destino). La primera regla es tambien la accion por defecto cuando la
+    # frase es solo el nombre de la entidad. No hay reglas de busqueda: ningun
+    # metodo ni accion ejecuta esos objetivos, y la frase la decide el modelo.
+    _GOAL_TARGET_URL = "url"
+    _GOAL_TARGET_NAME = "name"
+    _ENTITY_GOAL_RULES = {
+        "streamer": (
+            (("abrir", "abre", "ver", "pon", "stream"), "navigate_stream", "Abrir stream de {name}", _GOAL_TARGET_URL),
+        ),
+        "platform": (
+            (("abrir", "abre", "ir", "navegar", "navega"), "navigate", "Navegar a {name}", _GOAL_TARGET_URL),
+        ),
+        "application": (
+            (("abrir", "abre", "iniciar", "inicia", "lanzar", "lanza"), "open_application",
+             "Abrir aplicaci\u00f3n {name}", _GOAL_TARGET_NAME),
+            (("cerrar", "cierra", "terminar", "termina"), "close_application",
+             "Cerrar aplicaci\u00f3n {name}", _GOAL_TARGET_NAME),
+        ),
+    }
+    _OTHER_ENTITY_GOAL_RULES = (
+        (("abrir", "abre", "ir", "navegar", "navega"), "navigate", "Realizar acci\u00f3n con {name}", _GOAL_TARGET_URL),
+    )
+    # Palabras que no cambian lo que se pide ("abre el chrome, por favor").
+    _GOAL_FILLER_WORDS = frozenset({
+        "jarvis", "por", "favor", "porfa", "el", "la", "los", "las", "un", "una", "a", "al", "de", "del",
+        "me", "mi", "ya", "ahora", "app", "aplicacion", "aplicaci\u00f3n", "programa", "stream", "directo", "canal",
+    })
+
+    # "en la pantalla 2", "en el monitor dos".
+    _SCREEN_NUMBERS = {"uno": 1, "dos": 2, "tres": 3, "cuatro": 4}
+    _SCREEN_CONSTRAINT = re.compile(r"\b(?:pantalla|monitor) (\d{1,2}|uno|dos|tres|cuatro)\b")
+    _MAXIMIZED_WORDS = frozenset({
+        "maximizada", "maximizado", "maximizar", "maximiza", "maximizalo", "maximizala",
+        "maxim\u00edzalo", "maxim\u00edzala",
+    })
+
+    def _goal_constraints(self, user_input: str) -> tuple:
+        """Restricciones que la frase pone al abrir una aplicacion y las palabras que las dicen.
+
+        ``(["monitor=2", "window=maximized"], {"en", "pantalla", "2", ...})``.
+        Dos pantallas distintas en la misma frase no dan ninguna restriccion:
+        esa frase la decide el modelo.
+        """
+        text = " ".join(user_input.lower().split())
+        words = set(re.findall(r"\w+", text))
+        constraints: List[str] = []
+        used: set = set()
+        said = self._SCREEN_CONSTRAINT.findall(text)
+        screens = {self._SCREEN_NUMBERS.get(number) or int(number) for number in said}
+        if len(screens) == 1:
+            constraints.append(f"monitor={next(iter(screens))}")
+            used |= {"en", "pantalla", "monitor", *said}
+        maximized = words & self._MAXIMIZED_WORDS
+        if maximized:
+            constraints.append("window=maximized")
+            used |= maximized | {"y"}
+        return constraints, used
+
+    def _entity_goal_spec(self, entity: Entity, user_input: str) -> Optional[tuple]:
+        """``(tipo de Goal, destino, descripcion)`` para la entidad, o ``None``.
+
+        Solo hay Goal cuando la frase es la entidad, con o sin un verbo de la
+        tabla, y nada mas que palabras de relleno: "abre chrome y escribe hola"
+        pide algo mas y lo decide el modelo. Al abrir una aplicacion tambien
+        valen sus restricciones ("en la pantalla 2", "maximizada"), pero solo
+        si hay quien ejecute el objetivo entero (``goal_runner``): el comando
+        directo no sabe cumplirlas. El verbo se busca por palabras completas
+        ("ver" no esta en "conversar"); sin verbo vale la primera regla. Un Goal
+        de navegacion exige una URL http(s) guardada en la entidad: una URL
+        ausente o no valida no se abre.
+        """
+        rules = self._ENTITY_GOAL_RULES.get(entity.type, self._OTHER_ENTITY_GOAL_RULES)
+        words = set(re.findall(r"\w+", user_input.lower()))
+        rule = next((candidate for candidate in rules if words & set(candidate[0])), rules[0])
+        named = {
+            token
+            for form in [entity.name, *(entity.aliases or [])]
+            for token in re.findall(r"\w+", str(form or "").lower())
+        }
+        extra = words - named - set(rule[0]) - self._GOAL_FILLER_WORDS
+        if extra and rule[1] == "open_application" and callable(getattr(self, "goal_runner", None)):
+            extra -= self._goal_constraints(user_input)[1]
+        if not words & named or extra:
+            return None
+        _, goal_type, description, target_kind = rule
+        target = resolve_entity_to_url(entity) if target_kind == self._GOAL_TARGET_URL else entity.name
+        if not target:
+            return None
+        return goal_type, target, description.format(name=entity.name)
+
     def _create_goal_from_entity(self, entity: Entity, user_input: str, resolution_result: Optional[EntityResolutionResult] = None) -> Optional[Goal]:
         try:
-            input_lower = user_input.lower()
-            if entity.type == "streamer":
-                if any(word in input_lower for word in ["abrir", "abre", "abrir stream", "stream", "ver"]):
-                    goal_type = "navigate_stream"
-                    target = entity.properties.get("url", "")
-                    description = f"Abrir stream de {entity.name}"
-                elif any(word in input_lower for word in ["buscar", "info", "datos"]):
-                    goal_type = "search_streamer"
-                    target = entity.name
-                    description = f"Buscar informaci\u00f3n de {entity.name}"
-                else:
-                    goal_type = "navigate_stream"
-                    target = entity.properties.get("url", "")
-                    description = f"Abrir stream de {entity.name}"
-            elif entity.type == "platform":
-                if any(word in input_lower for word in ["abrir", "abre", "ir a", "navegar"]):
-                    goal_type = "navigate"
-                    target = entity.properties.get("url", "")
-                    description = f"Navegar a {entity.name}"
-                elif any(word in input_lower for word in ["buscar", "buscar en"]):
-                    goal_type = "search_in_platform"
-                    target = entity.name
-                    description = f"Buscar en {entity.name}"
-                else:
-                    goal_type = "navigate"
-                    target = entity.properties.get("url", "")
-                    description = f"Navegar a {entity.name}"
-            elif entity.type == "application":
-                if any(word in input_lower for word in ["abrir", "abre", "iniciar", "lanzar"]):
-                    goal_type = "open_application"
-                    target = entity.name
-                    description = f"Abrir aplicaci\u00f3n {entity.name}"
-                elif any(word in input_lower for word in ["cerrar", "cierra", "terminar"]):
-                    goal_type = "close_application"
-                    target = entity.name
-                    description = f"Cerrar aplicaci\u00f3n {entity.name}"
-                else:
-                    goal_type = "open_application"
-                    target = entity.name
-                    description = f"Abrir aplicaci\u00f3n {entity.name}"
-            else:
-                goal_type = "navigate"
-                target = entity.properties.get("url", "")
-                description = f"Realizar acci\u00f3n con {entity.name}"
+            spec = self._entity_goal_spec(entity, user_input)
+            if spec is None:
+                return None
+            goal_type, target, description = spec
 
             goal_id = f"{goal_type}_{entity.id}_{int(time.time())}"
             parameters = self._extract_parameters_from_input(user_input, entity)
+            if goal_type == "open_application" and callable(getattr(self, "goal_runner", None)):
+                parameters["constraints"] = self._goal_constraints(user_input)[0]
             enhanced_metadata = {
                 "entity_id": entity.id,
                 "entity_type": entity.type,
@@ -783,7 +902,7 @@ class Brain:
 
     def _get_entity_capabilities(self, entity: Entity, goal_type: str) -> List[str]:
         base_capabilities: List[str] = []
-        if goal_type in ["navigate_stream", "navigate", "search_streamer"]:
+        if goal_type in ["navigate_stream", "navigate"]:
             base_capabilities = ["open_application", "navigate", "focus_element", "type_text", "press_key"]
         elif goal_type == "open_application":
             base_capabilities = ["open_application", "activate_window"]
@@ -805,9 +924,7 @@ class Brain:
             base_cost = 12.0
         elif entity.type == "application":
             base_cost = 15.0
-        if goal_type == "search_streamer":
-            base_cost *= 0.8
-        elif goal_type == "close_application":
+        if goal_type == "close_application":
             base_cost *= 0.6
         return base_cost
 
@@ -835,19 +952,10 @@ class Brain:
         entities: List[Entity] = []
         resolution_results: List[Optional[EntityResolutionResult]] = []
         try:
-            context = ResolutionContext(
-                conversation_history=[],
-                current_intent=None,
-                recent_entities=[],
-                user_preferences={
-                    p.preference_key: p.preference_value
-                    for p in self.memory_manager.get_user_preferences("default", "general")
-                },
-                session_info={"timestamp": time.time()},
-            )
-            resolution_result = self.entity_resolver.resolve_entity(prompt, context, None)
-            # Una entidad temporal/no resuelta no debe secuestrar una accion legacy.
-            if resolution_result.resolution_method != "temporary_creation":
+            resolution_result = self.entity_resolver.resolve_entity(prompt, self._resolution_context(), None)
+            # Una entidad temporal, ambigua o no resuelta no debe secuestrar una
+            # accion legacy: sin entidad unica decide el LLM.
+            if resolution_result.is_resolved:
                 entities = [resolution_result.entity]
                 entities.extend(resolution_result.alternatives)
                 resolution_results = [resolution_result]
@@ -885,6 +993,9 @@ class Brain:
                 }
 
         raw_response = self.generate_response(prompt, use_legacy_mode=False)
+        if raw_response.startswith(MODEL_ERROR):
+            # El otro modo pregunta al mismo modelo: solo alargaria la espera.
+            return {"type": "unknown", "data": None, "raw": raw_response, "goal": None, "action": None}
         parsed = self.parse_model_response(raw_response)
         if parsed:
             if parsed.get("type") == "goal" or isinstance(parsed.get("goal"), dict):
@@ -902,15 +1013,19 @@ class Brain:
                 return {"type": "action", "data": parsed, "raw": raw_response, "goal": None, "action": parsed}
 
         logger.info("[INTERPRET] Usando modo legacy como fallback")
+        # Una frase sin JSON ya es la respuesta a una pregunta libre: se conserva por si este intento no da una orden.
+        answer = "" if "{" in raw_response else raw_response.strip()
         raw_response = self.generate_response(prompt, use_legacy_mode=True)
         parsed = self.parse_model_response(raw_response)
         if parsed and "action" in parsed:
             canonical_action = self._normalize_action_name(parsed.get("action", ""))
-            if canonical_action:
-                parsed["action"] = canonical_action
-            return {"type": "action", "data": parsed, "raw": raw_response, "goal": None, "action": parsed}
+            # A "cuentame un chiste" el modelo contesta y despues se inventa una accion que no existe.
+            if not answer or self.action_registry.get_action(canonical_action) is not None:
+                if canonical_action:
+                    parsed["action"] = canonical_action
+                return {"type": "action", "data": parsed, "raw": raw_response, "goal": None, "action": parsed}
 
-        return {"type": "unknown", "data": parsed, "raw": raw_response, "goal": None, "action": None}
+        return {"type": "unknown", "data": parsed, "raw": answer or raw_response, "goal": None, "action": None}
 
     def _create_system_goal(self, goal_data: Dict[str, Any], user_input: str) -> Optional[Goal]:
         try:
@@ -943,15 +1058,19 @@ class Brain:
                 )
                 goal.metadata["source"] = "legacy_fallback"
                 goal.metadata["validation_errors"] = validate_goal(goal)
+            said = without_dictation(user_input)
+            # Lo dictado lo copia el modelo en el destino o en la descripcion: entonces solo se guarda el tipo.
+            private = said != user_input
             self.memory_manager.add_conversational_memory(
                 message=user_input,
-                response=f"Objetivo creado: {description}",
+                response=f"Objetivo creado: {goal_type if private else description}",
                 intent=goal_type,
                 entities=[],
             )
             self.memory_manager.update_world_state(
                 "last_intention",
-                {"user_input": user_input, "goal_type": goal_type, "target": target, "timestamp": time.time()},
+                {"user_input": said, "goal_type": goal_type, "target": "..." if private else target,
+                 "timestamp": time.time()},
             )
             return goal
         except Exception as exc:
@@ -981,43 +1100,81 @@ class Brain:
             answer = understanding.handle_answer(prompt)
             if answer is not None:
                 return (answer.reply, prompt) if answer.reply else (None, answer.text or prompt)
-            from src.ear.transcription import get_last_transcription
+            from src.ear.transcription import get_last_transcription, set_last_transcription
 
             result = understanding.process(prompt, get_last_transcription())
             if result.reply:
                 return result.reply, prompt
+            if result.record is not None:
+                # El registro lleva la derivacion (texto corregido y su fuente).
+                set_last_transcription(result.record)
             return None, (result.text or prompt)
         except Exception as exc:
             logger.warning("Comprension de voz fallida; se usa el texto original: %s", exc)
             return None, prompt
 
+    def _clarification_step(self, prompt: str):
+        """
+        Respuesta del usuario a la pregunta que dejo pendiente una accion (4.5.7):
+        varios candidatos o permiso para escribir. Devuelve ``(respuesta, texto)``
+        como ``_voice_understanding_step``: el comando con el que se reanuda, la
+        pregunta repetida o el aviso de que no se hace nada. Las preguntas de la
+        comprension de voz las atiende ella.
+        """
+        channel = get_clarification_channel()
+        pending = channel.get_pending()
+        if pending is None or not {"action", "command"} & set(pending.resume):
+            return None, prompt
+        outcome = channel.respond(prompt)
+        if outcome.status == "resolved":
+            return self._resume_command(outcome), prompt
+        if outcome.status == "reask":
+            return outcome.question, prompt
+        if outcome.status in ("replaced_by_new_request", "no_pending"):
+            return None, outcome.correction or prompt
+        return OUTCOME_MESSAGES.get(outcome.status, "No hago nada."), prompt
+
+    def _resume_command(self, outcome: Any) -> str:
+        """Comando con el que se repite la accion tras la respuesta del usuario."""
+        resume = dict(outcome.resume or {})
+        if resume.get("command"):
+            return str(resume["command"])
+        parameters = dict(resume.get("parameters") or {})
+        candidates = list(getattr(outcome.request, "candidates", None) or [])
+        name = resume.get("choice_parameter")
+        if name and outcome.choice in candidates:
+            # ``choice_index``: la accion espera el numero del candidato, no su nombre.
+            parameters[name] = candidates.index(outcome.choice) + 1 if resume.get("choice_index") else outcome.choice
+        return self._command_text(str(resume.get("action") or ""), parameters)
+
+    def _before_interpreting(self, prompt: str):
+        """Pasos previos a interpretar la intencion: ``(respuesta, texto)``.
+
+        Primero la respuesta a una pregunta pendiente de una accion; despues la
+        comprension robusta de la frase (4.5.6.12), una sola vez, que tambien
+        puede devolver una pregunta.
+        """
+        reply, prompt = self._clarification_step(prompt)
+        if reply:
+            return reply, prompt
+        return self._voice_understanding_step(prompt)
+
     def think(self, prompt: str, use_legacy_execution: bool = False) -> str:
         if not prompt or not prompt.strip():
             return "No recib\u00ed ning\u00fan mensaje."
 
-        # 4.5.6.12: comprension robusta de la frase (una sola vez) antes de
-        # interpretar la intencion; puede devolver una pregunta (4.5.7).
-        voice_reply, prompt = self._voice_understanding_step(prompt)
-        if voice_reply:
-            return voice_reply
+        early_reply, prompt = self._before_interpreting(prompt)
+        if early_reply:
+            return early_reply
 
         interpretation = self.interpret_intent(prompt)
         if interpretation["type"] == "goal":
             goal = interpretation["goal"]
             if isinstance(goal, list):
                 goal = goal[0]
-            self.memory_manager.add_conversational_memory(
-                message=prompt,
-                response=f"Objetivo creado: {goal.description}",
-                intent=goal.type,
-                entities=[goal.target] if goal.target else [],
-            )
-            open_command = self._open_application_command(goal)
-            if open_command:
-                # Abrir una aplicacion usa la misma accion registrada que el
-                # ejecutor de main.py (sin ruta paralela).
-                return open_command
-            return f"Objetivo registrado: {goal.description}. El sistema lo procesar\u00e1 pr\u00f3ximamente."
+            # La creacion del Goal ya lo anoto en la memoria de conversacion
+            # (con su entidad); anotarlo aqui otra vez lo duplicaba.
+            return self._goal_reply(goal)
 
         if interpretation["type"] == "action":
             action_data = interpretation["action"]
@@ -1028,51 +1185,115 @@ class Brain:
                 return "No entend\u00ed la acci\u00f3n solicitada."
 
             if use_legacy_execution:
-                result = self._execute_legacy_action(action_name, parameters)
+                result = self._execute_now(action_name, parameters)
                 self.memory_manager.add_conversational_memory(
                     message=prompt,
                     response=f"Acci\u00f3n ejecutada: {action_name}",
                     intent="legacy_action",
                     entities=[],
                 )
-                return f"\u2705 {result}"
+                return result
 
             # Devolver un comando ejecutable por la fachada Executor de main.py.
-            return f"[CMD: {action_name}]"
+            return self._command_text(action_name, parameters)
 
-        return "No entend\u00ed tu solicitud. \u00bfPodr\u00edas repetirla de otra manera?"
+        return self._free_reply(str(interpretation.get("raw") or ""))
+
+    def _free_reply(self, raw: str) -> str:
+        """Lo que se dice a una frase que no es una orden: lo que ha contestado el modelo, si es texto.
+
+        Nunca lleva un comando. Un fallo del modelo se dice como tal: "no te
+        he entendido" haria repetir la frase a quien tiene Ollama cerrado.
+        """
+        if raw.startswith(MODEL_ERROR):
+            logger.error("El modelo no ha contestado: %s", raw)
+            return ("Ahora mismo solo entiendo las \u00f3rdenes que ya conozco: el modelo de lenguaje no responde. "
+                    "Comprueba que Ollama est\u00e1 abierto.")
+        reply = self._perception_only(raw).strip()
+        if not reply or "{" in reply:
+            return "No entend\u00ed tu solicitud. \u00bfPodr\u00edas repetirla de otra manera?"
+        return reply
+
+    def _goal_reply(self, goal: Any) -> str:
+        """Lo que responde ``think`` a un objetivo: una sola via lo ejecuta (15.8.4).
+
+        Con ``goal_runner`` (lo pone ``main.py``) el objetivo se planifica y se
+        ejecuta ya, y se devuelve lo que hay que decir: nunca un comando, para
+        que no se ejecute otra vez. Solo si el runner no llego a hacer nada
+        (None) se devuelve el comando directo de la accion registrada.
+        """
+        runner = getattr(self, "goal_runner", None)
+        if callable(runner):
+            try:
+                spoken = runner(goal)
+            except Exception as exc:
+                # No se sabe si llego a ejecutar algo: no se repite por otra via.
+                logger.warning("Brain._goal_reply: el objetivo %s fallo: %s", getattr(goal, "id", None), exc)
+                return f"No he podido completar el objetivo: {goal.description}."
+            if spoken:
+                return self._perception_only(str(spoken))
+        command = self._goal_command(goal)
+        if command:
+            # La misma accion registrada que usa el ejecutor de main.py.
+            return command
+        # Nada lo va a hacer mas tarde: ni el planificador ni ninguna accion registrada saben.
+        return f"Eso todav\u00eda no lo s\u00e9 hacer: {without_dictation(goal.description)}."
+
+    @staticmethod
+    def _command_text(action_name: str, parameters: Any) -> str:
+        """``[CMD: accion]`` o, con parametros, ``[CMD: accion({...})]``.
+
+        Los parametros viajan como un diccionario literal que el ejecutor de
+        ``main.py`` convierte en parametros con nombre; los ``None`` se omiten.
+        """
+        named = {
+            str(key): value for key, value in parameters.items() if value is not None
+        } if isinstance(parameters, dict) else {}
+        text = repr(named)
+        # ")]" cerraria el comando antes de tiempo en el patron del ejecutor.
+        if not named or ")]" in text:
+            return f"[CMD: {action_name}]"
+        return f"[CMD: {action_name}({text})]"
 
     _SAFE_CMD_ARGUMENT = re.compile(r"^[A-Za-z0-9 ._+\-\u00c0-\u024f]{1,80}$")
 
-    def _open_application_command(self, goal: Any) -> Optional[str]:
-        """``[CMD: open_application(<nombre>)]`` para objetivos de apertura.
+    # Tipos de Goal que ejecuta tal cual la accion registrada del mismo nombre,
+    # con el nombre de la aplicacion como unico argumento.
+    _GOAL_DIRECT_ACTIONS = ("open_application", "close_application")
 
-        Solo si el objetivo es ``open_application`` y el nombre es un argumento
-        simple que el parser ``[CMD:...]`` del ejecutor no puede malinterpretar.
-        La resolucion, el preflight y el lanzamiento los hace la accion
-        registrada ``open_application``.
+    # Tipos de Goal que abre ``navigate_to_url`` con la direccion del destino.
+    _GOAL_NAVIGATION_TYPES = ("navigate", "navigate_stream")
+
+    def _goal_command(self, goal: Any) -> Optional[str]:
+        """Comando ``[CMD: ...]`` de la accion registrada que cumple el objetivo, o None.
+
+        Abrir o cerrar una aplicacion: ``[CMD: <accion>(<nombre>)]``, solo si el
+        nombre es un argumento simple que el parser del ejecutor no puede
+        malinterpretar. Navegar: ``[CMD: navigate_to_url({'url': ...})]``, solo
+        con una direccion http(s) valida. La resolucion, el preflight y el
+        lanzamiento o el cierre los hace la accion registrada.
         """
-        if str(getattr(goal, "type", "") or "") != "open_application":
-            return None
+        goal_type = str(getattr(goal, "type", "") or "")
         target = getattr(goal, "target", None)
+        if goal_type in self._GOAL_NAVIGATION_TYPES:
+            url = valid_http_url(target)
+            # ")]" cerraria el comando antes de tiempo.
+            return self._command_text("navigate_to_url", {"url": url}) if url and ")]" not in url else None
+        if goal_type not in self._GOAL_DIRECT_ACTIONS:
+            return None
         if not isinstance(target, str):
             return None
         name = target.strip()
         if not name or not self._SAFE_CMD_ARGUMENT.match(name):
             return None
-        return f"[CMD: open_application({name})]"
+        return f"[CMD: {goal_type}({name!r})]"
 
-    def _execute_legacy_action(self, action_name: str, parameters: Dict[str, Any]) -> str:
-        try:
-            action_name = self._normalize_action_name(action_name)
-            is_valid = self.action_registry.validate_action(action_name, parameters)
-            if not is_valid:
-                return f"\u274c Acci\u00f3n no v\u00e1lida: {action_name}"
-            result = self.action_registry.execute_action(action_name, parameters)
-            return f"\u2705 Acci\u00f3n ejecutada: {action_name}. Resultado: {result}"
-        except Exception as exc:
-            logger.debug("Brain._execute_legacy_action: %s", exc)
-            return f"\u274c Error ejecutando {action_name}: {exc}"
+    def _execute_now(self, action_name: str, parameters: Dict[str, Any]) -> str:
+        """Ejecuta la accion por la fachada de ``src.tools``, como ``main.py``, y devuelve lo que hay que decir."""
+        # Import perezoso: src.tools carga todas las acciones.
+        from src.tools.executor import get_executor
+
+        return get_executor().process_and_execute(self._command_text(action_name, parameters)) or "Hecho."
 
     def process_action_response(self, llm_response: str) -> str:
         try:
@@ -1085,7 +1306,7 @@ class Brain:
                 return llm_response
             if not isinstance(parameters, dict):
                 return f"\u274c Par\u00e1metros incorrectos para la acci\u00f3n: {action_name}"
-            return self._execute_legacy_action(action_name.strip(), parameters)
+            return self._execute_now(action_name.strip(), parameters)
         except Exception as exc:
             logger.debug("Brain.process_action_response: %s", exc)
             return llm_response
@@ -1106,7 +1327,7 @@ class Brain:
             ))
         except Exception as exc:
             logger.warning("Brain.think_with_image: %s", exc)
-            return f"ERROR: {exc}"
+            return f"{MODEL_ERROR}{exc}"
 
     @staticmethod
     def _perception_only(text: str) -> str:
@@ -1140,7 +1361,7 @@ class Brain:
             return self._perception_only(result)
         except Exception as exc:
             logger.warning("Brain.analyze_image: %s", exc)
-            return f"ERROR: {exc}"
+            return f"{MODEL_ERROR}{exc}"
 
     def clear_memory(self) -> None:
         logger.info("Limpiando memoria del cerebro")

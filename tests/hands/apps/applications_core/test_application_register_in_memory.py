@@ -53,17 +53,21 @@ aplicaciones, no lanzan procesos.
 """
 
 import json
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from src.hands.apps import applications_core
 from src.hands.apps.applications_core import (
     ApplicationCapability,
     ApplicationCapabilityDef,
     ApplicationKnowledge,
     ApplicationManager,
+    UIElement,
 )
-from src.memory.storage import MemoryManager
+from src.memory.storage import MemoryManager, MemoryType
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +384,34 @@ class TestRegisterAliasesYCreatedAt:
         assert guardada.properties["type"] == "browser"
         assert guardada.properties["executable"] == "dupapp_v1"
 
+    def test_alias_nuevo_de_una_app_con_id_heredado_va_a_su_entidad_sin_duplicarla(self, tmp_path):
+        """Una app cargada de una entidad legacy (id ``youtube``) que recibe un
+        alias nuevo lo guarda en esa entidad: no aparece ``app_youtube`` y el
+        formato de sus propiedades no cambia (5.1.4)."""
+        from src.memory.storage import Entity
+
+        mm = MemoryManager(tmp_path)
+        mm.save_entity(Entity(
+            id="youtube", type="application", name="YouTube", aliases=["yt"],
+            properties={"url": "https://www.youtube.com", "category": "video"},
+            created_at="2024-01-01T00:00:00", updated_at="2024-01-01T00:00:00",
+        ))
+        manager = _make_min_manager(mm)
+        cargada = ApplicationKnowledge(name="YouTube", type="video", url="https://www.youtube.com")
+        cargada.metadata = {"entity_id": "youtube", "aliases": ["yt"]}
+        manager.applications["youtube"] = cargada
+        duplicada = _make_app(name="YouTube", app_type="video", executable=None)
+        duplicada.metadata = {"aliases": ["el tubo"]}
+
+        assert manager.register_application(duplicada) is False
+
+        memoria = MemoryManager(tmp_path)
+        assert memoria.get_entity("app_youtube") is None
+        guardada = memoria.get_entity("youtube")
+        assert guardada.aliases == ["yt", "el tubo"]
+        assert guardada.properties == {"url": "https://www.youtube.com", "category": "video"}
+        assert len(json.loads((tmp_path / "entities.json").read_text(encoding="utf-8"))) == 1
+
     def test_reinicio_no_reescribe_entities_json(self, tmp_path):
         """Un gestor nuevo que registra la misma app (como hace __init__ con
         Chrome y Spotify en cada arranque) no modifica el fichero."""
@@ -429,3 +461,129 @@ class TestRegisterAliasesYCreatedAt:
             ApplicationManager()
 
         assert fichero.read_bytes() == antes
+
+
+# ---------------------------------------------------------------------------
+# 6. El catalogo guarda conocimiento, no calibracion (13.3)
+# ---------------------------------------------------------------------------
+class TestElCatalogoNoGuardaCalibracion:
+    """Las coordenadas son de un equipo y de una pantalla: no van al catalogo comun."""
+
+    def test_un_elemento_con_coordenadas_se_guarda_sin_ellas(self, tmp_path):
+        mm = MemoryManager(tmp_path)
+        manager = _make_min_manager(mm)
+        app = ApplicationKnowledge(
+            name="Calibrada", type="utility", executable="calibrada.exe",
+            ui_elements=[UIElement(
+                name="boton", type="button", description="Un boton",
+                required_capability=ApplicationCapability.CLICK,
+                coordinates={"x": 10, "y": 20}, screen=2, calibration_data={"s2": [10, 20]},
+            )],
+        )
+
+        assert manager.register_application(app) is True
+
+        assert mm.get_entity("app_calibrada").properties["ui_elements"] == [{
+            "name": "boton", "type": "button", "description": "Un boton", "required_capability": "click",
+        }]
+        # El elemento en memoria conserva lo suyo: solo deja de escribirse.
+        assert app.ui_elements[0].coordinates == {"x": 10, "y": 20}
+
+
+class TestLoAprendidoNoSePierde:
+    """Chrome y Spotify se registran en cada arranque: antes se borraban sus aliases guardados."""
+
+    def test_los_aliases_guardados_sobreviven_al_siguiente_arranque(self, tmp_path):
+        mm = MemoryManager(tmp_path)
+        primero = _make_min_manager(mm)
+        primero.register_application(_make_app(name="Chrome"))
+        repetida = _make_app(name="Chrome")
+        repetida.metadata["aliases"] = ["el navegador"]
+        primero.register_application(repetida)
+
+        segundo = _make_min_manager(MemoryManager(tmp_path))
+        segundo.register_application(_make_app(name="Chrome"))  # lo que hace el arranque
+        segundo._load_custom_applications()
+
+        assert segundo.applications["chrome"].metadata["aliases"] == ["el navegador"]
+        assert MemoryManager(tmp_path).get_entity("app_chrome").aliases == ["el navegador"]
+
+    def test_las_propiedades_que_anoto_otro_modulo_no_se_pisan(self, tmp_path):
+        mm = MemoryManager(tmp_path)
+        _make_min_manager(mm).register_application(_make_app(name="Chrome"))
+        entidad = mm.get_entity("app_chrome")
+        entidad.properties["identidad_estable"] = "exe:chrome"
+        mm.save_entity(entidad)
+
+        _make_min_manager(mm).register_application(_make_app(name="Chrome", executable="otro.exe"))
+
+        guardada = mm.get_entity("app_chrome")
+        assert guardada.properties["identidad_estable"] == "exe:chrome"
+        assert guardada.properties["executable"] == "otro.exe"
+
+    def test_los_requisitos_y_la_politica_de_calibracion_se_recuperan(self, tmp_path):
+        app = _make_app(name="Editor")
+        app.preflight_requirements = ["application_available"]
+        app.calibration_policy = ["menu"]
+        _make_min_manager(MemoryManager(tmp_path)).register_application(app)
+
+        otro = _make_min_manager(MemoryManager(tmp_path))
+        otro._load_custom_applications()
+
+        assert otro.applications["editor"].preflight_requirements == ["application_available"]
+        assert otro.applications["editor"].calibration_policy == ["menu"]
+
+    def test_una_entidad_con_un_nombre_que_no_es_texto_no_impide_cargar_las_demas(self, tmp_path):
+        mm = MemoryManager(tmp_path)
+        _make_min_manager(mm).register_application(_make_app(name="Buena"))
+        rara = {**mm.get_entity("app_buena").to_dict(), "id": "rara", "name": 7}
+        mm.storage.get_file_path(MemoryType.ENTITIES).write_text(
+            json.dumps([rara, mm.get_entity("app_buena").to_dict()]), encoding="utf-8")
+        otro = _make_min_manager(MemoryManager(tmp_path))
+        otro._load_custom_applications()
+        assert "buena" in otro.applications
+
+
+def test_una_capacidad_se_reconoce_por_su_valor_o_por_su_enum():
+    app = _make_app_with_capabilities()
+    assert app.is_capable(ApplicationCapability.OPEN) is True
+    assert app.is_capable("open") is True
+    assert app.is_capable("volar") is False
+
+
+class TestProcesosEnMacos:
+    """El proceso de ``chrome`` se llama "Google Chrome": se reconoce por la ruta de su bundle."""
+
+    def _preguntas(self, monkeypatch, casa):
+        preguntas = []
+
+        def run(orden, **_opciones):
+            preguntas.append(orden)
+            return SimpleNamespace(returncode=0 if casa(orden) else 1, stdout="")
+
+        monkeypatch.setattr(applications_core.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(applications_core.subprocess, "run", run)
+        return preguntas
+
+    def test_un_programa_se_encuentra_por_su_bundle(self, monkeypatch):
+        preguntas = self._preguntas(monkeypatch, lambda orden: "-if" in orden)
+        assert applications_core._is_process_running("chrome") is True
+        patron = preguntas[-1][-1]
+        assert re.search(patron, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", re.IGNORECASE)
+        assert not re.search(patron, "/Applications/Chrome Remote.app/Contents/MacOS/x", re.IGNORECASE)
+
+    def test_si_ninguna_pregunta_lo_encuentra_no_esta_en_marcha(self, monkeypatch):
+        preguntas = self._preguntas(monkeypatch, lambda orden: False)
+        assert applications_core._is_process_running("c++ builder.exe") is False
+        assert len(preguntas) == 2
+        assert re.search(preguntas[-1][-1], "/Applications/C++ Builder.app/Contents/MacOS/x", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("comando, instalado", [("chrome", True), ("spotify", True), ("slack", False), ("rome", False)])
+def test_en_macos_un_programa_instalado_se_encuentra_por_su_bundle(monkeypatch, comando, instalado):
+    from src.hands.apps.launch_macos import MacLaunchBoundary
+
+    monkeypatch.setattr(applications_core.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(MacLaunchBoundary, "list_application_bundles", lambda self: [
+        "/Applications/Google Chrome.app", "/Applications/Spotify.app"])
+    assert applications_core._installed_outside_path(comando) is instalado

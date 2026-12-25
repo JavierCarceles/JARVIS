@@ -378,7 +378,7 @@ def test_integracion_real_notepad_maquina_nueva_sin_lanzar(tmp_path):
     assert entidad.name == "notepad"
     assert entidad.type == "application"
     props = entidad.properties or {}
-    assert props.get("ruta_absoluta_observada") == notepad
+    assert props.get("ruta_absoluta_observada") is None  # el catalogo viaja por git
     assert props.get("estado_disponible") == "available"
     assert "C:" not in entidad.id
     assert "System32" not in entidad.id

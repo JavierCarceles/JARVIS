@@ -22,6 +22,8 @@ reside en la segunda pantalla (DISPLAY2).
 import json
 import os
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 
@@ -55,6 +57,8 @@ class TestVerificacionProcesoDespuesLanzamientoEntornoReal(unittest.TestCase):
     """3.8.5.5.1: verificar proceso, ventana y estado posterior a la apertura."""
 
     def setUp(self):
+        if sys.platform != "win32" or os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
+            self.skipTest("abre charmap.exe de verdad: solo en Windows con JARVIS_TEST_GUI_REAL=1")
         self.cal = get_calibration_manager()
         self.preflight = get_application_preflight()
         self.charmap_antes = _contar_charmap()
@@ -292,8 +296,12 @@ class TestVerificacionProcesoDespuesLanzamientoEntornoReal(unittest.TestCase):
             evidencia["ventana"].get("hwnd"), "evidencia sin hwnd de ventana"
         )
 
-        # Guardar evidencia y verificar persistencia JSON sin secretos
-        ruta_guardada = self.cal.guardar_evidencia_lanzamiento()
+        # Guardar evidencia y verificar persistencia JSON sin secretos. En un
+        # temporal: la ruta por defecto es data/launch_evidence.json, que esta
+        # en el repositorio y quedaba modificado con datos de este equipo.
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        ruta_guardada = self.cal.guardar_evidencia_lanzamiento(os.path.join(carpeta.name, "launch_evidence.json"))
         self.assertIsInstance(ruta_guardada, str)
         self.assertTrue(os.path.exists(ruta_guardada), "el archivo de evidencia no se escribio")
         with open(ruta_guardada, "r", encoding="utf-8") as f:

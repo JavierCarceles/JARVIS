@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Tests de applications_core (src/hands/apps/applications_core.py)."""
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -440,15 +442,16 @@ class TestApplicationKnowledgeIsCapable:
         assert app.is_capable(ApplicationCapability.OPEN) is True
         assert app.is_capable(ApplicationCapability.CLOSE) is False
 
-    def test_not_capable_with_string(self):
+    def test_capable_with_string(self):
         cap = ApplicationCapabilityDef(
             capability=ApplicationCapability.OPEN, name="open",
             description="d", required_ui_elements=[], preconditions=[],
             effects=[], cost=1.0,
         )
         app = self._make(capabilities=[cap])
-        # is_capable compares enums directly, string does not match
-        assert app.is_capable("open") is False
+        # El texto vale lo mismo que la capacidad
+        assert app.is_capable("open") is True
+        assert app.is_capable("close") is False
 
     def test_not_capable_empty_capabilities(self):
         app = self._make(capabilities=[])
@@ -858,23 +861,24 @@ class TestOpenApplicationReutilizacion:
                         assert "ya esta abierta" in result
                         mock_popen.assert_not_called()
 
-    def test_open_no_reutiliza_contrato_requiere_cerrado(self):
+    def test_open_reutiliza_aunque_su_capacidad_parta_de_cerrada(self):
+        """La precondicion "<app>_closed" es para planificar: pedir lo que ya esta abierto no es un error."""
         fake_manager = ApplicationManager()
         app = ApplicationKnowledge(
-            name="TestChrome", type="browser", executable="chrome.exe",
+            name="TestCerrada", type="browser", executable="testcerrada_app",
             capabilities=[
                 ApplicationCapabilityDef(
                     capability=ApplicationCapability.OPEN,
-                    name="open_testchrome",
-                    description="Abre TestChrome",
+                    name="open_testcerrada",
+                    description="Abre TestCerrada",
                     required_ui_elements=[],
-                    preconditions=["chrome_closed"],
-                    effects=["chrome_open"],
+                    preconditions=["testcerrada_closed"],
+                    effects=["testcerrada_open"],
                     cost=10.0,
                 )
             ],
         )
-        fake_manager.applications["testchrome"] = app
+        fake_manager.applications["testcerrada"] = app
         with patch("src.hands.apps.applications_core.get_application_manager", return_value=fake_manager):
             with patch("src.hands.apps.applications_core.get_application_preflight") as mock_preflight:
                 mock_preflight.return_value.check.return_value = {
@@ -882,13 +886,20 @@ class TestOpenApplicationReutilizacion:
                 }
                 with patch("src.hands.apps.applications_core._is_process_running", return_value=True):
                     with patch("src.hands.apps.applications_core.subprocess.Popen") as mock_popen:
-                        with pytest.raises(RuntimeError, match="ya esta abierta"):
-                            open_application("testchrome")
+                        assert "ya esta abierta" in open_application("testcerrada")
                         mock_popen.assert_not_called()
 
 
 class TestCloseApplication:
-    """close_application: cierre de aplicaciones."""
+    """close_application: cierre por proceso, cuando no se identifica ninguna ventana."""
+
+    @pytest.fixture(autouse=True)
+    def _sin_ventanas_identificadas(self, monkeypatch):
+        """Estos tests fijan el cierre por proceso: sin esto mirarian las ventanas reales del equipo."""
+        monkeypatch.setattr("src.hands.apps.applications_core._close_windows_orderly", lambda target: None)
+        # Y la rama de Windows (taskkill y tasklist), en cualquier sistema, sin esperar a que el proceso salga.
+        monkeypatch.setattr("src.hands.apps.applications_core.platform.system", lambda: "Windows")
+        monkeypatch.setattr("src.hands.apps.applications_core._CLOSE_WAIT_SECONDS", 0.0)
 
     def test_close_empty_name(self):
         with pytest.raises(ValueError, match="vacio"):
@@ -941,8 +952,8 @@ class TestCloseApplication:
                 return mock
             return mock
         with patch("src.hands.apps.applications_core.subprocess.run", side_effect=side_effect):
-            result = close_application("chrome")
-            assert "no pudo confirmarse cerrada" in result
+            with pytest.raises(RuntimeError, match="no pudo confirmarse cerrada"):
+                close_application("chrome")
 
     def test_close_taskkill_usa_nombre_proceso_resuelto_desde_ejecutable(self):
         """close_application resuelve el nombre del proceso desde el ejecutable
@@ -1187,7 +1198,7 @@ class TestCheckApplicationAvailable:
 
     def test_known_executable(self):
         app = ApplicationKnowledge(
-            name="CalcApp", type="utility", executable="cmd",
+            name="CalcApp", type="utility", executable=sys.executable,
         )
         assert _check_application_available(app) is True
 
@@ -1220,14 +1231,18 @@ class TestCalibrateApplicationUI:
         with pytest.raises(ValueError, match="no encontrada"):
             calibrate_application_ui("nonexistent_app_xyz_12345")
 
-    def test_no_calibration_policy(self):
+    def test_sin_elementos_declarados_se_calibra_la_aplicacion(self):
+        """Casi ninguna los declara: "calibra la calculadora" tiene que calibrarla."""
         manager = ApplicationManager()
-        app = ApplicationKnowledge(name="NoCalApp", type="utility", executable="nocal",
-                                   calibration_policy=[])
-        manager.applications["nocal"] = app
+        manager.applications["nocal"] = ApplicationKnowledge(
+            name="NoCalApp", type="utility", executable="nocal", calibration_policy=[])
+        gestor = MagicMock()
+        gestor.calibrate_application.return_value = SimpleNamespace(success=True, elements_count=12, screen_number=1)
         with patch("src.hands.apps.applications_core.get_application_manager", return_value=manager):
-            with pytest.raises(RuntimeError, match="no permite calibracion"):
-                calibrate_application_ui("nocal")
+            with patch("src.hands.apps.applications_core.get_calibration_manager", return_value=gestor):
+                texto = calibrate_application_ui("nocal")
+        gestor.calibrate_application.assert_called_once_with("NoCalApp", None)
+        assert texto.endswith("12 elementos")
 
     def test_no_valid_elements(self):
         """App con calibration_policy pero sin UI elements validos."""
@@ -1240,8 +1255,9 @@ class TestCalibrateApplicationUI:
         )
         manager.applications["novalidelems"] = app
         with patch("src.hands.apps.applications_core.get_application_manager", return_value=manager):
-            result = calibrate_application_ui("novalidelems")
-            assert "No se encontraron elementos calibrables" in result
+            # Un texto devuelto contaria como calibracion hecha: tiene que lanzar.
+            with pytest.raises(RuntimeError, match="No se encontraron elementos calibrables"):
+                calibrate_application_ui("novalidelems")
 
     def test_happy_path(self):
         """Calibracion exitosa con elementos validos."""
@@ -1275,8 +1291,42 @@ class TestCalibrateApplicationUI:
         )
         manager.applications["missingelems"] = app
         with patch("src.hands.apps.applications_core.get_application_manager", return_value=manager):
-            result = calibrate_application_ui("missingelems")
-            assert "No se encontraron elementos calibrables" in result
+            with pytest.raises(RuntimeError, match="No se encontraron elementos calibrables"):
+                calibrate_application_ui("missingelems")
+
+    def _calibrar(self, resultado, **argumentos):
+        """Llama a la accion con una aplicacion valida y el gestor de calibracion doblado."""
+        manager = ApplicationManager()
+        manager.applications["calapp"] = ApplicationKnowledge(
+            name="CalApp", type="utility", executable="calapp",
+            calibration_policy=["btn_ok"], ui_elements=[UIElement(name="btn_ok", type="button")],
+        )
+        gestor = MagicMock()
+        gestor.calibrate_application.return_value = resultado
+        with patch("src.hands.apps.applications_core.get_application_manager", return_value=manager):
+            with patch("src.hands.apps.applications_core.get_calibration_manager", return_value=gestor):
+                try:
+                    return gestor, calibrate_application_ui("calapp", **argumentos), None
+                except RuntimeError as error:
+                    return gestor, None, error
+
+    def test_sin_monitor_indicado_lo_decide_la_politica_y_no_se_impone_el_uno(self):
+        gestor, texto, error = self._calibrar(SimpleNamespace(success=True, elements_count=1, screen_number=3))
+        assert error is None
+        gestor.calibrate_application.assert_called_once_with("CalApp", None)
+        assert texto == "Calibraci\u00f3n de CalApp completada en pantalla 3: 1 elementos"
+
+    def test_el_monitor_pedido_llega_al_gestor(self):
+        gestor, texto, _ = self._calibrar(
+            SimpleNamespace(success=True, elements_count=1, screen_number=2), screen=2)
+        gestor.calibrate_application.assert_called_once_with("CalApp", 2)
+        assert "en pantalla 2" in str(texto)
+
+    def test_el_fallo_del_gestor_llega_con_su_motivo(self):
+        _, texto, error = self._calibrar(
+            SimpleNamespace(success=False, elements_count=0, error="ventana no encontrada"))
+        assert texto is None
+        assert str(error) == "Error calibrando CalApp: ventana no encontrada"
 
 
 class TestCallCalibrateAllApplications:
@@ -1409,6 +1459,11 @@ class TestVerifyTargetMonitor:
 
 class TestMoveApplicationToMonitor:
     """move_application_to_monitor: movimiento seguro con verificacion."""
+
+    @pytest.fixture(autouse=True)
+    def _rama_de_windows(self, monkeypatch):
+        """Estos tests fijan la rama de Windows (CalibrationManager), en cualquier sistema."""
+        monkeypatch.setattr("src.hands.apps.applications_core._window_actions_by_contract", lambda: False)
 
     def _make_monitor(self, monitor_id: int, left: int = 0, top: int = 0,
                       width: int = 1920, height: int = 1080,
@@ -1555,6 +1610,11 @@ class TestMoveApplicationToMonitor:
 class TestMaximizeOrRestoreApplication:
     """maximize_or_restore_application: maximizacion/restauracion con verificacion."""
 
+    @pytest.fixture(autouse=True)
+    def _rama_de_windows(self, monkeypatch):
+        """Estos tests fijan la rama de Windows (CalibrationManager), en cualquier sistema."""
+        monkeypatch.setattr("src.hands.apps.applications_core._window_actions_by_contract", lambda: False)
+
     def _make_snapshot(self, show_cmd: int = 1) -> MagicMock:
         snapshot = MagicMock()
         snapshot.show_cmd = show_cmd
@@ -1597,7 +1657,7 @@ class TestMaximizeOrRestoreApplication:
         mock_sm = self._make_screen_manager()
         with patch("src.hands.apps.applications_core.get_screen_manager", return_value=mock_sm), \
              patch("src.hands.apps.applications_core.get_calibration_manager", return_value=mock_cm), \
-             patch("src.hands.apps.applications_core.USER32.ShowWindow", return_value=True):
+             patch("src.hands.apps.applications_core.USER32", MagicMock(**{"ShowWindow.return_value": True})):
             result = maximize_or_restore_application("Chrome", maximize=False)
         assert result["window_identified"] is True
         assert result["already_in_target_state"] is False
@@ -1710,7 +1770,7 @@ class TestIsApplicationOpen:
 
 
 class TestOpenApplicationReutilizacionYaAbierta:
-    """open_application: reutiliza instancia abierta cuando el contrato lo permite (3.8.5.3)."""
+    """open_application: reutiliza la instancia abierta (3.8.5.3)."""
 
     def _registrar_app_con_capacidad(self, manager, nombre, ejecutable, precondiciones):
         cap = ApplicationCapabilityDef(
@@ -1751,7 +1811,8 @@ class TestOpenApplicationReutilizacionYaAbierta:
             m_open.assert_called_once_with("ReuseApp")
             mock_preflight.return_value.check.assert_called_once()
 
-    def test_app_abierta_con_precondicion_cerrado_levanta_error(self):
+    def test_la_precondicion_cerrada_del_planificador_no_impide_reutilizar(self):
+        """Chrome y Spotify declaran "<app>_closed": pedir que se abran estando abiertos no es un error."""
         manager = ApplicationManager()
         self._registrar_app_con_capacidad(
             manager, "ChromeApp", "chrome.exe", precondiciones=["chrome_closed"]
@@ -1761,10 +1822,14 @@ class TestOpenApplicationReutilizacionYaAbierta:
             "src.hands.apps.applications_core.get_application_manager", return_value=manager
         ), patch.object(manager, "is_application_open", return_value=True), patch(
             "src.hands.apps.applications_core.get_application_preflight"
-        ) as mock_preflight:
+        ) as mock_preflight, patch(
+            "src.hands.apps.platform_launch.ApplicationLaunchAdapter._pids_by_names", return_value=set()
+        ), patch(
+            "src.hands.apps.applications_core.subprocess.Popen"
+        ) as mock_popen:
             mock_preflight.return_value.check.return_value = preflight_result
-            with pytest.raises(RuntimeError, match="ya esta abierta"):
-                open_application("ChromeApp")
+            assert "reutilizo" in open_application("ChromeApp")
+            mock_popen.assert_not_called()
 
     def test_app_cerrada_lanza_normalmente(self):
         manager = ApplicationManager()

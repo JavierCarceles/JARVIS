@@ -3504,7 +3504,7 @@ class TestRegistroMinimoAplicacion:
         assert ent.aliases == ["notepad", "bloc de notas"]
         assert ent.tags == ["gui_aplicacion"]
         p = ent.properties
-        assert p["ruta_absoluta_observada"] == self.RUTA_NOTEPAD
+        assert p["ruta_absoluta_observada"] is None  # el catalogo viaja por git
         assert p["tipo_lanzamiento_nativo"] == "ejecutable"
         assert p["estado_disponible"] == "available"
         assert p["fecha_observacion"] == self.AHORA
@@ -4328,9 +4328,9 @@ class TestResolucionAplicacionPorNombre:
             assert "C:" not in entidad.get("id", "")
             assert "System32" not in entidad.get("id", "")
             assert "Windows" not in entidad.get("id", "")
-            # Ruta real observada en properties
+            # La ruta de este equipo no va al catalogo, que viaja por git
             props = entidad.get("properties", {})
-            assert props.get("ruta_absoluta_observada") == notepad
+            assert props.get("ruta_absoluta_observada") is None
             assert props.get("estado_disponible") == "available"
             assert props.get("fuente_observacion") == "inventario"
         finally:
@@ -4598,9 +4598,9 @@ class TestResolucionAplicacionPorNombreConDesambiguacion:
         """Dos destinos locales validos para el mismo nombre: ambiguo, se
         conservan ambas alternativas y no se elige silenciosamente."""
         notepad = r"C:\Windows\System32\notepad.exe"
-        copia = self._copia_notepad(tmp_path)
         if not os.path.isfile(notepad):
             pytest.skip("notepad.exe no disponible en este equipo")
+        copia = self._copia_notepad(tmp_path)
 
         discovery, storage, _, _ = self._setup_resolver_117(
             tmp_path,
@@ -4814,13 +4814,13 @@ class TestResolucionAplicacionPorNombreConDesambiguacion:
                 e
                 for e in entidades
                 if e.get("type") == "application"
-                and e.get("properties", {}).get("ruta_absoluta_observada") == notepad
+                and e.get("properties", {}).get("estado_disponible") == "available"
             ]
             assert len(entidad) == 1, f"Esperada 1 entidad, encontradas {len(entidad)}: {entidades}"
             entidad = entidad[0]
             assert entidad.get("type") == "application"
             props = entidad.get("properties", {})
-            assert props.get("ruta_absoluta_observada") == notepad
+            assert props.get("ruta_absoluta_observada") is None
             assert props.get("estado_disponible") == "available"
             # entity_id estable sin fragmentos de ruta absoluta.
             assert "C:" not in entidad.get("id", "")

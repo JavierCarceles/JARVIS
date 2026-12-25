@@ -30,12 +30,13 @@ Comportamientos comprobados:
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence
 
 import pytest
 
 from src.core.operation_errors import ErrorCode, OperationStage
-from src.desktop.platform_contract import Capability, CapabilityStatus
+from src.desktop.platform_contract import Capability, CapabilityStatus, WindowInfo
 from src.hands.apps.application_preflight import ApplicationPreflight
 from src.hands.apps.launch_macos import (
     _SAFE_QUERY_TEXT,
@@ -270,6 +271,31 @@ class TestAperturaPorServicioUnico:
         assert outcome.pid not in (None, 111)
         assert outcome.evidence["preexisting_pids"] == [111]
 
+    def test_una_aplicacion_en_marcha_sin_ventana_se_reconoce_por_la_ventana_que_abre(self):
+        """Safari o Notas tras cerrar su ultima ventana: no hay proceso nuevo."""
+        ventanas = [WindowInfo(window_id=1, pid=999, is_visible=True)]
+        escritorio = SimpleNamespace(list_windows=lambda pid=None, visible_only=True: SimpleNamespace(
+            ok=True, value=[v for v in ventanas if pid is None or v.pid == pid]))
+
+        class _YaEnMarcha(SyntheticMacLaunchBoundary):
+            def open_bundle(self, bundle_id: str) -> int:
+                self.opened.append(bundle_id)
+                ventanas.append(WindowInfo(window_id=2, pid=111, is_visible=True))
+                return 0
+
+        adapter = _adaptador(_YaEnMarcha(running={"com.apple.TextEdit": [111]}), desktop=escritorio)
+        adapter._pids_by_names = lambda nombres: {111}
+        adapter._new_pids_by_names = lambda nombres, antes, desde: []
+        destino = adapter.resolve("TextEdit").target
+        lanzado = adapter.launch(destino, timeout=1.0)
+        assert lanzado.evidence["preexisting_window_ids"] == [1]
+
+        verificado = adapter.verify(
+            lanzado.pid, destino, timeout=0.5, preexisting_pids=lanzado.evidence["preexisting_pids"],
+            preexisting_window_ids=lanzado.evidence["preexisting_window_ids"])
+        assert verificado.success, verificado.error
+        assert verificado.window.window_id == 2
+
     def test_cuarentena_bloquea_sin_llamar_a_open(self):
         boundary = SyntheticMacLaunchBoundary(quarantined=[TEXTEDIT])
         outcome = _servicio(_adaptador(boundary)).open("TextEdit")
@@ -309,6 +335,45 @@ class TestAperturaPorServicioUnico:
 # ---------------------------------------------------------------------------
 # Inventario local y capacidades
 # ---------------------------------------------------------------------------
+
+
+class TestFronteraConElSistema:
+    """Lectura de lo que devuelven ``xattr`` y ``mdfind`` (sustituidos)."""
+
+    @pytest.mark.parametrize("salida, codigo, en_cuarentena", [
+        ("0083;5f3c0000;Safari;UUID\n", 0, True),   # recien descargada
+        ("01c3;5f3c0000;Safari;UUID\n", 0, False),  # el usuario ya la aprobo
+        ("sin formato", 0, True),
+        ("", 1, False),
+    ])
+    def test_una_aplicacion_ya_aprobada_no_esta_en_cuarentena(self, monkeypatch, salida, codigo, en_cuarentena):
+        frontera = MacLaunchBoundary()
+        monkeypatch.setattr(frontera, "_run", lambda argv: SimpleNamespace(returncode=codigo, stdout=salida))
+        assert frontera.is_quarantined("/Applications/Algo.app") is en_cuarentena
+
+    @pytest.mark.parametrize("nombre, se_consulta", [
+        ("M\u00fasica", True), ("Tel\u00e9fono", True), ("Notas' || '1", False), ("a*b", False)])
+    def test_spotlight_admite_acentos_y_no_admite_texto_que_cambie_la_consulta(self, monkeypatch, nombre, se_consulta):
+        consultas = []
+        frontera = MacLaunchBoundary()
+        monkeypatch.setattr(
+            frontera, "_run",
+            lambda argv: consultas.append(argv) or SimpleNamespace(returncode=0, stdout="/Applications/X.app\n"))
+        assert bool(frontera.spotlight_by_name(nombre)) is se_consulta
+        assert bool(consultas) is se_consulta
+
+
+class TestCatalogoEnMacos:
+    def test_un_programa_con_url_no_se_da_por_bueno_por_la_url(self):
+        """Chrome (ejecutable y URL) se daba por bueno y se lanzaba el comando "chrome", que no existe."""
+        preflight = ApplicationPreflight()
+        chrome = {"name": "Chrome", "executable": "chrome", "url": "https://chrome.google.com"}
+        decision = preflight._check_macos_application(chrome, False, None, None)
+        assert decision["allowed"] is False
+        assert decision["blocked_by"] == "executable_not_resolved"
+
+        pagina = {"name": "YouTube", "executable": None, "url": "https://www.youtube.com"}
+        assert preflight._check_macos_application(pagina, False, None, None)["allowed"] is True
 
 
 class TestInventarioYCapacidades:

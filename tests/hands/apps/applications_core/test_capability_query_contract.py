@@ -240,9 +240,10 @@ class TestCanonicalCapabilityQueryContract:
         """is_capable(enum) devuelve False cuando la capability no esta declarada."""
         assert self.chrome.is_capable(ApplicationCapability.CLOSE) is False
 
-    def test_is_capable_false_with_string(self):
-        """is_capable NO acepta strings: compara enums directamente."""
-        assert self.chrome.is_capable("open") is False
+    def test_is_capable_with_string(self):
+        """is_capable admite el nombre de la capacidad, como el resto de consultas."""
+        assert self.chrome.is_capable("open") is True
+        assert self.chrome.is_capable("close") is False
 
     def test_is_capable_false_empty_capabilities(self):
         """App sin capabilities -> is_capable siempre False."""

@@ -1,11 +1,12 @@
 # -*- coding: ascii -*-
 """
-Verificacion real en Windows del contrato de lanzamiento con una lista blanca
-de aplicaciones inocuas, una por vez:
+Verificacion real del contrato de lanzamiento con una lista blanca de
+aplicaciones inocuas, una por vez:
 
-- Bloc de notas (destino ejecutable/comando).
-- Calculadora (aplicacion empaquetada por AUMID; "calculadora" o "calculator"
-  segun el idioma del menu Inicio).
+- Windows: Bloc de notas (destino ejecutable/comando) y Calculadora (aplicacion
+  empaquetada por AUMID; "calculadora" o "calculator" segun el idioma del menu
+  Inicio).
+- macOS: Calculadora y TextEdit (por su bundle).
 
 Para cada aplicacion, por el servicio unico de produccion
 (``ApplicationLaunchService``: resolucion local -> ApplicationPreflight ->
@@ -23,7 +24,8 @@ No escribe texto ni pulsa controles.
 Precondicion: la aplicacion bajo prueba no debe tener ventanas abiertas por el
 usuario; si las tiene, la prueba falla pidiendo cerrarlas (no SKIP).
 
-Requiere Windows y JARVIS_TEST_GUI_REAL=1. Ejecutar de uno en uno:
+Requiere JARVIS_TEST_GUI_REAL=1 (en macOS, ademas, el permiso de Accesibilidad para
+la aplicacion que ejecuta Python). Ejecutar de uno en uno:
     $env:JARVIS_TEST_GUI_REAL = "1"
     python -m pytest tests/hands/apps/test_platform_launch_entorno_real.py -v -s
 """
@@ -36,9 +38,9 @@ import unittest
 from typing import Any, List, Sequence, Set, Tuple
 
 from src.core.operation_errors import IdempotencyRegistry
-from src.desktop.native_imports import is_windows
+from src.desktop.native_imports import is_macos, is_windows
 from src.desktop.platform_contract import get_desktop_platform
-from src.hands.apps.platform_launch import TARGET_AUMID, ApplicationLaunchService
+from src.hands.apps.platform_launch import TARGET_AUMID, TARGET_BUNDLE, ApplicationLaunchService
 
 ESPERA_CIERRE_SEGUNDOS = 15.0
 CODIGOS_NO_ENCONTRADA = ("not_found", "not_installed")
@@ -101,11 +103,11 @@ def _codigo(outcome: Any) -> str:
     return str(getattr(codigo, "value", codigo) or "").lower()
 
 
-class TestLanzamientoListaBlancaEntornoReal(unittest.TestCase):
+class _CicloDeLanzamiento(unittest.TestCase):
+    """Abrir, no repetir la apertura y cerrar solo lo propio: igual en los dos sistemas."""
+
     @classmethod
     def setUpClass(cls):
-        if not is_windows():
-            raise unittest.SkipTest("Solo Windows (excepcion (a): APIs nativas de Windows)")
         if os.environ.get("JARVIS_TEST_GUI_REAL") != "1":
             raise unittest.SkipTest("Establecer JARVIS_TEST_GUI_REAL=1 para ejecutar este test GUI real")
         if _gui_lock_activo():
@@ -171,6 +173,14 @@ class TestLanzamientoListaBlancaEntornoReal(unittest.TestCase):
         self.assertEqual(_estado_ventanas_vscode(self.adapter), vscode_antes, "Visual Studio Code no debe cambiar")
         return outcome
 
+
+class TestLanzamientoListaBlancaEntornoReal(_CicloDeLanzamiento):
+    @classmethod
+    def setUpClass(cls):
+        if not is_windows():
+            raise unittest.SkipTest("Solo Windows (excepcion (a): APIs nativas de Windows)")
+        super().setUpClass()
+
     def test_01_bloc_de_notas_entorno_real(self):
         outcome = self._ciclo(("notepad",), "notepad.exe")
         # Windows 10: notepad.exe clasico. Windows 11: Bloc de notas es un
@@ -199,6 +209,22 @@ class TestLanzamientoListaBlancaEntornoReal(unittest.TestCase):
                     outcome.target.target.casefold().startswith("microsoft.windowscalculator_8wekyb3d8bbwe!"),
                     outcome.to_dict(),
                 )
+
+
+class TestLanzamientoMacEntornoReal(_CicloDeLanzamiento):
+    @classmethod
+    def setUpClass(cls):
+        if not is_macos():
+            raise unittest.SkipTest("Solo macOS")
+        super().setUpClass()
+
+    def test_calculadora_y_textedit_entorno_real(self):
+        for nombres, bundle in (
+            (("Calculadora", "Calculator"), "com.apple.calculator"), (("TextEdit",), "com.apple.TextEdit"),
+        ):
+            with self.subTest(aplicacion=nombres[0]):
+                outcome = self._ciclo(nombres, bundle)
+                self.assertEqual(outcome.target.target_type, TARGET_BUNDLE, outcome.to_dict())
 
 
 if __name__ == "__main__":

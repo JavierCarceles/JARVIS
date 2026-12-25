@@ -3,8 +3,9 @@
 Control basico del raton para JARVIS.
 
 Las funciones publicas (``move_to_position``, ``click_element``,
-``scroll_at_position``) y las acciones registradas (``move_mouse``,
-``click_mouse``, ``scroll_mouse``) usan el contrato de plataforma de escritorio
+``scroll_at_position``, ``drag_between``) y las acciones registradas
+(``move_mouse``, ``click_mouse``, ``scroll_mouse``, ``drag_mouse``) usan el
+contrato de plataforma de escritorio
 (``src.desktop.platform_contract.get_desktop_platform``):
 
 * Las coordenadas son las del escritorio nativo del SO (Windows:
@@ -13,7 +14,10 @@ Las funciones publicas (``move_to_position``, ``click_element``,
 * ``click_element`` mueve el puntero al destino (absoluto), lee su posicion
   real, comprueba la ventana y el control bajo el puntero y aborta (sin hacer
   clic) si la diferencia supera la tolerancia medida. El DPI/CPI del raton y
-  la aceleracion no son factores de escala de pantalla.
+  la aceleracion no son factores de escala de pantalla. ``count`` da el clic
+  doble o triple.
+* ``drag_between`` hace la misma comprobacion en el origen antes de pulsar el
+  boton y lo suelta siempre en el destino.
 * Si el SO no tiene adaptador o la operacion no esta soportada, se usa
   pyautogui como respaldo. Un fallo real del adaptador (sesion bloqueada,
   permiso ausente, UIPI) NO se oculta con el respaldo: se devuelve ``False``.
@@ -112,7 +116,10 @@ def move_to_position(x: float, y: float, duration: float = 0.1) -> bool:
                 return False
             result = adapter.move_pointer(float(x), float(y))
             if result.ok:
-                error_px = result.details.get("error_px", 0)
+                # Windows lo da medido; en macOS se compara la posicion que ha quedado.
+                error_px = result.details.get("error_px")
+                if error_px is None and result.value is not None:
+                    error_px = max(abs(result.value.x - x), abs(result.value.y - y))
                 if error_px and error_px > 1:
                     logger.warning(
                         "El puntero quedo a %s px de la posicion pedida (%s, %s)", error_px, x, y
@@ -133,6 +140,46 @@ def move_to_position(x: float, y: float, duration: float = 0.1) -> bool:
         return False
 
 
+def _verify_pointer(
+    adapter: Any,
+    target: SpacePoint,
+    window_id: Optional[int] = None,
+    pid: Optional[int] = None,
+    expected_box: Optional[SpaceBox] = None,
+    pixels_per_unit: float = 1.0,
+    tolerance_px: Optional[float] = None,
+    tolerance_ratio: Optional[float] = None,
+) -> bool:
+    """Lleva el puntero a ``target`` y comprueba que esta donde se pidio.
+
+    Posicionamiento absoluto, lectura de la posicion real, tolerancia, ventana
+    y control bajo el puntero. False si algo no coincide: quien llama no pulsa.
+    """
+    verifier = PointerVerifier(
+        adapter=adapter,
+        tolerance_px=tolerance_px,
+        tolerance_ratio=0.15 if tolerance_ratio is None else float(tolerance_ratio),
+        default_tolerance_units=1.5,
+        require_foreground=window_id is not None,
+    )
+    verification = verifier.move_and_verify(
+        target,
+        expected_window_id=window_id,
+        expected_pid=pid,
+        expected_box=expected_box,
+        pixels_per_unit=float(pixels_per_unit or 1.0),
+    )
+    if not verification.ok:
+        logger.warning(
+            "Raton abortado por verificacion de puntero: %s (error_px=%s, ventana_ok=%s, elemento_ok=%s)",
+            verification.reason,
+            verification.error_px,
+            verification.window_ok,
+            verification.element_ok,
+        )
+    return bool(verification.ok)
+
+
 def click_element(
     button: str = "left",
     wait_after: float = 0.1,
@@ -144,6 +191,7 @@ def click_element(
     pixels_per_unit: float = 1.0,
     tolerance_px: Optional[float] = None,
     tolerance_ratio: Optional[float] = None,
+    count: int = 1,
 ) -> bool:
     """
     Realiza un clic con el raton tras verificar el puntero.
@@ -164,6 +212,7 @@ def click_element(
         pixels_per_unit: Pixeles de escritorio por unidad (error a pixeles)
         tolerance_px: Tolerancia absoluta de posicion en pixeles
         tolerance_ratio: Tolerancia relativa al lado menor de la caja esperada
+        count: Clics seguidos: 1, 2 (doble clic) o 3
 
     Returns:
         True si se verifico el puntero y se hizo clic, False si se aborto
@@ -174,6 +223,9 @@ def click_element(
         if button not in ["left", "right", "middle"]:
             logger.error("Boton no valido: '%s'. Valores permitidos: left, right, middle.", button)
             return False
+        if isinstance(count, bool) or count not in (1, 2, 3):
+            logger.error("Numero de clics no valido: %s. Valores permitidos: 1, 2 o 3.", count)
+            return False
 
         adapter = _desktop_platform()
 
@@ -181,7 +233,7 @@ def click_element(
         if adapter is None:
             import pyautogui
 
-            pyautogui.click(button=button)
+            pyautogui.click(button=button, clicks=count)
             time.sleep(wait_after)
             return True
 
@@ -206,43 +258,20 @@ def click_element(
             pos = position.value
             target = SpacePoint(float(pos.x), float(pos.y), desktop_space)
 
-        # Verificacion de puntero antes del clic: mueve el puntero
-        # (posicionamiento absoluto), lee su posicion real, comprueba la
-        # tolerancia, la ventana y el control bajo el puntero; aborta si se
-        # excede la tolerancia medida. Nunca hace clic si la verificacion
-        # falla.
-        verifier = PointerVerifier(
-            adapter=adapter,
-            tolerance_px=tolerance_px,
-            tolerance_ratio=0.15 if tolerance_ratio is None else float(tolerance_ratio),
-            default_tolerance_units=1.5,
-            require_foreground=window_id is not None,
-        )
-        verification = verifier.move_and_verify(
-            target,
-            expected_window_id=window_id,
-            expected_pid=pid,
-            expected_box=expected_box,
-            pixels_per_unit=float(pixels_per_unit or 1.0),
-        )
-        if not verification.ok:
-            logger.warning(
-                "Clic abortado por verificacion de puntero: %s (error_px=%s, ventana_ok=%s, elemento_ok=%s)",
-                verification.reason,
-                verification.error_px,
-                verification.window_ok,
-                verification.element_ok,
-            )
+        # Nunca se hace clic si la verificacion del puntero falla.
+        if not _verify_pointer(
+            adapter, target, window_id, pid, expected_box, pixels_per_unit, tolerance_px, tolerance_ratio
+        ):
             return False
 
-        click_result = adapter.click(button=button, count=1)
+        click_result = adapter.click(button=button, count=count)
         if not click_result.ok:
             if not _can_fallback(click_result):
                 logger.error("No se pudo hacer clic: %s", click_result.error)
                 return False
             import pyautogui
 
-            pyautogui.click(button=button)
+            pyautogui.click(button=button, clicks=count)
 
         time.sleep(wait_after)
         return True
@@ -300,21 +329,85 @@ def scroll_at_position(x: float, y: float, clicks: int, wait_after: float = 0.1)
         return False
 
 
-# Registrar capacidades basicas
-def register_mouse_capabilities():
-    """Registra las capacidades del raton en el sistema."""
+def drag_between(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    button: str = "left",
+    wait_after: float = 0.1,
+    window_id: Optional[int] = None,
+    pid: Optional[int] = None,
+) -> bool:
+    """
+    Arrastra con el raton de (x1, y1) a (x2, y2).
+
+    Antes de pulsar el boton lleva el puntero al origen y lo comprueba como
+    ``click_element`` (posicion real y, si se dan, ventana y proceso bajo el
+    puntero): si no coincide no se pulsa nada. El boton se suelta siempre en
+    el destino.
+
+    Returns:
+        True si el sistema acepto el arrastre, False si se aborto o fallo
+    """
     try:
-        from src.hands.actions.action_registry import get_action_registry, register_action
-        
-        registry = get_action_registry()
-        
-        # Registrar capacidades basicas
-        register_action("move_mouse", "Mover rat\u00f3n a posici\u00f3n", "INTERACTION")(move_to_position)
-        register_action("click_mouse", "Hacer clic con el rat\u00f3n", "INTERACTION")(click_element)
-        register_action("scroll_mouse", "Hacer scroll con el rat\u00f3n", "INTERACTION")(scroll_at_position)
-        
+        coordinates = (x1, y1, x2, y2)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in coordinates):
+            logger.error("Coordenadas invalidas para arrastrar: %s", coordinates)
+            return False
+        button = str(button).lower()
+        if button not in ("left", "right", "middle"):
+            logger.error("Boton no valido: '%s'. Valores permitidos: left, right, middle.", button)
+            return False
+
+        adapter = _desktop_platform()
+        if adapter is not None:
+            if _failsafe_triggered(adapter):
+                logger.warning("Failsafe del raton activado: arrastre cancelado")
+                return False
+            space = CoordinateSpace.from_value(getattr(adapter, "desktop_space", DESKTOP_PIXELS))
+            if not _verify_pointer(adapter, SpacePoint(float(x1), float(y1), space), window_id, pid):
+                return False
+            result = adapter.drag_pointer(float(x2), float(y2), button)
+            if result.ok:
+                time.sleep(wait_after)
+                return True
+            if not _can_fallback(result):
+                logger.error("No se pudo arrastrar: %s", result.error)
+                return False
+
+        # Respaldo: SO sin adaptador o operacion no soportada.
+        import pyautogui
+
+        pyautogui.moveTo(int(x1), int(y1))
+        pyautogui.dragTo(int(x2), int(y2), duration=0.2, button=button)
+        time.sleep(wait_after)
+        return True
+
+    except Exception as e:
+        logger.error("Error al arrastrar con el raton: %s", e)
+        return False
+
+
+def register_mouse_capabilities():
+    """Registra las acciones del raton con su categoria, su capacidad y sus efectos."""
+    try:
+        from src.hands.actions.action_registry import ActionType, register_action
+
+        def register(name: str, description: str, capability: str, effect: str, function: Any, cost: float) -> None:
+            register_action(
+                name=name, description=description, action_type=ActionType.INTERACTION,
+                category="mouse", tags=["mouse"], capability=capability, effects=[effect], cost=cost,
+            )(function)
+
+        register("move_mouse", "Mover rat\u00f3n a posici\u00f3n", "mouse.move", "pointer_moved", move_to_position, 0.5)
+        register("click_mouse", "Hacer clic con el rat\u00f3n", "mouse.click", "element_clicked", click_element, 1.0)
+        register("scroll_mouse", "Hacer scroll con el rat\u00f3n", "mouse.scroll", "content_scrolled", scroll_at_position, 0.5)
+        register(
+            "drag_mouse", "Arrastrar con el rat\u00f3n de un punto a otro", "mouse.drag", "element_dragged",
+            drag_between, 1.5,
+        )
         logger.info("Capacidades del raton registradas exitosamente")
-        
     except Exception as e:
         logger.error(f"Error al registrar capacidades del raton: {e}")
 

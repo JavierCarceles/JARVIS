@@ -11,6 +11,7 @@ notepad.exe (disponible en el SO) y nombres bloqueados por ApplicationPreflight.
 No lanza aplicaciones en lote ni ejecuta operaciones destructivas.
 """
 
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -52,6 +53,7 @@ def _preflight_base_dict(app):
 class TestDisponibilidadRealEntornoWindows:
     """available se obtiene del SO real (ejecutable en PATH o ruta valida)."""
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="notepad.exe solo existe en Windows")
     def test_notepad_disponible_en_so_real(self):
         """notepad.exe esta disponible en Windows (PATH)."""
         app = _make_app("Notepad", executable="notepad.exe")
@@ -74,10 +76,10 @@ class TestAutorizacionPreflightEntornoReal:
 
     def test_nombre_bloqueado_no_esta_autorizado_incluso_si_disponible(self):
         """Un nombre bloqueado (task scheduler) no se autoriza aunque el
-        ejecutable (notepad.exe) exista y la app sea available=True."""
+        ejecutable (el de Python) exista y la app sea available=True."""
         preflight = get_application_preflight()
-        app = _make_app("Task Scheduler", executable="notepad.exe")
-        # Disponible: notepad.exe existe en el SO
+        app = _make_app("Task Scheduler", executable=sys.executable)
+        # Disponible: el ejecutable existe en el SO
         assert app.is_available() is True
         # Pero NO autorizado: el nombre esta bloqueado
         resultado = preflight.check(_preflight_base_dict(app))
@@ -88,7 +90,7 @@ class TestAutorizacionPreflightEntornoReal:
     def test_disponible_no_implica_autorizado(self):
         """Contrato central: available=True no implica allowed=True."""
         preflight = get_application_preflight()
-        app = _make_app("Registry Editor", executable="notepad.exe")
+        app = _make_app("Registry Editor", executable=sys.executable)
         assert app.is_available() is True
         resultado = preflight.check(_preflight_base_dict(app))
         assert resultado["allowed"] is False
@@ -102,7 +104,7 @@ class TestOpenApplicationRespetaDisponibilidadYAutorizacion:
         """open_application lanza RuntimeError si la app no pasa preflight,
         aunque su ejecutable exista (disponible) pero el nombre este bloqueado."""
         manager = get_application_manager()
-        app = _make_app("Task Scheduler", executable="notepad.exe")
+        app = _make_app("Task Scheduler", executable=sys.executable)
         manager.applications["task scheduler"] = app
         with patch(
             "src.hands.apps.applications_core.get_application_manager",

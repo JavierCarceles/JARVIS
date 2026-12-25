@@ -424,8 +424,17 @@ class TestInternalFunctionsConsumeRealModel:
     def test_check_available_chrome_executable_not_in_path(self):
         """_check_application_available('chrome') False cuando el ejecutable no esta en PATH."""
         app = _real_manager().get_application("chrome")
-        with patch("src.hands.apps.applications_core.shutil.which", return_value=None):
+        with patch("src.hands.apps.applications_core.shutil.which", return_value=None), \
+                patch("src.hands.apps.applications_core._installed_outside_path", return_value=False):
             assert _check_application_available(app) is False
+
+    def test_check_available_chrome_instalado_fuera_de_path(self):
+        """Lo normal en Windows y en macOS: Chrome instalado y sin su carpeta en PATH."""
+        app = _real_manager().get_application("chrome")
+        with patch("src.hands.apps.applications_core.shutil.which", return_value=None), \
+                patch("src.hands.apps.applications_core._installed_outside_path", return_value=True) as fuera:
+            assert _check_application_available(app) is True
+        fuera.assert_called_once_with("chrome")
 
     def test_check_available_url_only_fallback(self):
         """_check_application_available con app sin ejecutable pero con URL -> True
@@ -449,7 +458,8 @@ class TestInternalFunctionsConsumeRealModel:
 
     def test_open_application_chrome_uses_model(self):
         """open_application('chrome') resuelve desde el modelo real y lanza el ejecutable."""
-        with patch("src.hands.apps.applications_core._spawn_application_process") as mock_spawn, \
+        with _preflight_permitido(), \
+             patch("src.hands.apps.applications_core._spawn_application_process") as mock_spawn, \
              patch(
                  "src.hands.apps.applications_core._check_application_available",
                  return_value=True,
@@ -463,21 +473,14 @@ class TestInternalFunctionsConsumeRealModel:
             _assert_lanzo_ejecutable_del_modelo(mock_spawn, "chrome")
 
     def test_open_application_alias_resolves_to_real_app(self):
-        """open_application('gh') resuelve el alias a GitHub y lanza su ejecutable."""
+        """open_application('gh') resuelve el alias a GitHub, que es una pagina, y abre su direccion."""
         app = _real_manager().get_application("gh")
-        executable = app.executable
         with patch("src.hands.apps.applications_core._spawn_application_process") as mock_spawn, \
-             patch(
-                 "src.hands.apps.applications_core._check_application_available",
-                 return_value=True,
-             ), patch(
-                 "src.hands.apps.applications_core._is_process_running",
-                 return_value=False,
-             ):
-            mock_spawn.return_value = MagicMock()
+             patch("src.hands.apps.applications_core._open_application_url", return_value=True) as mock_url:
             result = open_application("gh")
-            assert "GitHub" in result
-            _assert_lanzo_ejecutable_del_modelo(mock_spawn, executable)
+        assert "GitHub" in result
+        mock_url.assert_called_once_with(app.url)
+        mock_spawn.assert_not_called()
 
     def test_open_application_not_found_raises(self):
         """open_application con app inexistente levanta ValueError."""

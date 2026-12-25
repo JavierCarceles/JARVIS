@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from src.eyes.capture.screen_capture import ScreenCapture
 from src.eyes.capture.screen import ApplicationInfo, ApplicationState
 from src.memory.storage import MemoryType, WorldState, get_memory_manager
+from src.core.deadline import call_with_deadline
 from src.core.log import get_logger
 from src.core.ui_element_model import UIElementData, normalize_element_type
 
@@ -39,6 +40,9 @@ logger = get_logger(__name__)
 # ``message.thinking`` y deja ``message.content`` vacio, por lo que no sirve
 # para respuestas JSON estructuradas.
 DEFAULT_VISION_MODEL = "qwen3-vl:8b-instruct"
+# Limite de una llamada al modelo sin presupuesto propio: sin GPU una pantalla
+# entera tarda minutos, pero un servidor colgado no volveria nunca.
+DEFAULT_CHAT_SECONDS = 600.0
 
 # Qwen3-VL codifica la imagen en parches de 16 px con fusion espacial 2x2:
 # cada token visual cubre un bloque de 32x32 pixeles de la imagen enviada.
@@ -411,12 +415,15 @@ Devuelve \u00daNICAMENTE JSON v\u00e1lido:
                     }
             except Exception as exc:
                 logger.debug("Vision.analyze_screen_for_world_state: %s", exc)
+            finally:
+                self._discard_capture(image_path)
 
         calibrated_elements: Dict[str, Any] = {}
         try:
             state_data = self.memory_manager.storage.load(MemoryType.STATE)
             if isinstance(state_data, dict):
-                calibrated_elements = dict(state_data.get("calibrated_elements", {}) or {})
+                # Se guarda dentro de system_info (ver mas abajo), no en el primer nivel.
+                calibrated_elements = dict((state_data.get("system_info") or {}).get("calibrated_elements") or {})
         except Exception as exc:
             logger.debug("Vision.analyze_screen_for_world_state: %s", exc)
 
@@ -451,12 +458,40 @@ Devuelve \u00daNICAMENTE JSON v\u00e1lido:
             active_goals=[],
         )
 
-        try:
-            self.memory_manager.save_world_state(world_state.to_dict())
-        except Exception as exc:
-            logger.debug("Vision.analyze_screen_for_world_state: %s", exc)
-
+        self._save_world_state(world_state)
         return world_state
+
+    def _save_world_state(self, world_state: WorldState) -> None:
+        """Guarda lo visto sin borrar lo demas del estado del mundo.
+
+        El almacen sustituye el estado entero: se parte del guardado para no
+        perder el ultimo paso ejecutado, los fallos ni la ultima intencion.
+        """
+        try:
+            previous = self.memory_manager.get_world_state()
+            merged = WorldState(
+                timestamp=world_state.timestamp,
+                applications={**previous.applications, **world_state.applications},
+                ui_elements=world_state.ui_elements,
+                system_info={**previous.system_info, **world_state.system_info},
+                constraints=list(previous.constraints),
+                last_actions=list(previous.last_actions),
+                active_goals=list(previous.active_goals),
+            )
+            self.memory_manager.save_world_state(merged.to_dict())
+        except Exception as exc:
+            logger.warning("No se pudo guardar el estado de la pantalla: %s", exc)
+
+    @staticmethod
+    def _discard_capture(image_path: Optional[str]) -> None:
+        """Borra una captura temporal propia; una imagen que dio quien llama no se toca."""
+        name = os.path.basename(str(image_path or ""))
+        if not name.startswith(("temp_monitor_", "temp_window_")):
+            return
+        try:
+            os.remove(str(image_path))
+        except OSError as exc:
+            logger.debug("No se pudo borrar la captura temporal %s: %s", name, exc)
 
     # ====================================================================
     # DETECCION UI
@@ -855,8 +890,8 @@ REGLAS:
     ) -> Dict[str, Any]:
         """Verifica visualmente si un elemento esta presente."""
 
+        image_path = None
         try:
-            image_path = None
             if application:
                 image_path = self.screen_capture.capture_active_window()
             if not image_path:
@@ -901,6 +936,8 @@ REGLAS:
         except Exception as exc:
             logger.debug("Vision.verify_element_visibility: %s", exc)
             return {"success": False, "element": element_name, "verified": False, "error": str(exc)}
+        finally:
+            self._discard_capture(image_path)
 
     def verify_action_result(
         self,
@@ -910,6 +947,7 @@ REGLAS:
     ) -> Dict[str, Any]:
         """Verifica visualmente el resultado esperado de una accion."""
 
+        image_path = None
         try:
             image_path = self.screen_capture.capture_active_window() if application else None
             if not image_path:
@@ -951,6 +989,8 @@ REGLAS:
         except Exception as exc:
             logger.debug("Vision.verify_action_result: %s", exc)
             return {"success": False, "verified": False, "error": str(exc)}
+        finally:
+            self._discard_capture(image_path)
 
     def _build_verification_prompt(
         self,
@@ -1035,6 +1075,7 @@ Responde \u00daNICAMENTE JSON:
 
         best: Optional[Tuple[float, ApplicationInfo]] = None
         for monitor_number in self._get_available_monitor_numbers():
+            image_path = None
             try:
                 image_path = self.screen_capture.capture_monitor(monitor_number)
                 if not image_path:
@@ -1067,6 +1108,8 @@ Responde \u00daNICAMENTE JSON:
                     best = (confidence, info)
             except Exception as exc:
                 logger.debug("Vision.detect_application_state: %s", exc)
+            finally:
+                self._discard_capture(image_path)
 
         return best[1] if best else ApplicationInfo(name=target, state=ApplicationState.CLOSED)
 
@@ -1087,8 +1130,9 @@ Responde \u00daNICAMENTE JSON:
         """Envia la imagen y el prompt a Ollama y devuelve ``message.content``.
 
         ``timeout`` (segundos) es el presupuesto total de la llamada. Sin el,
-        la llamada espera a que Ollama termine (comportamiento anterior). Con
-        el, la respuesta se lee en streaming y, si se agota, se corta la
+        la llamada espera a que Ollama termine como mucho
+        ``DEFAULT_CHAT_SECONDS`` y despues lanza ``TimeoutError``. Con el, la
+        respuesta se lee en streaming y, si se agota, se corta la
         conexion (Ollama deja de generar) y se devuelve lo recibido con
         ``done_reason="timeout"``: el llamador recupera los elementos
         completos. Sin GPU (pocos tokens por segundo) se obtiene parte de la
@@ -1132,14 +1176,17 @@ Responde \u00daNICAMENTE JSON:
             )
             info["timeout_s"] = float(timeout)
         else:
-            response = ollama.chat(
-                model=self.model,
-                messages=messages,
-                stream=False,
-                think=False,
-                format=response_format,
-                options=options,
-                keep_alive="5m",
+            response = call_with_deadline(
+                lambda: ollama.chat(
+                    model=self.model,
+                    messages=messages,
+                    stream=False,
+                    think=False,
+                    format=response_format,
+                    options=options,
+                    keep_alive="5m",
+                ),
+                DEFAULT_CHAT_SECONDS, "jarvis-vision",
             )
             content, thinking, done_reason = self._read_chat_response(response)
         info["done_reason"] = done_reason

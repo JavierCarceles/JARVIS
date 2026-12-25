@@ -368,6 +368,32 @@ class TestCoordenadasEnVivo(unittest.TestCase):
         abiertos = [e["contacto"] for e in escritorio.events[inicio:] if e["tipo"] == "contacto_seleccionado"]
         self.assertEqual(abiertos, ["Lucia"])
 
+    def test_si_otro_ocupa_su_sitio_no_se_pulsa(self):
+        """Lucia ya no esta y en su sitio hay otra conversacion: pulsar la caja guardada la abriria."""
+        escritorio, explorador, datos = self._mapa()
+        raiz = datos["root_state_id"]
+        clave = next(e["key"] for e in datos["states"][raiz]["elements"] if e["name"] == "Lucia")
+        escritorio.contactos[escritorio.contactos.index("Lucia")] = "Pedro"
+        inicio = len(escritorio.events)
+
+        paso = UINavigator(explorador, datos, escritorio.window_id, escritorio.pid).click_stored(raiz, clave)
+
+        self.assertFalse(paso.pointer_ok)
+        self.assertIn("no esta en la interfaz actual", paso.reason)
+        self.assertEqual(escritorio.events[inicio:], [])
+
+    def test_la_comprobacion_de_caminos_se_puede_cortar(self):
+        """Cada camino reinicia la aplicacion: al acabarse el tiempo, los demas quedan pendientes."""
+        escritorio, explorador, datos = self._mapa()
+        quedan = iter([True, False])
+
+        informe = verify_all_paths(
+            UINavigator(explorador, datos, escritorio.window_id, escritorio.pid),
+            keep_going=lambda: next(quedan, False))
+
+        self.assertEqual((informe["ok"], informe["failed"]), (1, 0))
+        self.assertEqual(informe["pending"], len(datos["states"]) - 2)
+
     def test_raiz_distinta_tras_reiniciar_no_se_navega(self):
         escritorio, explorador, datos = self._mapa()
         escritorio.contactos.remove("Lucia")

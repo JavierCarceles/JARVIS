@@ -37,6 +37,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from src.core.atomic_write import write_text_atomic
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
@@ -156,20 +157,40 @@ class InventoryEntry:
 # Identificador local de equipo (3.8.5.1.4.1.2, .1.3)
 # ---------------------------------------------------------------------------
 
+# Identificador de este equipo, guardado la primera vez. No se sube a git.
+MACHINE_ID_FILE = Path(__file__).resolve().parents[3] / "data" / "machine_id"
+
+
+def _saved_machine_id() -> Optional[str]:
+    try:
+        return str(uuid.UUID(MACHINE_ID_FILE.read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return None
+
+
 def generate_machine_id() -> str:
     """
-    Genera un identificador local de equipo para JARVIS.
+    Identificador local de este equipo para JARVIS.
 
     No usa direccion MAC, numero de serie ni nombre de usuario (3.8.5.1.4.1.2).
-    El identificador es estable por equipo e instalacion: se deriva de
-    combinacion de nodo, plataforma y un UUID persistente local.
+    La primera vez se deriva del nombre del equipo y del sistema y se guarda en
+    ``data/machine_id``; desde entonces es ese aunque el nombre cambie (en macOS
+    cambia con la red), y el inventario y las calibraciones siguen siendo suyos.
     """
+    saved = _saved_machine_id()
+    if saved:
+        return saved
     node = platform.node() or "unknown"
     system = platform.system() or "unknown"
     # UUID v5 basado en nombres estables del equipo (no MAC ni serial)
     namespace = uuid.NAMESPACE_DNS
     stable_name = f"jarvis-local-{node}-{system}"
-    return str(uuid.uuid5(namespace, stable_name))
+    machine_id = str(uuid.uuid5(namespace, stable_name))
+    try:
+        write_text_atomic(MACHINE_ID_FILE, machine_id + "\n")
+    except OSError as exc:
+        logger.warning("No se pudo guardar el identificador del equipo: %s", exc)
+    return machine_id
 
 
 def is_same_machine(machine_id_a: str, machine_id_b: str) -> bool:
@@ -191,6 +212,8 @@ DEFAULT_EXCLUDED_MOUNT_PATTERNS: list[str] = [
     "/var/tmp",
     "/private/var/vm",
     "/private/var/folders",
+    # Volumenes internos de macOS: lo suyo ya se ve desde "/" (/Users, /Applications...).
+    "/System/Volumes",
     "C:\\Windows\\WinSxS",
     "C:\\$Recycle.Bin",
     "C:\\System Volume Information",
@@ -203,6 +226,8 @@ DEFAULT_EXCLUDED_PATH_PATTERNS: list[str] = [
     "/sys/",
     "/dev/",
     "/run/",
+    # Volumenes internos de macOS, que repiten lo que ya se ve desde "/"
+    "/System/Volumes/",
     # Puntos de montaje recursivos y volumes de red no montados localmente
     "/mnt/network",
     "/media/network",
@@ -216,6 +241,20 @@ DEFAULT_EXCLUDED_PATH_PATTERNS: list[str] = [
 ]
 
 
+def _coincide_exclusion(path: str, pattern: str) -> bool:
+    """True si ``path`` cae en la exclusion ``pattern``.
+
+    Un patron que empieza por "/" es una carpeta desde la raiz: buscado en
+    cualquier punto de la ruta, "/dev/" dejaba fuera del inventario la carpeta
+    ``~/dev`` del usuario. Los demas (nombres de Windows) valen en cualquier sitio.
+    """
+    path, pattern = path.lower(), pattern.lower()
+    if not pattern.startswith("/"):
+        return pattern in path
+    folder = pattern.rstrip("/")
+    return path == folder or path.startswith(folder + "/")
+
+
 def is_excluded_path(path: str, exclusions: Optional[list[str]] = None) -> bool:
     """
     Determina si una ruta debe excluirse del inventario.
@@ -224,11 +263,7 @@ def is_excluded_path(path: str, exclusions: Optional[list[str]] = None) -> bool:
     """
     if exclusions is None:
         exclusions = DEFAULT_EXCLUDED_PATH_PATTERNS
-    path_lower = path.lower()
-    for pattern in exclusions:
-        if pattern.lower() in path_lower:
-            return True
-    return False
+    return any(_coincide_exclusion(path, pattern) for pattern in exclusions)
 
 
 def es_ruta_almacen_componentes(ruta: str) -> bool:
@@ -253,11 +288,7 @@ def is_excluded_mount(mount_point: str, exclusions: Optional[list[str]] = None) 
     """
     if exclusions is None:
         exclusions = DEFAULT_EXCLUDED_MOUNT_PATTERNS
-    mount_lower = mount_point.lower()
-    for pattern in exclusions:
-        if pattern.lower() in mount_lower:
-            return True
-    return False
+    return any(_coincide_exclusion(mount_point, pattern) for pattern in exclusions)
 
 
 # ---------------------------------------------------------------------------
@@ -1761,9 +1792,10 @@ def enumerar_volumenes_macos(
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=10,
             )
             mount_output = resultado.stdout
-        except (OSError, FileNotFoundError):
+        except (OSError, subprocess.SubprocessError):
             return []
 
     volumenes: list[VolumeInfo] = []
@@ -2657,14 +2689,15 @@ class RecorridoVolumen:
             real = os.path.realpath(path)
         except OSError:
             real = path
-        clave = self._normalizar_visitado(real)
         if os.name != "nt":
             try:
                 st = os.stat(real)
-                clave += f"|{st.st_dev}:{st.st_ino}"
+                # Solo la identidad del directorio: con la ruta delante, dos rutas al
+                # mismo sitio (bind mount, enlace fijo de macOS) se recorrian dos veces.
+                return f"{st.st_dev}:{st.st_ino}"
             except OSError:
                 pass
-        return clave
+        return self._normalizar_visitado(real)
 
     def _considerar_directorio_para_pila(
         self, ruta: str, pila: list[str], es_enlace: bool = False
@@ -2678,6 +2711,8 @@ class RecorridoVolumen:
         `es_enlace` indica que `ruta` es un enlace/junction que se va a
         atravesar, por lo que su clave usa la ruta real del destino.
         """
+        if os.name != "nt" and self._visitados and os.path.ismount(ruta):
+            return  # otro volumen: tiene su propio escaneo o esta excluido del alcance
         clave = self._clave_directorio(ruta, es_enlace=es_enlace)
         if clave in self._visitados:
             return
@@ -3383,7 +3418,9 @@ class GestorPrimerInventario:
             if not volumen.disponible:
                 excluidos.append(raiz)
                 continue
-            if self.contrato.should_exclude_mount(raiz):
+            # Por defecto, solo discos locales: un disco de red o un USB necesitan que
+            # el usuario lo pida (3.8.5.1.4.1.5).
+            if volumen.tipo not in (VolumeType.FIXED, VolumeType.UNKNOWN) or self.contrato.should_exclude_mount(raiz):
                 excluidos.append(raiz)
                 continue
             a_escanear.append(volumen)
@@ -3517,6 +3554,11 @@ class GestorPrimerInventario:
                 while ejecucion.solicitado_pausa and not ejecucion.solicitado_cancelar:
                     time.sleep(0.25)
 
+                # Lo que dejo a medias un arranque que se cerro antes de acabar.
+                descartados = almacenamiento.borrar_escaneos_sin_terminar(self.machine_id, raiz)
+                if descartados:
+                    logger.info("Escaneos sin terminar borrados antes de empezar: %d", descartados)
+
                 scan_id = f"primero-{uuid.uuid4()}"
                 started_at = datetime.now().isoformat()
                 scan_ids.append(scan_id)
@@ -3568,17 +3610,19 @@ class GestorPrimerInventario:
                         scan_ids=list(scan_ids),
                     )
 
+                recorrido = RecorridoVolumen(
+                    volumen=raiz,
+                    raiz=raiz,
+                    contrato=self.contrato,
+                    maquina_id=self.machine_id,
+                    callback_progreso=progreso_volumen,
+                    callback_control=ejecucion.control,
+                    limite_recursos=None,
+                    medidor_recursos=self.medidor,
+                    conservar_entradas=False,  # se guardan segun salen: millones en memoria son varios GB
+                )
                 try:
-                    for entrada in RecorridoVolumen(
-                        volumen=raiz,
-                        raiz=raiz,
-                        contrato=self.contrato,
-                        maquina_id=self.machine_id,
-                        callback_progreso=progreso_volumen,
-                        callback_control=ejecucion.control,
-                        limite_recursos=None,
-                        medidor_recursos=self.medidor,
-                    ).recorrer():
+                    for entrada in recorrido.recorrer():
                         if ejecucion.solicitado_cancelar:
                             break
                         lote.append(
@@ -3606,15 +3650,27 @@ class GestorPrimerInventario:
                             )
                             entradas_procesadas += len(lote)
                             lote = []
-                finally:
                     if lote:
                         almacenamiento.insert_file_entries(
                             scan_id, self.machine_id, raiz, lote
                         )
                         entradas_procesadas += len(lote)
+                except Exception:
+                    # Sin cerrarla, la ejecucion bloquearia los escaneos de este volumen.
+                    almacenamiento.end_scan_run(
+                        scan_id=scan_id,
+                        finished_at=datetime.now().isoformat(),
+                        result="error",
+                        entries_count=contador_volumen,
+                        errors_count=errores_volumen + 1,
+                    )
+                    raise
 
+                # Pausar tambien corta el recorrido: lo que falta no esta escaneado.
                 resultado_volumen = (
-                    "interrumpido" if ejecucion.solicitado_cancelar else "ok"
+                    "interrumpido"
+                    if ejecucion.solicitado_cancelar or recorrido.ejecucion_parcial
+                    else "ok"
                 )
                 almacenamiento.end_scan_run(
                     scan_id=scan_id,
@@ -3669,6 +3725,7 @@ class GestorPrimerInventario:
             )
             ejecucion._finalizar(estado_final, resultado_final)
         except Exception as exc:  # no se deja el hilo colgado ni se propaga al llamante
+            logger.exception("Fallo el primer inventario machine_id=%s", self.machine_id)
             resultado_final["error"] = str(exc)
             ejecucion._finalizar(EstadoPrimerInventario.INTERRUMPIDO, resultado_final)
 

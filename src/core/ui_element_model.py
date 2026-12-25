@@ -25,7 +25,7 @@ import re
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 def _is_number(value: Any) -> bool:
@@ -69,7 +69,7 @@ class ElementClassification(str, Enum):
 # Patrones de control UIA que acreditan capacidad de interaccion. Coincide
 # con el conjunto usado por ui_automation_adapter y visual_ui_detector_fusion.
 CLASSIFICATION_ACTIONABLE_PATTERNS = frozenset({
-    "Invoke", "Value", "Toggle", "Selection", "ExpandCollapse",
+    "Invoke", "Value", "Toggle", "Selection", "SelectionItem", "ExpandCollapse",
     "Scroll", "Window", "Transform",
 })
 
@@ -182,17 +182,10 @@ class UIElementData(BaseModel):
         known = {key: value for key, value in data.items() if key in cls.model_fields}
         try:
             return cls(**known)
-        except Exception:
-            # Si los tipos no encajan exactamente, conserva lo seguro.
-            return cls(
-                **{
-                    k: v
-                    for k, v in known.items()
-                    if k in {"name", "type", "description", "text", "bbox", "center",
-                             "coordinates", "screen", "interactive", "confidence",
-                             "calibrated", "calibration_data", "required_capability"}
-                }
-            )
+        except ValidationError as exc:
+            # Se conserva todo menos los campos cuyo tipo no encaja.
+            invalid = {error["loc"][0] for error in exc.errors() if error.get("loc")}
+            return cls(**{key: value for key, value in known.items() if key not in invalid})
 
     @classmethod
     def from_compact_dict(cls, data: Any) -> "UIElementData":
@@ -309,6 +302,51 @@ for _canon in CANONICAL_ELEMENT_TYPES:
     _ELEMENT_TYPE_LOOKUP.setdefault(_canon, _canon)
 
 
+# Atributos que se leen de un elemento dado como objeto (``UIElement`` del catalogo).
+_ELEMENT_ATTRIBUTES = (
+    "name", "type", "description", "required_capability", "coordinates", "screen", "calibration_data",
+)
+
+
+def _element_fields(item: Any) -> Dict[str, Any]:
+    """Campos de un elemento dado como diccionario o como objeto con atributos."""
+    if isinstance(item, dict):
+        return dict(item)
+    return {key: getattr(item, key) for key in _ELEMENT_ATTRIBUTES if getattr(item, key, None) is not None}
+
+
+def _canonical_element(fields: Dict[str, Any]) -> UIElementData:
+    """Elemento canonico; lo que el modelo no tiene se conserva en ``calibration_data``."""
+    capability = fields.get("required_capability")
+    fields["required_capability"] = None if capability is None else str(getattr(capability, "value", capability))
+    extras = {key: value for key, value in fields.items() if key not in UIElementData.model_fields}
+    if extras:
+        base = fields.get("calibration_data")
+        fields["calibration_data"] = {**(base if isinstance(base, dict) else {}), **extras}
+    return UIElementData.from_dict(fields)
+
+
+def ui_elements_from_any(data: Any) -> List[UIElementData]:
+    """Convierte a la forma canonica cualquiera de los formatos de ``ui_elements`` que conviven.
+
+    * diccionario por nombre (``data/knowledge/applications.json`` y
+      ``ui_knowledge`` de ``macros_coords.json``): ``{nombre: {type, description, ...}}``;
+    * lista de diccionarios con ``name`` (entidades del catalogo);
+    * lista de objetos con ``name`` y ``type`` (``UIElement``).
+
+    Los campos que el modelo no tiene (``calibration_strategy``,
+    ``alternatives``...) se conservan en ``calibration_data``. Solo lee: no
+    modifica ``data``. Otro formato, o un elemento sin nombre, no da nada.
+    """
+    if isinstance(data, dict):
+        items = [dict(value, name=name) for name, value in data.items() if isinstance(value, dict)]
+    elif isinstance(data, (list, tuple)):
+        items = [_element_fields(item) for item in data]
+    else:
+        return []
+    return [_canonical_element(item) for item in items if str(item.get("name") or "").strip()]
+
+
 def normalize_element_type(type_str: Any) -> str:
     """Normaliza un tipo de elemento libre generado por Vision
     (D-UI-TYPE-FREE-FORM) a uno de los tipos canonicos validados por
@@ -415,6 +453,7 @@ __all__ = [
     "classify_element",
     "CANONICAL_ELEMENT_TYPES",
     "normalize_element_type",
+    "ui_elements_from_any",
     "CLASSIFICATION_ACTIONABLE_PATTERNS",
     "CLASSIFICATION_CONTAINER_TYPES",
     "CLASSIFICATION_INTERACTIVE_TYPES",

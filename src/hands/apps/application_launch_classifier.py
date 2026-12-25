@@ -32,7 +32,7 @@ from typing import Any, Iterable, Optional
 from src.core.log import get_logger
 from src.hands.apps.aplicaciones_integradas_windows import es_ruta_del_sistema_windows
 from src.hands.apps.application_preflight import ApplicationPreflight
-from src.hands.inventory.system_inventory import EntryType, InventoryEntry
+from src.hands.inventory.system_inventory import InventoryEntry
 
 logger = get_logger(__name__)
 
@@ -307,48 +307,30 @@ def leer_version_archivo_windows(ruta: str) -> Optional[dict[str, str]]:
 # Resolucion de destino de acceso directo (.lnk) via API real del SO
 # ---------------------------------------------------------------------------
 
+# Destinos ya resueltos: (acceso directo, cuando se cambio) -> ejecutable. Abrir un programa mira el
+# mismo acceso directo varias veces (clasificar, preflight, registrar) y cada una costaba un PowerShell.
+_DESTINOS_DE_LNK: dict[tuple[str, int], str] = {}
+
+
 def resolver_target_acceso_directo(ruta_lnk: str) -> Optional[str]:
     """
-    Resuelve el destino de un acceso directo .lnk de Windows mediante
-    Shell.Application de PowerShell (API real del equipo).
+    Resuelve el destino de un acceso directo .lnk de Windows.
 
+    Por el mismo camino que los lotes (``WScript.Shell``): el enlace que da
+    ``Shell.Application`` no tiene ``TargetPath`` y siempre salia vacio.
     Retorna None si no es Windows, no es .lnk, falla PowerShell o el destino
     no es un ejecutable existente. Nunca lanza excepcion.
     """
-    if os.name != "nt":
-        return None
-    if not ruta_lnk or not ruta_lnk.casefold().endswith(".lnk"):
-        return None
-    if not os.path.isfile(ruta_lnk):
-        return None
-    carpeta = os.path.dirname(ruta_lnk).replace("'", "''")
-    nombre = os.path.basename(ruta_lnk).replace("'", "''")
-    script = (
-        "$ErrorActionPreference = 'SilentlyContinue'; "
-        "$shell = New-Object -ComObject Shell.Application; "
-        "$lnk = $shell.NameSpace('__DIR__').ParseName('__ARCHIVO__').GetLink; "
-        "if ($lnk -ne $null) { $lnk.TargetPath } else { '' }"
-    ).replace("__DIR__", carpeta).replace("__ARCHIVO__", nombre)
-    env = os.environ.copy()
     try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-Command", script],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, env=env,
-            creationflags=_SIN_VENTANA,
-        )
-        if proc.returncode != 0:
-            return None
-        target = (proc.stdout or "").strip().strip('"')
-        if not target:
-            return None
-        target = os.path.abspath(target)
-        return target if (os.path.isfile(target) and target.casefold().endswith(".exe")) else None
-    except (subprocess.TimeoutExpired, OSError, ValueError):
+        clave = (str(ruta_lnk), os.stat(ruta_lnk).st_mtime_ns)
+    except (OSError, TypeError, ValueError):
         return None
-    except Exception:
-        return None
+    conocido = _destino_exe_existente(_DESTINOS_DE_LNK.get(clave))
+    if conocido is None:
+        conocido = resolver_targets_accesos_directos([ruta_lnk], timeout=10).get(ruta_lnk)
+        if conocido:  # un fallo puede ser pasajero: no se recuerda
+            _DESTINOS_DE_LNK[clave] = conocido
+    return conocido
 
 
 # Script de PowerShell para resolver un lote de accesos directos con un solo

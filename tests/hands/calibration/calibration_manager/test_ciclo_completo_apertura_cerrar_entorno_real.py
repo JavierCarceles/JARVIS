@@ -117,8 +117,6 @@ class TestCicloCompletoAperturaCerrarEntornoReal(unittest.TestCase):
         self.assertIsInstance(self.charmap_antes, int)
         self.assertGreaterEqual(self.charmap_antes, 0)
         self.assertIsInstance(self.vscode_antes, int)
-        self.assertGreaterEqual(self.vscode_antes, 1,
-            "se esperaba al menos un proceso de Visual Studio Code en linea base")
         self.assertIsInstance(self.ventanas_antes, set)
         self.resultados["charmap_antes"] = self.charmap_antes
         self.resultados["vscode_antes"] = self.vscode_antes

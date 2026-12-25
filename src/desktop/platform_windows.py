@@ -129,6 +129,7 @@ SPI_SETLOGICALDPIOVERRIDE = 0x009F
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -196,13 +197,21 @@ VIRTUAL_KEYS: Dict[str, int] = {
     "end": 0x23,
     "pageup": 0x21,
     "pagedown": 0x22,
+    "insert": 0x2D,
+    "printscreen": 0x2C,
+    "capslock": 0x14,
+    "numlock": 0x90,
+    "apps": 0x5D,
+    "volumemute": 0xAD,
+    "volumedown": 0xAE,
+    "volumeup": 0xAF,
 }
 for _i in range(1, 13):
     VIRTUAL_KEYS["f%d" % _i] = 0x70 + (_i - 1)
 
 # Teclas que requieren KEYEVENTF_EXTENDEDKEY.
 EXTENDED_VIRTUAL_KEYS = frozenset({
-    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B,
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5D,
 })
 
 # Ventanas protegidas del sistema (UAC, credenciales, pantalla de bloqueo).
@@ -1248,6 +1257,12 @@ class WindowsDesktopAdapter(DesktopPlatformAdapter):
             )
         return None
 
+    def _front_elevated(self, api: _Win32Api, operation: str) -> Optional[PlatformResult[Any]]:
+        """Fallo si lo tecleado iria a un programa con mas privilegios: Windows lo descarta y ``SendInput`` no lo dice."""
+        hwnd = self._foreground(api)
+        info = self._window_info(api, hwnd, foreground=hwnd) if hwnd else None
+        return self._blocked_by_elevation(api, operation, info) if info is not None else None
+
     # ------------------------------------------------------------------
     # Capacidades y permisos
     # ------------------------------------------------------------------
@@ -2241,6 +2256,57 @@ class WindowsDesktopAdapter(DesktopPlatformAdapter):
 
         return self._run(operation, _impl)
 
+    def drag_pointer(self, x: float, y: float, button: str = "left") -> PlatformResult[None]:
+        operation = "drag_pointer"
+        flags = MOUSE_BUTTON_FLAGS.get(str(button or "").lower())
+        if flags is None:
+            return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT, "Boton no valido: %s" % button)
+        try:
+            target_x = int(round(float(x)))
+            target_y = int(round(float(y)))
+        except (TypeError, ValueError):
+            return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT, "Coordenadas invalidas")
+
+        def _impl(api: _Win32Api) -> PlatformResult[None]:
+            if self._display_for_point(api, target_x, target_y) is None:
+                return self._fail(
+                    operation, PlatformErrorCode.INVALID_ARGUMENT,
+                    "El punto no pertenece a ningun monitor", requested=[target_x, target_y],
+                )
+            start = self._pointer(api)
+            if start is None:
+                return self._fail(operation, PlatformErrorCode.NATIVE_ERROR, "No se pudo leer la posicion del puntero")
+            down, up = flags
+            pressed, _ = self._send_inputs(api, [self._mouse_input(api, down)])
+            if not pressed:
+                return self._fail(
+                    operation, PlatformErrorCode.NATIVE_ERROR,
+                    "SendInput no pulso el boton (UIPI o escritorio seguro)",
+                    native_error="error %s" % api.last_error(),
+                )
+            moved = True
+            try:
+                # En tres tramos: muchas aplicaciones no ven un arrastre de un solo salto.
+                for step in (1, 2, 3):
+                    step_x = int(round(start.x + (target_x - start.x) * step / 3.0))
+                    step_y = int(round(start.y + (target_y - start.y) * step / 3.0))
+                    moved = bool(api.SetCursorPos(step_x, step_y)) and moved
+                    # Un movimiento nulo por SendInput hace llegar el movimiento a la aplicacion.
+                    self._send_inputs(api, [self._mouse_input(api, MOUSEEVENTF_MOVE)])
+            finally:
+                # El boton nunca se queda pulsado.
+                released, _ = self._send_inputs(api, [self._mouse_input(api, up)])
+            if not moved or not released:
+                return self._fail(
+                    operation, PlatformErrorCode.NATIVE_ERROR, "El arrastre no se completo",
+                    moved=moved, released=released, native_error="error %s" % api.last_error(),
+                )
+            return PlatformResult.success(
+                None, button=str(button).lower(), start=[start.x, start.y], end=[target_x, target_y],
+            )
+
+        return self._run(operation, _impl)
+
     def scroll(self, amount: int, horizontal: bool = False) -> PlatformResult[None]:
         operation = "scroll"
         try:
@@ -2268,6 +2334,9 @@ class WindowsDesktopAdapter(DesktopPlatformAdapter):
             return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT, "text debe ser str")
 
         def _impl(api: _Win32Api) -> PlatformResult[None]:
+            blocked = self._front_elevated(api, operation)
+            if blocked is not None:
+                return blocked
             inputs: List[Any] = []
             for char in text:
                 if char == "\r":
@@ -2326,6 +2395,9 @@ class WindowsDesktopAdapter(DesktopPlatformAdapter):
             return self._fail(operation, PlatformErrorCode.INVALID_ARGUMENT, "Sin teclas que pulsar")
 
         def _impl(api: _Win32Api) -> PlatformResult[None]:
+            blocked = self._front_elevated(api, operation)
+            if blocked is not None:
+                return blocked
             codes: List[int] = []
             for key in key_list:
                 resolved = self._resolve_key(api, key)

@@ -20,6 +20,7 @@ Principios:
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from enum import Enum
@@ -28,17 +29,136 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import lazy_module as _lazy_module
 
 if _sys.platform == "win32":
     import pygetwindow as gw
 else:
     gw = _lazy_module("pygetwindow")  # import nativo perezoso fuera de Windows
 
+from src.core.config import get_macros_coords_path
 from src.core.log import get_logger
 from src.desktop.screen_manager import get_monitor_info, get_screen_manager
 
 logger = get_logger(__name__)
+
+# Formato de ``macros_coords.json``: secciones de la raiz y campos de cada elemento conocido.
+_MACROS_SECTIONS = ("ui_knowledge", "calibraciones", "calibration_policies", "legacy_data", "macros")
+_KNOWLEDGE_FIELDS = (
+    "type", "description", "calibration_strategy", "alternatives", "confidence",
+    "fallback_strategies", "requirements", "last_calibration_time",
+)
+_POLICY_FIELDS = {"blocked_applications": list, "allowed_strategies": list, "auto_calibration_rules": dict}
+_NOT_AN_OBJECT = "no es un objeto"
+
+# Lo que se sabe de un elemento de interfaz (``CoordinateManager.element_status``).
+ELEMENT_CALIBRATED = "calibrated"  # tiene coordenadas utilizables
+ELEMENT_KNOWN = "known"            # se conoce, pero no esta calibrado
+ELEMENT_UNKNOWN = "unknown"        # no consta en ningun sitio
+
+
+def _coordinate_numbers(value: Any) -> Optional[Tuple[int, ...]]:
+    """``[x, y]`` o ``[x, y, ancho, alto]`` como enteros; None si no lo es."""
+    if not isinstance(value, (list, tuple)) or len(value) not in (2, 4):
+        return None
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in value):
+        return None
+    if not all(math.isfinite(item) for item in value):
+        return None
+    return tuple(int(item) for item in value)
+
+
+def _has_type(element: Dict[str, Any]) -> bool:
+    """True si el elemento conocido dice que es (``type`` con texto)."""
+    kind = element.get("type")
+    return isinstance(kind, str) and bool(kind.strip())
+
+
+def _knowledge_element_problems(where: str, element: Any) -> List[str]:
+    if not isinstance(element, dict):
+        return [f"{where} {_NOT_AN_OBJECT}"]
+    problems: List[str] = []
+    if not _has_type(element):
+        problems.append(f"{where}: falta type")
+    problems.extend(f"{where}: campo desconocido {key}" for key in element if key not in _KNOWLEDGE_FIELDS)
+    return problems
+
+
+def _knowledge_problems(section: Any) -> List[str]:
+    if section is None:
+        return []
+    if not isinstance(section, dict):
+        return [f"ui_knowledge {_NOT_AN_OBJECT}"]
+    problems: List[str] = []
+    for app, elements in section.items():
+        if not isinstance(elements, dict):
+            problems.append(f"ui_knowledge.{app} {_NOT_AN_OBJECT}")
+            continue
+        for name, element in elements.items():
+            problems.extend(_knowledge_element_problems(f"ui_knowledge.{app}.{name}", element))
+    return problems
+
+
+def _screens_problems(where: str, screens: Any) -> List[str]:
+    if not isinstance(screens, dict):
+        return [f"{where} {_NOT_AN_OBJECT}"]
+    problems: List[str] = []
+    for key, value in screens.items():
+        if CoordinateManager.screen_number_from_key(str(key)) is None:
+            problems.append(f"{where}.{key}: clave de pantalla no valida")
+        elif _coordinate_numbers(value) is None:
+            problems.append(f"{where}.{key}: coordenada no valida")
+    return problems
+
+
+def _calibration_problems(name: str, section: Any) -> List[str]:
+    if section is None:
+        return []
+    if not isinstance(section, dict):
+        return [f"{name} {_NOT_AN_OBJECT}"]
+    problems: List[str] = []
+    for app, elements in section.items():
+        if not isinstance(elements, dict):
+            problems.append(f"{name}.{app} {_NOT_AN_OBJECT}")
+            continue
+        for element, screens in elements.items():
+            problems.extend(_screens_problems(f"{name}.{app}.{element}", screens))
+    return problems
+
+
+def _policy_problems(section: Any) -> List[str]:
+    if section is None:
+        return []
+    if not isinstance(section, dict):
+        return [f"calibration_policies {_NOT_AN_OBJECT}"]
+    problems = [f"calibration_policies: campo desconocido {key}" for key in section if key not in _POLICY_FIELDS]
+    problems.extend(
+        f"calibration_policies.{key}: tipo no valido"
+        for key, expected in _POLICY_FIELDS.items()
+        if key in section and not isinstance(section[key], expected)
+    )
+    return problems
+
+
+def validate_macros_coords(data: Any) -> List[str]:
+    """Problemas del contenido de ``macros_coords.json``; lista vacia si cumple el formato.
+
+    Cada problema dice donde esta (``calibraciones.chrome.address_bar.s0``) y
+    que le pasa. No modifica ``data`` ni lee ni escribe ningun fichero.
+    """
+    if not isinstance(data, dict):
+        return [f"la raiz {_NOT_AN_OBJECT}"]
+    problems = [f"seccion desconocida: {key}" for key in data if key not in _MACROS_SECTIONS]
+    problems.extend(_knowledge_problems(data.get("ui_knowledge")))
+    problems.extend(_calibration_problems("calibraciones", data.get("calibraciones")))
+    problems.extend(_policy_problems(data.get("calibration_policies")))
+    legacy = data.get("legacy_data")
+    if isinstance(legacy, dict):
+        problems.extend(_calibration_problems("legacy_data.macros", legacy.get("macros")))
+    elif legacy is not None:
+        problems.append(f"legacy_data {_NOT_AN_OBJECT}")
+    problems.extend(_calibration_problems("macros", data.get("macros")))
+    return problems
 
 
 class ResourceType(Enum):
@@ -317,11 +437,7 @@ class CoordinateManager:
 
     @property
     def macros_coords_path(self) -> Path:
-        return (
-            Path(__file__).resolve().parent.parent.parent.parent
-            / "data"
-            / "macros_coords.json"
-        )
+        return get_macros_coords_path()
 
     def _load_ui_knowledge(self) -> None:
         path = self.macros_coords_path
@@ -335,12 +451,14 @@ class CoordinateManager:
             if not isinstance(data, dict):
                 logger.warning(r"[COORDINATE-MANAGER] macros_coords.json no contiene un objeto")
                 return
+            for problem in validate_macros_coords(data):
+                logger.warning(r"[COORDINATE-MANAGER] macros_coords.json: %s", problem)
 
-            self.ui_knowledge = data.get("ui_knowledge", {}) or {}
-            self.calibration_policies = data.get("calibration_policies", {}) or {}
-
-            if isinstance(self.ui_knowledge, dict):
-                self._process_ui_knowledge()
+            knowledge = data.get("ui_knowledge")
+            policies = data.get("calibration_policies")
+            self.ui_knowledge = knowledge if isinstance(knowledge, dict) else {}
+            self.calibration_policies = policies if isinstance(policies, dict) else {}
+            self._process_ui_knowledge()
 
             # El formato oficial conserva las calibraciones bajo "calibraciones".
             # Se carga ademas el formato legacy cuando esta presente.
@@ -354,7 +472,8 @@ class CoordinateManager:
             if not isinstance(app_data, dict):
                 continue
             for element_name, element_data in app_data.items():
-                if not isinstance(element_data, dict):
+                # Un elemento sin tipo no se registra: no se sabe que es.
+                if not isinstance(element_data, dict) or not _has_type(element_data):
                     continue
                 resource = self._create_resource_from_knowledge(
                     f"{app_name}.{element_name}",
@@ -425,65 +544,6 @@ class CoordinateManager:
             else ResourceType.ELEMENT
         )
 
-    def _parse_screen_data(
-        self,
-        element_data: Dict[str, Any],
-    ) -> Tuple[Dict[int, Tuple[int, int]], Dict[int, Tuple[int, int, int, int]]]:
-        coordinates: Dict[int, Tuple[int, int]] = {}
-        regions: Dict[int, Tuple[int, int, int, int]] = {}
-
-        screens_data = element_data.get("screens")
-        if screens_data is None:
-            screens_data = element_data.get("coordinates")
-
-        if not isinstance(screens_data, dict):
-            return coordinates, regions
-
-        for screen_key, value in screens_data.items():
-            screen_number = self.get_screen_number_from_key(str(screen_key))
-            if screen_number is None:
-                continue
-
-            parsed = self._read_coordinate_value(value)
-            if parsed is None:
-                continue
-
-            # En el formato sN de macros_coords, una pareja es siempre un punto.
-            # La rama de regiones se reserva para datos explicitamente declarados
-            # como bbox/region en metadata, evitando clasificar erroneamente [x,y].
-            if (
-                isinstance(value, (list, tuple))
-                and len(value) >= 4
-                and element_data.get("coordinate_kind") == "region"
-            ):
-                regions[screen_number] = (
-                    int(value[0]),
-                    int(value[1]),
-                    int(value[2]),
-                    int(value[3]),
-                )
-            else:
-                coordinates[screen_number] = parsed
-
-        explicit_regions = element_data.get("regions")
-        if isinstance(explicit_regions, dict):
-            for screen_key, value in explicit_regions.items():
-                screen_number = self.get_screen_number_from_key(str(screen_key))
-                if screen_number is None:
-                    continue
-                if isinstance(value, (list, tuple)) and len(value) >= 4:
-                    try:
-                        regions[screen_number] = (
-                            int(value[0]),
-                            int(value[1]),
-                            int(value[2]),
-                            int(value[3]),
-                        )
-                    except (TypeError, ValueError):
-                        continue
-
-        return coordinates, regions
-
     # ------------------------------------------------------------------
     # RECURSOS UI
     # ------------------------------------------------------------------
@@ -497,9 +557,44 @@ class CoordinateManager:
             return False
 
     def get_ui_resource(self, resource_id: str) -> Optional[UIResource]:
+        """Recurso por su clave ``<aplicacion>.<elemento>``.
+
+        Si la clave exacta no esta, se busca con la aplicacion normalizada:
+        "Chrome.address_bar", "Google Chrome.address_bar" y
+        "app_chrome.address_bar" son el recurso "chrome.address_bar".
+        """
         if not resource_id:
             return None
-        return self.ui_resources.get(str(resource_id).strip())
+        key = str(resource_id).strip()
+        resource = self.ui_resources.get(key)
+        if resource is None:
+            resource = self.ui_resources.get(self._canonical_resource_id(key))
+        return resource
+
+    @staticmethod
+    def _canonical_resource_id(resource_id: str) -> str:
+        """Clave con la aplicacion como la guarda la calibracion y el elemento en minusculas."""
+        application, separator, element = resource_id.rpartition(".")
+        if not separator or not application.strip():
+            return resource_id
+        try:
+            from src.hands.calibration.calibration_manager import CalibrationManager
+
+            name = application.strip()
+            # Los identificadores del catalogo llevan el prefijo "app_".
+            name = name[4:] if name.lower().startswith("app_") else name
+            app_key = CalibrationManager._get_storage_application_key(name)
+        except Exception as exc:
+            logger.debug(r"[COORDINATE-MANAGER] No se pudo normalizar %s: %s", resource_id, exc)
+            return resource_id
+        return f"{app_key}.{element.strip().lower()}" if app_key else resource_id
+
+    def element_status(self, application: str, element: str) -> str:
+        """``calibrated`` (con coordenadas), ``known`` (conocido sin calibrar) o ``unknown``."""
+        resource = self.get_ui_resource(f"{application}.{element}")
+        if resource is None:
+            return ELEMENT_UNKNOWN
+        return ELEMENT_CALIBRATED if resource.is_usable else ELEMENT_KNOWN
 
     def get_available_resources(
         self, application: Optional[str] = None
@@ -725,9 +820,9 @@ class CoordinateManager:
             return None
 
         if screen_number is not None:
-            coords = resource.get_coordinates_for_screen(screen_number)
-            if coords is not None:
-                return coords
+            # Con un monitor pedido no vale el punto de otro: antes se devolvia
+            # el de cualquier monitor calibrado y el clic caia en otra pantalla.
+            return resource.get_coordinates_for_screen(screen_number)
 
         return resource.get_best_coordinates()
 
@@ -978,33 +1073,88 @@ class CoordinateManager:
                     self.register_ui_resource(resource)
                 loaded_count += 1
 
-        # --- 2. Respaldo "legacy_data.macros" para entradas no cubiertas ---
-        legacy_data = calibration_data.get("legacy_data", {})
-        if isinstance(legacy_data, dict):
-            legacy_macros = legacy_data.get("macros", {})
-            if isinstance(legacy_macros, dict):
-                for app_name, app_data in legacy_macros.items():
-                    if not isinstance(app_data, dict):
-                        continue
-                    for element_name, element_data in app_data.items():
-                        if not isinstance(element_data, dict):
-                            continue
-                        resource_id = f"{app_name}.{element_name}"
-                        if self.get_ui_resource(resource_id) is not None:
-                            continue  # ya cubierto por calibraciones/conocimiento
-                        resource = self._create_legacy_resource(
-                            resource_id,
-                            str(app_name),
-                            str(element_name),
-                            element_data,
-                        )
-                        if resource is None:
-                            continue
-                        self.register_ui_resource(resource)
-                        loaded_count += 1
+        # --- 2. Respaldo para entradas no cubiertas: "legacy_data.macros" y la
+        # seccion "macros" de la raiz, que es la que escribe el calibrador manual.
+        legacy_data = calibration_data.get("legacy_data")
+        legacy_macros = legacy_data.get("macros") if isinstance(legacy_data, dict) else None
+        loaded_count += self._load_uncovered_macros(legacy_macros)
+        loaded_count += self._load_uncovered_macros(calibration_data.get("macros"))
 
         logger.info(r"[COORDINATE-MANAGER] Cargados %s recursos desde calibraciones", loaded_count)
         return loaded_count
+
+    # ------------------------------------------------------------------
+    # AUDITORIA DE LO HEREDADO
+    # ------------------------------------------------------------------
+
+    def audit_legacy_calibrations(self) -> List[Dict[str, str]]:
+        """Incoherencias entre lo conocido y lo calibrado en ``macros_coords.json``. Solo lectura.
+
+        Cada hallazgo lleva ``resource_id``, ``problem`` y ``detail``:
+
+        * ``uncalibrated``: elemento conocido sin coordenadas;
+        * ``unknown_element``: coordenadas de algo que no consta en ``ui_knowledge``;
+        * ``monitor_missing``: coordenada de un monitor que este equipo no tiene;
+        * ``point_outside_monitor``: el punto no cae dentro de ese monitor.
+
+        No borra ni corrige nada. Los recursos publicados desde los perfiles
+        locales no entran: tienen su propia vigencia.
+        """
+        monitors = self._monitors_by_number()
+        findings: List[Dict[str, str]] = []
+        for resource in self.ui_resources.values():
+            if resource.metadata.get("source") != self.STORE_RESOURCE_SOURCE:
+                findings.extend(self._legacy_findings(resource, monitors))
+        return findings
+
+    def _monitors_by_number(self) -> Dict[int, Any]:
+        """Monitores de este equipo por su numero; vacio si no se pueden enumerar."""
+        manager = getattr(self, "screen_manager", None)
+        monitors: Dict[int, Any] = {}
+        for monitor in getattr(manager, "monitors", None) or []:
+            number = self.monitor_number_from_object(monitor)
+            if number is not None:
+                monitors[number] = monitor
+        return monitors
+
+    @staticmethod
+    def _legacy_findings(resource: UIResource, monitors: Dict[int, Any]) -> List[Dict[str, str]]:
+        def finding(problem: str, detail: str) -> Dict[str, str]:
+            return {"resource_id": resource.id, "problem": problem, "detail": detail}
+
+        findings: List[Dict[str, str]] = []
+        if resource.metadata.get("source") == "macros_coords.json":
+            findings.append(finding("unknown_element", "tiene coordenadas y no consta en ui_knowledge"))
+        if not resource.calibrated_coordinates and not resource.calibrated_regions:
+            findings.append(finding("uncalibrated", "se conoce y no tiene coordenadas"))
+        if not monitors:
+            return findings  # sin monitores enumerados no se puede juzgar la posicion
+        for screen, (x, y) in sorted(resource.calibrated_coordinates.items()):
+            monitor = monitors.get(screen)
+            if monitor is None:
+                findings.append(finding("monitor_missing", f"s{screen} no existe en este equipo"))
+            elif not monitor.contains_point(x, y):
+                findings.append(finding("point_outside_monitor", f"({x}, {y}) queda fuera de s{screen}"))
+        return findings
+
+    def _load_uncovered_macros(self, macros: Any) -> int:
+        """Registra las entradas de ``macros`` que no tienen ya un recurso; devuelve cuantas."""
+        if not isinstance(macros, dict):
+            return 0
+        loaded = 0
+        for app_name, app_data in macros.items():
+            if not isinstance(app_data, dict):
+                continue
+            for element_name, element_data in app_data.items():
+                resource_id = f"{app_name}.{element_name}"
+                # Lo ya cubierto por calibraciones o conocimiento no se pisa.
+                if not isinstance(element_data, dict) or self.get_ui_resource(resource_id) is not None:
+                    continue
+                resource = self._create_legacy_resource(resource_id, str(app_name), str(element_name), element_data)
+                if resource is not None:
+                    self.register_ui_resource(resource)
+                    loaded += 1
+        return loaded
 
     def _extract_coordinates_from_calibration(
         self,
@@ -1018,14 +1168,14 @@ class CoordinateManager:
         coordinates: Dict[int, Tuple[int, int]] = {}
         regions: Dict[int, Tuple[int, int, int, int]] = {}
         for screen_key, value in element_data.items():
-            screen_number = self.get_screen_number_from_key(str(screen_key))
-            if screen_number is None:
-                continue
-            if isinstance(value, (list, tuple)) and len(value) >= 2:
-                try:
-                    coordinates[screen_number] = (int(value[0]), int(value[1]))
-                except (TypeError, ValueError):
-                    continue
+            screen_number = self.screen_number_from_key(str(screen_key))
+            numbers = _coordinate_numbers(value)
+            if screen_number is None or numbers is None:
+                continue  # validate_macros_coords ya lo ha avisado
+            coordinates[screen_number] = (numbers[0], numbers[1])
+            if len(numbers) == 4:
+                # [x, y, ancho, alto] -> region (izquierda, arriba, derecha, abajo).
+                regions[screen_number] = (numbers[0], numbers[1], numbers[0] + numbers[2], numbers[1] + numbers[3])
         return coordinates, regions
 
     def _create_legacy_resource(
@@ -1035,20 +1185,7 @@ class CoordinateManager:
         element_name: str,
         element_data: Dict[str, Any],
     ) -> Optional[UIResource]:
-        coordinates: Dict[int, Tuple[int, int]] = {}
-        regions: Dict[int, Tuple[int, int, int, int]] = {}
-
-        for screen_key, value in element_data.items():
-            screen_number = self.get_screen_number_from_key(str(screen_key))
-            if screen_number is None:
-                continue
-
-            if isinstance(value, (list, tuple)) and len(value) >= 2:
-                try:
-                    coordinates[screen_number] = (int(value[0]), int(value[1]))
-                except (TypeError, ValueError):
-                    continue
-
+        coordinates, regions = self._extract_coordinates_from_calibration(element_data)
         is_calibrated = bool(coordinates or regions)
         return UIResource(
             id=resource_id,
@@ -1391,13 +1528,17 @@ def get_calibration(element_name: str) -> Optional[Dict[str, Any]]:
 
 def save_calibration(element_name: str, coordinates: Dict[str, Any]) -> bool:
     """Guarda o actualiza los datos de calibracion de un elemento UI (nivel modulo)."""
+    if not isinstance(coordinates, dict) or "x" not in coordinates or "y" not in coordinates:
+        # Sin punto no hay calibracion: antes se guardaba (0, 0).
+        logger.error(r"[COORDINATE-MANAGER] Calibracion de %s sin coordenadas x/y", element_name)
+        return False
     try:
         mgr = get_coordinate_manager()
         app_name = str(coordinates.get("application", "unknown")).strip()
         resource_id = f"{app_name}.{str(element_name).strip()}"
         existing = mgr.get_ui_resource(resource_id)
-        x = int(coordinates.get("x", 0))
-        y = int(coordinates.get("y", 0))
+        x = int(coordinates["x"])
+        y = int(coordinates["y"])
         if existing is not None:
             existing.calibrated_coordinates = {1: (x, y)}
             existing.is_calibrated = True

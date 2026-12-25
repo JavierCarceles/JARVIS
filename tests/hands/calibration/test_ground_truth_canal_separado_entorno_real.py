@@ -29,7 +29,9 @@ import sys
 import time
 import unittest
 
-from pywinauto import Desktop
+import pytest
+
+Desktop = pytest.importorskip("pywinauto").Desktop  # solo Windows
 
 from src.desktop.native_imports import is_windows
 from src.desktop.platform_contract import get_desktop_platform

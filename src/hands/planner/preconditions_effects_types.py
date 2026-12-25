@@ -117,6 +117,42 @@ def _safe_copy(value: Any, memo: Optional[Dict[int, Any]] = None) -> Any:
         return value
 
 
+def application_state_key(name: Any) -> str:
+    """Clave unica de una aplicacion en los hechos de estado (``<clave>_open``...).
+
+    Minusculas y cualquier separador como guion bajo: "Bloc de notas" es
+    ``bloc_de_notas`` para el objetivo, el planificador y el ejecutor.
+    """
+    text = "".join(character if character.isalnum() else " " for character in str(name or "").lower())
+    return "_".join(text.split())
+
+
+# Hecho de estado de una aplicacion -> hechos contrarios, que dejan de ser ciertos.
+_OPPOSITE_STATE_SUFFIXES = {
+    "_open": ("_closed",),
+    "_closed": ("_open", "_active"),
+    "_active": ("_inactive",),
+    "_inactive": ("_active",),
+}
+
+
+def atom_state_changes(atom: Any) -> Dict[str, bool]:
+    """Hechos que deja un efecto de texto: el suyo a True y sus contrarios a False.
+
+    "chrome_open" deja tambien "chrome_closed" a False. Un hecho que no es un
+    estado de aplicacion solo se pone a True.
+    """
+    key = str(atom or "").strip()
+    if not key:
+        return {}
+    changes = {key: True}
+    for suffix, opposites in _OPPOSITE_STATE_SUFFIXES.items():
+        if key.endswith(suffix) and len(key) > len(suffix):
+            for opposite in opposites:
+                changes[key[: -len(suffix)] + opposite] = False
+    return changes
+
+
 def _normalize_name(value: Any) -> str:
     """Normaliza nombres usados como claves de estado."""
     if value is None:
@@ -238,6 +274,8 @@ def _get_boolean_application_flag(
         return True
 
     candidates = (
+        # La clave que escriben el planificador y el ejecutor ("bloc_de_notas_open").
+        f"{application_state_key(app_name)}_{flag}",
         f"{normalized_app}_{flag}",
         f"app_{normalized_app}_{flag}",
         f"{normalized_app}.{flag}",
@@ -496,8 +534,14 @@ class Effect:
         self,
         state: State,
         execution_result: Optional[Dict[str, Any]] = None,
+        strict: bool = False,
     ) -> State:
-        """Aplica el efecto y devuelve un estado nuevo sin mutar la entrada."""
+        """Aplica el efecto y devuelve un estado nuevo sin mutar la entrada.
+
+        Si el efecto no se puede aplicar (tipo no soportado, funcion que
+        falla) devuelve el estado sin cambios; con ``strict`` lanza, para que
+        quien aplica varios efectos pueda no aplicar ninguno.
+        """
         if not isinstance(state, dict):
             return {}
         original = _safe_copy(state)
@@ -510,6 +554,8 @@ class Effect:
                 depth=0,
             )
         except Exception as exc:
+            if strict:
+                raise
             try:
                 logger.warning(
                     "No se pudo aplicar el efecto %s sobre %r: %s",
@@ -609,7 +655,7 @@ class Effect:
                 changes = {"active": True}
 
             for flag, value in changes.items():
-                result_state[f"{normalized_app}_{flag}"] = value
+                result_state[f"{application_state_key(app_name)}_{flag}"] = value
             _update_application_state(result_state, app_name, changes)
             return result_state
 
@@ -674,42 +720,224 @@ class Effect:
                 active_effects.discard(effect_id)
             return result_state
 
-        # Tipos de efecto desconocidos no deben mutar el estado.
-        return result_state
+        # Un tipo desconocido no cambia el estado, y tampoco lo cambian los
+        # efectos que lo acompanan en un compuesto: o todos o ninguno.
+        raise ValueError(f"Tipo de efecto no soportado: {self.type!r}")
+
+
+# Nombres con los que un diccionario da la clave y el valor esperado. Antes
+# cada modulo aceptaba un juego distinto y la misma condicion daba resultados
+# distintos segun quien la evaluara.
+_CONDITION_KEY_KEYS = ("key", "state_key", "state", "name")
+_EXPECTED_VALUE_KEYS = ("expected_value", "value", "equals", "expected")
+# Tipos que leen un dato del estado por su clave: si falta, el motivo es "missing".
+_KEYED_CONDITION_TYPES = frozenset({
+    ConditionType.STATE_EQUALS,
+    ConditionType.STATE_EXISTS,
+    ConditionType.STATE_TRUE,
+    ConditionType.STATE_GREATER_THAN,
+    ConditionType.STATE_LESS_THAN,
+})
+_MISSING = object()
+
+
+def _known_condition_type(raw_type: Any) -> bool:
+    try:
+        _resolve_condition_type(raw_type)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _typed_condition(condition: Any) -> Optional[Condition]:
+    """``Condition`` equivalente a un diccionario o a un atomo de texto; None si no se entiende."""
+    if isinstance(condition, Condition):
+        return condition
+    if isinstance(condition, str):
+        atom = condition.strip()
+        return Condition(type=ConditionType.STATE_TRUE, key=atom) if atom else None
+    if (
+        isinstance(condition, dict)
+        and isinstance(condition.get("parameters", {}), dict)
+        and _known_condition_type(condition.get("type", ConditionType.STATE_TRUE.value))
+    ):
+        return _condition_from_mapping(condition)
+    return None
+
+
+def _function_failure(condition: Any, state: State) -> Optional[str]:
+    """Por que no se cumple una condicion funcional; lo que no es una funcion no se entiende."""
+    if not callable(condition):
+        return "invalid"
+    try:
+        # Sobre una copia: comprobar una condicion no cambia el estado.
+        return None if condition(_safe_copy(state)) else "false"
+    except Exception:
+        return "invalid"
+
+
+def _condition_failure(condition: Any, state: State) -> Optional[str]:
+    """Por que no se cumple ``condition``: ``false``, ``missing`` o ``invalid`` (None si se cumple)."""
+    if isinstance(condition, bool):
+        return None if condition else "false"
+    typed = _typed_condition(condition)
+    if typed is None:
+        return _function_failure(condition, state)
+    if not _known_condition_type(typed.type):
+        return "invalid"
+    if typed.evaluate(state):
+        return None
+    missing = (
+        _resolve_condition_type(typed.type) in _KEYED_CONDITION_TYPES
+        and _get_nested_state_value(state, typed.key, _MISSING) is _MISSING
+    )
+    return "missing" if missing else "false"
+
+
+def condition_text(condition: Any) -> str:
+    """Texto corto de una condicion para un mensaje de diagnostico."""
+    if isinstance(condition, str):
+        return condition.strip()
+    if isinstance(condition, Condition):
+        condition = {"type": condition.type, "key": condition.key}
+    if isinstance(condition, dict):
+        key = next((condition[name] for name in _CONDITION_KEY_KEYS if condition.get(name) is not None), None)
+        if "type" not in condition:
+            return str(key) if key is not None else ", ".join(str(name) for name in condition)
+        raw_type = condition["type"]
+        text = str(getattr(raw_type, "value", raw_type))
+        return f"{text}({key})" if key is not None else text
+    return getattr(condition, "__name__", type(condition).__name__)
+
+
+def evaluate_condition(condition: Any, state: Any) -> bool:
+    """Dice si ``condition`` se cumple en ``state``.
+
+    Es la unica implementacion de las condiciones tipadas (``Condition`` o
+    diccionario con ``type``): registro de acciones, nodos, planificador y
+    ejecutores delegan aqui. Tambien admite un atomo de texto (el dato existe
+    y es cierto), un booleano y una funcion. Lo que no se entiende es falso.
+    """
+    return isinstance(state, dict) and _condition_failure(condition, state) is None
+
+
+def unmet_conditions(conditions: Any, state: Any) -> List[Dict[str, str]]:
+    """Condiciones que no se cumplen, cada una con su motivo.
+
+    ``reason`` es ``false`` (se evaluo y no se cumple), ``missing`` (el estado
+    no tiene el dato que lee) o ``invalid`` (no es una condicion que se
+    entienda: tipo desconocido, forma no admitida, funcion que falla).
+    """
+    if conditions is None:
+        return []
+    if not isinstance(conditions, (list, tuple, set, frozenset)):
+        conditions = [conditions]
+    safe_state = state if isinstance(state, dict) else {}
+    unmet: List[Dict[str, str]] = []
+    for condition in conditions:
+        reason = _condition_failure(condition, safe_state)
+        if reason is not None:
+            unmet.append({"condition": condition_text(condition), "reason": reason})
+    return unmet
+
+
+def _apply_one_effect(effect: Any, state: State, execution_result: Any) -> State:
+    """Estado tras un efecto; lanza si el efecto no se puede aplicar."""
+    if isinstance(effect, Effect) or (isinstance(effect, dict) and ("type" in effect or "function" in effect)):
+        return _coerce_effect(effect).apply(state, execution_result, strict=True)
+    if isinstance(effect, dict):
+        # Forma antigua sin tipo: {clave, valor}.
+        key = next((effect[name] for name in _CONDITION_KEY_KEYS if effect.get(name) is not None), None)
+        if key is None:
+            raise ValueError(f"Efecto sin clave: {effect!r}")
+        state[str(key)] = _safe_copy(effect.get("value", effect.get("equals", True)))
+        return state
+    applier = getattr(effect, "apply", None)
+    if callable(applier):
+        updated = applier(state)
+        if not isinstance(updated, dict):
+            raise ValueError(f"El efecto {effect!r} no devolvio un estado")
+        return updated
+    atom = getattr(effect, "value", effect)  # un Enum vale por su valor
+    if not isinstance(atom, str) or not atom.strip():
+        raise ValueError(f"Efecto no soportado: {effect!r}")
+    state.update(atom_state_changes(atom))
+    return state
+
+
+def apply_effects(effects: Any, state: Any, execution_result: Any = None) -> State:
+    """Estado que queda al aplicar todos los efectos, sin tocar ``state``.
+
+    O se aplican todos o ninguno: si un efecto no se puede aplicar lanza
+    ``ValueError`` y quien llama conserva su estado. Admite ``Effect``,
+    diccionarios (con ``type`` o en la forma antigua clave/valor) y atomos de
+    texto: ``"x"`` pone ``x`` a verdadero y, si es un estado de aplicacion,
+    sus contrarios a falso (``atom_state_changes``).
+    """
+    result = _safe_copy(state) if isinstance(state, dict) else {}
+    if effects is None:
+        return result
+    if not isinstance(effects, (list, tuple, set, frozenset)):
+        effects = [effects]
+    for effect in effects:
+        try:
+            result = _apply_one_effect(effect, result, execution_result)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"No se pudo aplicar el efecto {effect!r}: {exc}") from exc
+    return result
+
+
+def _condition_from_mapping(value: Dict[str, Any]) -> Condition:
+    """``Condition`` que describe un diccionario; un tipo desconocido nunca se cumple."""
+    parameters = value.get("parameters", {})
+    if not isinstance(parameters, dict):
+        parameters = {}
+    if "conditions" in value and "conditions" not in parameters:
+        # Compuesta con las hijas al nivel del diccionario: sin esto se leia
+        # una lista vacia y ``composite_and`` se cumplia siempre.
+        parameters = {**parameters, "conditions": value["conditions"]}
+
+    raw_type = value.get("type", ConditionType.STATE_TRUE.value)
+    candidate = value.get("function")
+    function: Optional[ConditionFunction] = candidate if callable(candidate) else None
+    try:
+        condition_type = _resolve_condition_type(raw_type)
+    except (TypeError, ValueError):
+        condition_type = ConditionType.CUSTOM_FUNCTION
+        function = lambda _: False
+    expected_name = next((name for name in _EXPECTED_VALUE_KEYS if name in value), None)
+    if expected_name is None and str(raw_type).strip().lower() == "state":
+        # ``{"type": "state", "key": "ready"}`` pregunta si el dato es cierto.
+        condition_type = ConditionType.STATE_TRUE
+
+    return Condition(
+        type=condition_type,
+        key=next((value[name] for name in _CONDITION_KEY_KEYS if value.get(name) is not None), None),
+        expected_value=value.get(expected_name) if expected_name else None,
+        function=function,
+        description=str(value.get("description", "") or ""),
+        parameters=parameters,
+    )
+
+
+def as_condition(value: Any) -> Condition:
+    """``Condition`` equivalente a un diccionario, un atomo de texto o un ``Condition``.
+
+    Lo que no se entiende da una condicion que nunca se cumple.
+    """
+    return _coerce_condition(value)
 
 
 def _coerce_condition(value: Any) -> Condition:
     """Convierte una condicion soportada a ``Condition`` de forma segura."""
     if isinstance(value, Condition):
         return value
-
     if isinstance(value, dict):
-        parameters = value.get("parameters", {})
-        if not isinstance(parameters, dict):
-            parameters = {}
-
-        raw_type = value.get("type", ConditionType.STATE_TRUE.value)
-        try:
-            condition_type = _resolve_condition_type(raw_type)
-        except (TypeError, ValueError):
-            condition_type = ConditionType.CUSTOM_FUNCTION
-            function: Optional[ConditionFunction] = lambda _: False
-        else:
-            candidate = value.get("function")
-            function = candidate if callable(candidate) else None
-
-        return Condition(
-            type=condition_type,
-            key=value.get("key"),
-            expected_value=value.get("value", value.get("expected_value")),
-            function=function,
-            description=str(value.get("description", "") or ""),
-            parameters=parameters,
-        )
-
+        return _condition_from_mapping(value)
     if isinstance(value, str):
         return Condition(type=ConditionType.STATE_TRUE, key=value)
-
     return Condition(
         type=ConditionType.CUSTOM_FUNCTION,
         function=lambda _: False,
@@ -818,4 +1046,11 @@ __all__ = [
     "State",
     "ConditionFunction",
     "EffectFunction",
+    "application_state_key",
+    "apply_effects",
+    "as_condition",
+    "atom_state_changes",
+    "condition_text",
+    "evaluate_condition",
+    "unmet_conditions",
 ]

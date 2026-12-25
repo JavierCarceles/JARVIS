@@ -17,8 +17,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.hands.planner.node import Node, NodeType, Task, TaskStatus
+from src.hands.planner.node import Node, NodeType, Task, TaskStatus, application_state_key
 from src.hands.planner.htn_manager import TaskExecutionResult
+from src.hands.planner.preconditions_effects_types import Condition, evaluate_condition
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
@@ -310,12 +311,13 @@ class TaskExecutor:
                 )
 
             elapsed = time.perf_counter() - started
-            if self.config.timeout_per_task > 0 and elapsed > self.config.timeout_per_task:
+            timeout = self._timeout_for(task)
+            if timeout > 0 and elapsed > timeout:
                 # No se lanza fallback tras una accion que pudo haber tenido efectos.
                 return self._register_failure(
                     task,
                     f"Tiempo l\u00edmite excedido tras retornar: {elapsed:.2f}s > "
-                    f"{self.config.timeout_per_task:.2f}s",
+                    f"{timeout:.2f}s",
                     started,
                     result=result,
                     current_state=state,
@@ -372,6 +374,13 @@ class TaskExecutor:
             self.current_task = None
             self.status = TaskExecutorStatus.IDLE
 
+    def _timeout_for(self, task: Task) -> float:
+        """Limite de la tarea: el suyo (``metadata["timeout_seconds"]``) o el general."""
+        own = self._task_metadata(task).get("timeout_seconds")
+        if isinstance(own, (int, float)) and not isinstance(own, bool) and math.isfinite(own) and own > 0:
+            return float(own)
+        return self.config.timeout_per_task
+
     def _register_failure(
         self,
         task: Task,
@@ -401,7 +410,7 @@ class TaskExecutor:
             else dict(self.execution_context.get("current_state", {}) or {})
         )
         return TaskExecutionResult(
-            task_id=task.id,
+            task_id=getattr(task, "id", None) or "unknown",
             status=TaskStatus.FAILED,
             result=dict(result) if isinstance(result, dict) else {"success": False},
             error_message=error_message or "Ejecuci\u00f3n fallida",
@@ -519,6 +528,9 @@ class TaskExecutor:
 
     @staticmethod
     def _evaluate_precondition(condition: Any, state: Dict[str, Any]) -> bool:
+        if isinstance(condition, Condition) or (isinstance(condition, dict) and "type" in condition):
+            # Condicion tipada: implementacion unica (antes se ignoraba el tipo).
+            return evaluate_condition(condition, state)
         if callable(condition):
             try:
                 return bool(condition(state))
@@ -602,7 +614,7 @@ class TaskExecutor:
 
         base_cost = max(0.0, self._safe_number(metadata.get("complexity", 1.0), 1.0))
         application = self._task_application(task)
-        if application and current_state.get(f"{application.lower()}_open", False):
+        if application and current_state.get(f"{application_state_key(application)}_open", False):
             base_cost *= 0.5
         if metadata.get("requires_ui") and current_state.get("ui_resources_ready", False):
             base_cost *= 0.8
@@ -658,9 +670,35 @@ class TaskExecutor:
         ``Executor``. Antes se trataba como "resultado sin estado de exito
         verificable" y la hoja HTN fallaba aunque la accion real funcionase.
         """
+        if isinstance(result, TaskExecutionResult):
+            return cls._normalize_execution_result(result)
+        # El veredicto es el comun a todos los ejecutores (14.7.2): un
+        # diccionario sin campo de exito (``verify_target_monitor``) solo falla
+        # si trae un error o dice que no se verifico. Import diferido, como el
+        # del registro: los dos modulos se cargan uno desde el otro.
+        from src.hands.actions.action_registry import normalize_action_result
+
+        common = normalize_action_result(result)
+        normalized: Dict[str, Any] = dict(result) if isinstance(result, dict) else {"result": result}
+        normalized["success"] = common["success"]
         if isinstance(result, str):
-            return {"success": True, "message": result, "result": result}
-        return cls._normalize_execution_result(result)
+            normalized["message"] = result
+        if common["error"] and not normalized.get("error"):
+            normalized["error"] = common["error"]
+        return normalized
+
+    @staticmethod
+    def _unmet_preconditions_of(action_info: Any, state: Dict[str, Any]) -> List[Dict[str, str]]:
+        """Precondiciones de la accion que no se cumplen, si el registro sabe decirlas."""
+        reporter = getattr(action_info, "unmet_preconditions", None)
+        if not callable(reporter):
+            return []
+        try:
+            unmet = reporter(state)
+        except Exception as exc:
+            logger.warning("[TASK_EXECUTOR] No se pudieron detallar las precondiciones: %s", exc)
+            return []
+        return list(unmet) if isinstance(unmet, list) else []
 
     @staticmethod
     def _attach_declared_effects(action_info: Any, state: Dict[str, Any], normalized: Dict[str, Any]) -> None:
@@ -755,8 +793,18 @@ class TaskExecutor:
             if registered:
                 try:
                     if not registry.can_execute(action_name, runtime_parameters, state=state):
-                        return {"success": False, "error": f"Precondiciones o par\u00e1metros no v\u00e1lidos para: {action_name}", "execution_attempted": False}
+                        failure = {"success": False, "error": f"Precondiciones o par\u00e1metros no v\u00e1lidos para: {action_name}", "execution_attempted": False}
+                        unmet = self._unmet_preconditions_of(registered, state)
+                        if unmet:
+                            failure["preconditions_unmet"] = unmet
+                            failure["error"] += " (" + ", ".join(item["condition"] for item in unmet) + ")"
+                        return failure
                     raw_result = registry.execute_action(action_name, runtime_parameters)
+                    verifier = getattr(registered, "verify_success", None)
+                    if callable(verifier) and not verifier(raw_result, **runtime_parameters):
+                        # Sin verificacion positiva no hay efectos ni estado nuevo.
+                        return {"success": False, "error": f"Acci\u00f3n ejecutada pero no verificada: {action_name}",
+                                "action": action_name, "execution_attempted": True}
                     normalized = self._normalize_registered_result(raw_result)
                     normalized.setdefault("action", action_name)
                     normalized["execution_attempted"] = True
@@ -926,7 +974,7 @@ class TaskExecutor:
                 if not registry.can_execute(str(fallback_action), parameters, state=current_state):
                     return {"success": False, "error": "Fallback no disponible en el estado actual"}
                 raw_result = registry.execute_action(str(fallback_action), parameters)
-                normalized = self._normalize_execution_result(raw_result)
+                normalized = self._normalize_registered_result(raw_result)
                 normalized.update({"fallback": True, "execution_attempted": True})
                 return normalized
         except Exception as exc:
@@ -965,7 +1013,7 @@ class TaskExecutor:
     def _execute_resolve_entity(self, **kwargs: Any) -> Dict[str, Any]:
         """Resuelve una entidad usando el resolver de memoria real."""
         try:
-            from src.memory.entity_resolver import entity_resolver, ResolutionContext
+            from src.memory.entity_resolver import ResolutionContext, get_entity_resolver
             entity_name = kwargs.get("entity", kwargs.get("entity_name", ""))
             entity_type = kwargs.get("entity_type")
             if not entity_name:
@@ -977,11 +1025,11 @@ class TaskExecutor:
                 user_preferences=self._get_user_preferences(),
                 session_info=self._get_session_info(),
             )
-            resolution = entity_resolver.resolve_entity(entity_name, context=context, entity_type=entity_type)
+            resolution = get_entity_resolver().resolve_entity(entity_name, context=context, entity_type=entity_type)
             entity = getattr(resolution, "entity", None)
-            if entity is None:
+            # Una entidad temporal o ambigua no es una entidad resuelta.
+            if entity is None or not getattr(resolution, "is_resolved", False):
                 return {"success": False, "error": f"No se pudo resolver la entidad: {entity_name}", "execution_attempted": True}
-            self._update_world_state_with_entity(resolution)
             entity_data = {
                 "id": getattr(entity, "id", None),
                 "name": getattr(entity, "name", entity_name),
@@ -1012,8 +1060,9 @@ class TaskExecutor:
 
     def _get_conversation_history(self) -> List[Dict[str, Any]]:
         try:
-            from src.memory.storage import MemoryManager
-            memories = MemoryManager().get_conversational_memory(limit=10)
+            from src.memory.storage import get_memory_manager
+            # La memoria compartida: otra instancia tendria su propia cache.
+            memories = get_memory_manager().get_conversational_memory(limit=10)
             return [{
                 "message": getattr(memory, "message", None),
                 "response": getattr(memory, "response", None),
@@ -1028,51 +1077,27 @@ class TaskExecutor:
         return self.execution_context.get("current_intent")
 
     def _get_recent_entities(self) -> List[str]:
-        try:
-            from src.memory.storage import MemoryManager
-            world_state = MemoryManager().get_world_state()
-            recent = getattr(world_state, "last_actions", [])
-            return list(recent) if isinstance(recent, (list, tuple, set)) else []
-        except Exception as exc:
-            logger.warning("[TASK_EXECUTOR] No se pudieron obtener entidades recientes: %s", exc)
-            return []
+        """Ids de las entidades de las ultimas conversaciones, la mas reciente primero."""
+        recent: List[str] = []
+        for entry in reversed(self._get_conversation_history()):
+            for entity_id in entry.get("entities") or []:
+                if isinstance(entity_id, str) and entity_id not in recent:
+                    recent.append(entity_id)
+        return recent
 
     def _get_user_preferences(self) -> Dict[str, Any]:
         try:
-            from src.memory.storage import MemoryManager, MemoryType
-            preferences = MemoryManager().storage.load(MemoryType.DOMAIN_KNOWLEDGE)
-            return dict(preferences.get("user_preferences", {})) if isinstance(preferences, dict) else {}
+            from src.memory.storage import DEFAULT_USER_ID, get_memory_manager
+            return {
+                preference.preference_key: preference.preference_value
+                for preference in get_memory_manager().get_user_preferences(DEFAULT_USER_ID, "general")
+            }
         except Exception as exc:
             logger.warning("[TASK_EXECUTOR] No se pudieron obtener preferencias: %s", exc)
             return {}
 
     def _get_session_info(self) -> Dict[str, Any]:
         return {"session_id": self.execution_context.get("session_id", "current_session"), "timestamp": time.time()}
-
-    def _update_world_state_with_entity(self, resolution: Any) -> None:
-        try:
-            from src.memory.storage import MemoryManager
-            manager = MemoryManager()
-            entity = resolution.entity
-            entity_id = getattr(entity, "id", None)
-            if entity_id is None:
-                return
-            if not manager.get_entity(entity_id):
-                manager.save_entity(entity)
-            state = manager.get_world_state()
-            resolved = getattr(state, "resolved_entities", None)
-            if not isinstance(resolved, dict):
-                resolved = {}
-                setattr(state, "resolved_entities", resolved)
-            resolved[entity_id] = {
-                "name": getattr(entity, "name", None),
-                "type": getattr(entity, "type", None),
-                "resolved_at": datetime.now().isoformat(),
-                "confidence": getattr(resolution, "confidence", None),
-            }
-            manager.save_world_state(state)
-        except Exception as exc:
-            logger.warning("[TASK_EXECUTOR] No se pudo actualizar WorldState: %s", exc)
 
     def _execute_sequential(self, tasks: List[Task], current_state: Dict[str, Any]) -> List[TaskExecutionResult]:
         results: List[TaskExecutionResult] = []
@@ -1101,6 +1126,9 @@ class TaskExecutor:
 
         def run_isolated(task: Task) -> Tuple[TaskExecutionResult, Dict[str, Any]]:
             worker = TaskExecutor(config=self.config)
+            # La cancelacion de quien lanza llega tambien a los trabajadores.
+            worker._cancel_event = self._cancel_event
+            worker._cancel_reason = self._cancel_reason
             result = worker.execute_task(task, dict(current_state or {}))
             return result, worker.get_execution_statistics()
 
@@ -1124,14 +1152,15 @@ class TaskExecutor:
             if self._should_execute_conditionally(task, state):
                 result = self.execute_task(task, state)
                 results.append(result)
-                if result.status == TaskStatus.FAILED:
+                if result.status in (TaskStatus.FAILED, TaskStatus.ABORTED):
                     break
                 if result.new_state:
                     state = dict(result.new_state)
             else:
-                # ABORTED distingue una rama omitida de una tarea realmente ejecutada.
+                # SKIPPED: rama omitida por su condicion. ABORTED queda para las
+                # cancelaciones, que quien agrega resultados trata como fallo.
                 results.append(TaskExecutionResult(
-                    task_id=task.id, status=TaskStatus.ABORTED,
+                    task_id=task.id, status=TaskStatus.SKIPPED,
                     result={"message": "Tarea omitida por condici\u00f3n", "skipped": True},
                     execution_time=0.0, new_state=dict(state),
                 ))
@@ -1143,7 +1172,7 @@ class TaskExecutor:
         for task in tasks:
             result = self.execute_task_with_retry(task, state)
             results.append(result)
-            if result.status == TaskStatus.FAILED:
+            if result.status in (TaskStatus.FAILED, TaskStatus.ABORTED):
                 break
             if result.new_state:
                 state = dict(result.new_state)

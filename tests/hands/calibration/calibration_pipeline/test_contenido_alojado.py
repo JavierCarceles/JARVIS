@@ -15,11 +15,23 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from src.hands.calibration.calibration_pipeline import CalibrationReport, UICalibrationPipeline
+from src.desktop.accessibility_model import AccessibilityNode, AccessibilityTree
+from src.hands.calibration.calibration_pipeline import (
+    CalibrationReport,
+    UICalibrationPipeline,
+    _actionable_controls,
+)
 
 
-def _nodo(accionable=True):
-    return SimpleNamespace(enabled=accionable, actions=["invoke"] if accionable else [], native_patterns=[])
+def _nodo(indice, accionable=True, rol="Button", padre=None):
+    return AccessibilityNode(
+        node_id="n%d" % indice, control_type=rol.lower(), native_role=rol, enabled=accionable,
+        actions=["invoke"] if accionable else [], parent_id=padre, depth=1,
+    )
+
+
+def _arbol(nodos):
+    return AccessibilityTree(window_id=7, pid=70, source="uia", nodes=nodos)
 
 
 class _AdaptadorArbol:
@@ -32,8 +44,9 @@ class _AdaptadorArbol:
     def get_accessibility_tree(self, window_id, pid=None):
         indice = min(self.lecturas, len(self.secuencia) - 1)
         self.lecturas += 1
-        nodos = [_nodo() for _ in range(self.secuencia[indice])] + [_nodo(False)]
-        return SimpleNamespace(ok=True, value=SimpleNamespace(nodes=nodos), error=None)
+        controles = self.secuencia[indice]
+        nodos = [_nodo(n) for n in range(controles)] + [_nodo(controles, accionable=False)]
+        return SimpleNamespace(ok=True, value=_arbol(nodos), error=None)
 
 
 def _ventana(identidad):
@@ -74,6 +87,14 @@ class TestContenidoAlojado(unittest.TestCase):
         self.assertFalse(listo)
         self.assertFalse(informe.metrics["hosted_content"]["ready"])
         self.assertTrue(any("no mostro contenido" in aviso for aviso in informe.warnings))
+
+    def test_el_marco_de_la_ventana_no_cuenta_como_contenido(self):
+        """Cerrar, minimizar, maximizar y el menu Sistema los da Windows en cualquier ventana."""
+        marco = [_nodo(0, rol="TitleBar"), _nodo(1, rol="MenuBar", padre="n0"), _nodo(2, rol="MenuItem", padre="n1")]
+        marco += [_nodo(n, padre="n0") for n in (3, 4, 5)]
+
+        self.assertEqual(_actionable_controls(_arbol(marco)), 0)
+        self.assertEqual(_actionable_controls(_arbol(marco + [_nodo(6)])), 1)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ Todo el trabajo sobre ficheros usa directorios temporales (tmp_path).
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Dict
 from unittest.mock import MagicMock
 
@@ -131,11 +132,13 @@ def _real_app_knowledge(
 class TestCheckApplicationAvailableReal:
     """Verifica que _check_application_available funciona con rutas reales."""
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="notepad.exe solo existe en Windows")
     def test_notepad_exe_disponible(self):
         """notepad.exe existe en el sistema y es detectable."""
         app = _real_app_knowledge("Notepad", executable="notepad.exe")
         assert _check_application_available(app) is True
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="calc.exe solo existe en Windows")
     def test_calc_exe_disponible(self):
         """calc.exe existe en el sistema y es detectable."""
         app = _real_app_knowledge("Calculator", executable="calc.exe")
@@ -286,7 +289,7 @@ class TestApplicationKnowledgeReal:
 
     def test_is_capability_available_true_con_ejecutable_real(self):
         """is_capability_available True cuando capacidad declarada y app disponible."""
-        app = _real_app_knowledge("Notepad", executable="notepad.exe")
+        app = _real_app_knowledge("Notepad", executable=sys.executable)
         assert app.is_available() is True
         assert app.is_capability_available(ApplicationCapability.OPEN) is True
         assert app.is_capability_available(ApplicationCapability.CLICK) is True
@@ -549,8 +552,8 @@ class TestFlujoCompletoReal:
         app = manager.register_discovered_application(
             name="AppDePrueba",
             type="utility",
-            executable="notepad.exe",
-            observed_facts={"exe_path": r"C:\Windows\system32\notepad.exe"},
+            executable=sys.executable,
+            observed_facts={"exe_path": sys.executable},
             capabilities=[
                 ApplicationCapabilityDef(
                     capability=ApplicationCapability.OPEN,
@@ -581,7 +584,7 @@ class TestFlujoCompletoReal:
         # 2. La capacidad OPEN esta declarada
         assert app.is_capable(ApplicationCapability.OPEN) is True
 
-        # 3. El ejecutable real (notepad.exe) esta disponible
+        # 3. El ejecutable real esta disponible
         assert app.is_available() is True
         assert app.is_capability_available(ApplicationCapability.OPEN) is True
 

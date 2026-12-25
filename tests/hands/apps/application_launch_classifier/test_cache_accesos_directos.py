@@ -129,6 +129,28 @@ class TestResolverTargetsPorLotes:
         assert set(resultado) == set(rutas) | {inexistente}
         assert resultado[inexistente] is None
 
+    def test_un_acceso_directo_ya_resuelto_no_se_vuelve_a_resolver(self, tmp_path, monkeypatch):
+        """Abrir un programa lo mira varias veces y cada una costaba un PowerShell."""
+        lnk, destino = _lnk(tmp_path), tmp_path / "editor.exe"
+        destino.write_bytes(b"MZ")
+        consultas = []
+
+        def falso(rutas, **_opciones):
+            consultas.append(rutas)
+            return {ruta: None if len(consultas) == 1 else str(destino) for ruta in rutas}
+
+        monkeypatch.setattr(modulo, "resolver_targets_accesos_directos", falso)
+
+        assert modulo.resolver_target_acceso_directo(str(lnk)) is None  # un fallo no se recuerda
+        assert modulo.resolver_target_acceso_directo(str(lnk)) == str(destino)
+        assert modulo.resolver_target_acceso_directo(str(lnk)) == str(destino)
+        assert len(consultas) == 2
+
+        os.utime(lnk, (1, 1))  # alguien lo ha cambiado
+        assert modulo.resolver_target_acceso_directo(str(lnk)) == str(destino)
+        assert len(consultas) == 3
+        assert modulo.resolver_target_acceso_directo(str(tmp_path / "no_existe.lnk")) is None
+
     @pytest.mark.skipif(os.name != "nt", reason="PowerShell y WScript.Shell solo en Windows (excepcion (a))")
     def test_powershell_real_resuelve_acceso_directo_creado(self, tmp_path):
         """Crea un .lnk real con WScript.Shell hacia notepad.exe (ruta con un
@@ -154,3 +176,5 @@ class TestResolverTargetsPorLotes:
         resultado = resolver_targets_accesos_directos([str(lnk)])
         assert resultado[str(lnk)] is not None
         assert os.path.normcase(resultado[str(lnk)]) == os.path.normcase(notepad)
+        # De uno en uno, que es como lo comprueba el preflight antes de abrirlo.
+        assert os.path.normcase(modulo.resolver_target_acceso_directo(str(lnk)) or "") == os.path.normcase(notepad)

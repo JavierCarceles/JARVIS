@@ -106,6 +106,10 @@ class TestHistorial:
             "pregunta 4", "respuesta 4",
         ]
 
+    def test_lo_que_se_dicta_no_queda_en_el_historial(self, memoria, tmp_path):
+        memoria.save_conversation("escribe mi clave es 1234", "No se pudo escribir el texto")
+        assert [e["content"] for e in _historial(tmp_path)] == ["escribe ...", "No se pudo escribir el texto"]
+
     def test_historial_duplicado_antiguo_se_limpia(self, memoria, tmp_path):
         memoria.save_conversation("hola", "que tal")
         fichero = tmp_path / "data" / "conversational_memory.json"

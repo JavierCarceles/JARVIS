@@ -76,11 +76,11 @@ class ErrorCode:
     PROCESS_NOT_FOUND = "process_not_found"
     WINDOW_NOT_FOUND = "window_not_found"
     TIMEOUT = "timeout"
-    ALREADY_OPEN_REQUIRES_CLOSED = "already_open_requires_closed"
     NOT_CALIBRABLE = "not_calibrable"
     CALIBRATION_FAILED = "calibration_failed"
     VERIFICATION_FAILED = "verification_failed"
     RETRY_LIMIT = "retry_limit"
+    CANCELLED = "cancelled"
     INTERNAL = "internal"
 
 
@@ -271,6 +271,8 @@ class OperationFailed(RuntimeError):
     def __init__(self, error: OperationError) -> None:
         super().__init__(error.user_message())
         self.error = error
+        # Nombre con el que los ejecutores buscan el error estructurado.
+        self.operation_error = error
 
 
 NEXT_STEP_NONE = "none"

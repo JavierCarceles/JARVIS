@@ -33,6 +33,7 @@ reconstruidas carecen de la clave ``capabilities``).
 """
 
 import json
+import sys
 
 import pytest
 
@@ -195,7 +196,7 @@ class TestModelAbsentCapabilities:
     """Una ApplicationKnowledge sin capabilities declaradas: todo ausente."""
 
     def test_app_with_no_capabilities_is_not_capable(self):
-        app = _app("NoCapApp", executable="python", capabilities=[])
+        app = _app("NoCapApp", executable=sys.executable, capabilities=[])
         assert app.capabilities == []
         assert app.is_capable(ApplicationCapability.OPEN) is False
         assert app.get_capability("open") is None
@@ -203,7 +204,7 @@ class TestModelAbsentCapabilities:
 
     def test_app_with_partial_capabilities_lacks_others(self):
         """NAVIGATE declarada -> True; OPEN ausente para esta app -> False."""
-        app = _app("PartialApp", executable="python",
+        app = _app("PartialApp", executable=sys.executable,
                    capabilities=[_make_cap(capability=ApplicationCapability.NAVIGATE)])
         assert app.is_capable(ApplicationCapability.NAVIGATE) is True
         # OPEN esta ausente para esta app concreta (aunque exista en el Enum).
@@ -211,13 +212,13 @@ class TestModelAbsentCapabilities:
         assert app.is_capability_available(ApplicationCapability.OPEN) is False
 
     def test_absent_capability_does_not_match_get_capability(self):
-        app = _app("NoCapApp", executable="python", capabilities=[])
+        app = _app("NoCapApp", executable=sys.executable, capabilities=[])
         assert app.get_capability("navigate") is None
         assert app.get_capability("zoom") is None
 
     def test_available_app_without_capabilities(self):
         """App disponible pero con capabilities ausentes."""
-        app = _app("AvailNoCap", executable="python", capabilities=[])
+        app = _app("AvailNoCap", executable=sys.executable, capabilities=[])
         assert app.is_available() is True
         assert app.is_capable(ApplicationCapability.OPEN) is False
         assert app.is_capability_available(ApplicationCapability.OPEN) is False
@@ -381,14 +382,14 @@ class TestIntegratorAbsentCapability:
         self.integrator = _make_integrator_with_manager(self.manager)
 
     def test_absent_capability_not_capable_on_known_app(self):
-        app = _app("KnownNoCap", executable="python", capabilities=[])
+        app = _app("KnownNoCap", executable=sys.executable, capabilities=[])
         self.manager.applications["knownnocap"] = app
         assert self.integrator.is_application_capable("knownnocap", ApplicationCapability.OPEN) is False
         assert self.integrator.is_capability_available("knownnocap", ApplicationCapability.OPEN) is False
         assert self.integrator.get_application_capabilities("knownnocap") == {}
 
     def test_known_app_with_partial_capabilities(self):
-        app = _app("Partial", executable="python",
+        app = _app("Partial", executable=sys.executable,
                    capabilities=[_make_cap(ApplicationCapability.SEARCH)])
         self.manager.applications["partial"] = app
         assert self.integrator.is_application_capable("partial", ApplicationCapability.SEARCH) is True

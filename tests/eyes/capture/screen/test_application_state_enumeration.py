@@ -12,29 +12,29 @@ para que las hojas siguientes de la fase 3.4 (3.4.1.2, 3.4.1.3) las resuelvan.
 
 Capas inspeccionadas:
 
-A. **Percepci\u00F3n** (\`src/eyes/capture/screen.py\`): \
-   \`ApplicationState\` Enum (5 miembros: closed, open, active, minimized,
+A. **Percepci\u00F3n** (`src/eyes/capture/screen.py`): \
+   `ApplicationState` Enum (5 miembros: closed, open, active, minimized,
    maximized). Usado por Vision/Screen para clasificar el estado visual de una
    ventana.
 
-B. **Conocimiento de aplicaciones / planificaci\u00F3n** (\`src/hands/apps/applications_core.py\`): \
-   \`ApplicationState\` Enum (8 miembros: closed, open, active, inactive,
-   loading, ready, error, background). Usado por \`ApplicationKnowledge.states\`
-   y \`default_state\`.
+B. **Conocimiento de aplicaciones / planificaci\u00F3n** (`src/hands/apps/applications_core.py`): \
+   `ApplicationState` Enum (8 miembros: closed, open, active, inactive,
+   loading, ready, error, background). Usado por `ApplicationKnowledge.states`
+   y `default_state`.
 
-C. **Datos de conocimiento** (\`data/knowledge/applications.json\`): \
+C. **Datos de conocimiento** (`data/knowledge/applications.json`): \
    diccionario por-app de flags booleanos (open, active, maximized, focused,
    playing, streaming, recording).
 
-D. **Datos de capacidades** (\`data/knowledge/capabilities.json\`): \
-   \`required_state\` y \`effects\` como \u00E1tomos de estado para la
+D. **Datos de capacidades** (`data/knowledge/capabilities.json`): \
+   `required_state` y `effects` como \u00E1tomos de estado para la
    planificaci\u00F3n.
 
-E. **Grafo planificador** (\`src/hands/planner/graph.py\` \`GraphBuilder\`): \
-   claves de hechos de estado codificadas en \`build_navigation_graph\` y
-   \`build_application_graph\`.
+E. **Grafo planificador** (`src/hands/planner/graph.py` `GraphBuilder`): \
+   claves de hechos de estado codificadas en `build_navigation_graph` y
+   `build_application_graph`.
 
-DISCREPANCIA PRINCIPAL (D-STATE-TWO-ENUMS): existe dos \`ApplicationState\`
+DISCREPANCIA PRINCIPAL (D-STATE-TWO-ENUMS): existe dos `ApplicationState`
 Enum con el mismo nombre pero miembros distintos (solo 3 se superponen). No
 hay import-crossing en producci\u00F3n: cada capa usa su propio enum.
 
@@ -161,7 +161,7 @@ class TestStateEnumDiscrepancy:
 # ---------------------------------------------------------------------------
 
 class TestDataApplicationStates:
-    """Verifica el diccionario \`states\` booleano por aplicaci\u00F3n en
+    """Verifica el diccionario `states` booleano por aplicaci\u00F3n en
     data/knowledge/applications.json."""
 
     def test_applications_json_states_exist_for_known_apps(self):

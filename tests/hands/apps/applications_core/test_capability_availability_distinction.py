@@ -109,7 +109,7 @@ class TestApplicationKnowledgeIsAvailable:
     def test_available_with_real_executable(self):
         """Una app cuyo ejecutable existe en el PATH esta disponible."""
         app = _make_app_with_executable(
-            executable="python", url=None
+            executable=sys.executable, url=None
         )
         assert app.is_available() is True
 
@@ -153,7 +153,7 @@ class TestApplicationKnowledgeIsCapabilityAvailable:
     def test_available_and_declared(self):
         """App disponible + capability declarada -> disponible."""
         app = _make_app_with_executable(
-            executable="python",
+            executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         assert app.is_capable(ApplicationCapability.OPEN) is True
@@ -177,7 +177,7 @@ class TestApplicationKnowledgeIsCapabilityAvailable:
     def test_available_but_not_declared(self):
         """App disponible pero capability no declarada -> no disponible."""
         app = _make_app_with_executable(
-            executable="python",
+            executable=sys.executable,
             capabilities=[],  # no capabilities declared
         )
         assert app.is_capable(ApplicationCapability.OPEN) is False
@@ -194,7 +194,7 @@ class TestApplicationKnowledgeIsCapabilityAvailable:
     def test_declared_capability_specific(self):
         """is_capability_available respeta la capability especifica."""
         app = _make_app_with_executable(
-            executable="python",
+            executable=sys.executable,
             capabilities=[_make_open_cap(capability=ApplicationCapability.OPEN)],
         )
         assert app.is_capability_available(ApplicationCapability.OPEN) is True
@@ -213,7 +213,7 @@ class TestApplicationManagerAvailability:
 
     def test_is_application_available_true(self):
         app = _make_app_with_executable(
-            "AvailApp", "utility", executable="python",
+            "AvailApp", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         self.manager.applications["availapp"] = app
@@ -233,7 +233,7 @@ class TestApplicationManagerAvailability:
 
     def test_is_capability_available_true(self):
         app = _make_app_with_executable(
-            "AvailApp", "utility", executable="python",
+            "AvailApp", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         self.manager.applications["availapp"] = app
@@ -260,7 +260,7 @@ class TestApplicationManagerAvailability:
 
     def test_is_capability_available_not_declared(self):
         app = _make_app_with_executable(
-            "AvailNoCap", "utility", executable="python",
+            "AvailNoCap", "utility", executable=sys.executable,
             capabilities=[_make_open_cap(capability=ApplicationCapability.SEARCH)],
         )
         self.manager.applications["availnocap"] = app
@@ -275,7 +275,7 @@ class TestApplicationManagerAvailability:
 
     def test_is_capability_available_with_invalid_enum(self):
         app = _make_app_with_executable(
-            "AvailApp", "utility", executable="python",
+            "AvailApp", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         self.manager.applications["availapp"] = app
@@ -332,7 +332,7 @@ class TestIntegratorAvailability:
 
     def test_is_application_available_delegates_to_model(self):
         app = _make_app_with_executable(
-            "AvailApp", "utility", executable="python",
+            "AvailApp", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         self.manager.applications["availapp"] = app
@@ -352,7 +352,7 @@ class TestIntegratorAvailability:
 
     def test_is_capability_available_true(self):
         app = _make_app_with_executable(
-            "AvailApp", "utility", executable="python",
+            "AvailApp", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         self.manager.applications["availapp"] = app
@@ -379,7 +379,7 @@ class TestIntegratorAvailability:
 
     def test_is_capability_available_not_declared(self):
         app = _make_app_with_executable(
-            "AvailNoCap", "utility", executable="python",
+            "AvailNoCap", "utility", executable=sys.executable,
             capabilities=[_make_open_cap(capability=ApplicationCapability.SEARCH)],
         )
         self.manager.applications["availnocap"] = app
@@ -427,7 +427,7 @@ class TestDeclaredVsAvailableDistinction:
         """App disponible y con capability declarada: ambas True."""
         manager = _make_minimal_manager()
         app = _make_app_with_executable(
-            "AvailCap", "utility", executable="python",
+            "AvailCap", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         manager.applications["availcap"] = app
@@ -452,7 +452,7 @@ class TestGetApplicationKnowledgeIncludesAvailability:
     def test_get_application_knowledge_has_available_key(self):
         manager = _make_minimal_manager()
         app = _make_app_with_executable(
-            "AvailApp", "utility", executable="python",
+            "AvailApp", "utility", executable=sys.executable,
             capabilities=[_make_open_cap()],
         )
         manager.applications["availapp"] = app

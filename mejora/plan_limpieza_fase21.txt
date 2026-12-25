@@ -1,0 +1,55 @@
+FASE 21 - PLAN DE RETIRADA: PENDIENTE DE TU APROBACION
+Nada de esta lista se ha borrado. El roadmap (21.15.11 y 21.16.11) pide tu visto bueno antes de retirar ficheros.
+
+Los 35 ficheros estan en git y sin cambios: se recuperan con
+    git checkout <commit anterior> -- <ruta>
+Ninguno se carga al arrancar JARVIS, ninguna accion ni ningun script los usa. Se ha comprobado leyendo todos los
+imports, las cargas por nombre, los scripts, los .bat y los README (no se ha ejecutado nada). Son unas 14.300 lineas.
+No quitarlos no estropea nada: solo hacen el proyecto mas dificil de leer.
+
+GRUPO 1 - Restos de depuracion y pruebas que no comprueban nada (8). Riesgo minimo.
+  tests/hands/launch/_tmp_all_windows.py          script suelto, supone un monitor de 3840 px
+  tests/hands/launch/_tmp_vscode_windows.py       script suelto
+  tests/hands/launch/_tmp_vscode_rect.py          script suelto, busca el PID fijo 26964
+  tests/hands/launch/_tmp_ciclo_3_8_5_6_6.py      sustituido por test_ciclo_completo_apertura_cerrar_entorno_real.py
+  tests/experimental/contextual_adaptation_engine/test_direct.py   0 comprobaciones
+  tests/experimental/contextual_adaptation_engine/test_final.py    0 comprobaciones, copia exacta del anterior
+  tests/experimental/contextual_adaptation_engine/test_simple.py   0 comprobaciones
+  tests/experimental/test_adaptive_goal_system.py                  fichero vacio
+
+GRUPO 2 - Calibradores antiguos de Edge, Firefox y ventanas (10). Abrir y calibrar Edge o Firefox ya va por la via comun.
+  src/hands/browsers/edge/__init__.py, edge.py, calibrator_edge.py
+  src/hands/browsers/firefox/__init__.py, firefox.py, calibrator_firefox.py
+  src/hands/apps/windows/__init__.py, windows.py, calibrator_windows.py
+  tests/hands/apps/windows/test_window_verification.py
+  Va con ellos: delegate_legacy_calibration (calibration_pipeline.py) y sus pruebas de test_integracion_pipeline_unico.py.
+
+GRUPO 3 - Piezas del planificador que nadie usa (4).
+  src/hands/planner/goal_state_mapper.py
+  src/hands/planner/planner_integration.py
+  src/hands/planner/optimization_config.py
+  memoria/optimization_config_documentation.txt
+  Va con ellos: sus 14 nombres de la tabla _LAZY_EXPORTS de src/hands/planner/__init__.py.
+
+GRUPO 4 - Modulos experimentales sin prueba ni uso (13), solo se importan entre ellos.
+  src/experimental/: alert_system.py, app_utils.py, circuit_breaker.py, error_dashboard.py, error_recovery.py,
+  health_checker.py, health_monitor.py, log_integration.py, metrics_collector.py, monitoring_dashboard.py,
+  optimization_orchestrator.py, optimization_system.py, recovery_strategies.py
+
+GRUPO 5 - Codigo sin uso dentro de src/memory/conversation.py (no es un fichero entero).
+  parse_user_input, _extract_intention, _create_goal_from_intention, create_plan_from_goal, add_user_message, create_node,
+  create_task, get_applicable_nodes, record_command_usage, _check_achieved_goals (llama a metodos de Goal que no existen),
+  y en DomainMemory: get_capability_definition, add_knowledge_update, record_user_interaction, get_preferred_application,
+  get_suggested_entities, reason_about_entities. El cerebro (src/brain) hace hoy ese trabajo.
+
+SE QUEDAN, Y POR QUE
+  src/experimental/ (los otros 17 modulos) y sus pruebas: el roadmap nombra esas pruebas en las fases 17 a 20 y 22.
+  data/system_inventory_sample.sqlite3 (99 MB): lo subiste a proposito como ejemplo; quitarlo no reduce el historial de git.
+  gestor_errores_cometidos.py, contextual_adaptation_audit.py y 17 scripts manuales de tests: se pueden lanzar a mano.
+  Librerias pytest-cov, black, flake8 y requests: el codigo no las usa, pero pueden ser parte de tu entorno.
+
+PARA DECIDIR HACEN FALTA DATOS DE WINDOWS
+  venv/, logs/, temp/, mezcladatos/, copias *.bak_import y variantes de modelos solo estan en tu Windows. La prueba global
+  ejecuta alli scripts/inventario_proyecto.py (solo lee) y deja el resumen en su resultado.
+
+COMO APROBARLO: dime "retira los grupos 1 a 5" (o los que quieras). Los quito de uno en uno con sus ediciones.

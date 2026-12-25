@@ -66,6 +66,7 @@ from src.desktop.platform_contract import (
     Capability,
     CapabilityStatus,
     DisplayInfo,
+    PermissionKind,
     Rect,
     WindowInfo,
 )
@@ -109,6 +110,17 @@ INTERACTION_NONE = "none"
 # Nombres normalizados de navegadores: si se reutiliza una ventana ya abierta
 # por el usuario se calibra en una pestana temporal.
 BROWSER_KEYS = ("chrome", "edge", "firefox", "brave", "opera", "vivaldi", "safari", "chromium")
+# Titulo de la ventana (normalizado con ``_app_key``) cuando delante hay una pestana en blanco.
+BLANK_TAB_PREFIXES = ("nueva_pestana", "pestana_nueva", "new_tab", "about_blank")
+BLANK_TAB_TITLES = frozenset({
+    "mozilla_firefox", "pagina_de_inicio", "start_page", "favoritos", "favorites", "sin_titulo", "untitled",
+    "inicio_rapido_opera", "speed_dial_opera",
+})
+
+# Mirando la captura, reconocer los controles de cada vista tarda decenas de segundos.
+VISUAL_EXPLORATION_SECONDS = 600.0
+# Comprobar los caminos del mapa reinicia la aplicacion por cada uno.
+PATH_VERIFICATION_SECONDS = 180.0
 
 
 def _now_iso() -> str:
@@ -120,6 +132,34 @@ def _app_key(name: Any) -> str:
     text = unicodedata.normalize("NFKD", str(name or "").strip().casefold())
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     return re.sub(r"_+", "_", re.sub(r"[^a-z0-9]+", "_", text)).strip("_")
+
+
+def _is_blank_tab(title: str) -> bool:
+    """El titulo de la ventana del navegador es el de una pestana recien abierta.
+
+    Solo una asi se cierra: que el titulo haya cambiado no basta, porque el de
+    una pagina del usuario cambia solo ("(1) WhatsApp" pasa a "(2) WhatsApp").
+    """
+    key = _app_key(title)
+    # Por palabras: "New tablet deals" no es una pestana nueva.
+    return key in BLANK_TAB_TITLES or any((key + "_").startswith(prefix + "_") for prefix in BLANK_TAB_PREFIXES)
+
+
+def _actionable_controls(tree: Any) -> int:
+    """Controles que se pueden accionar, sin los del marco de la ventana.
+
+    El marco de una ventana de Windows ya da seis (cerrar, minimizar, menu
+    Sistema...): contandolos, una aplicacion que no dice que controles tiene
+    pasaba por accesible y ni se miraba su captura.
+    """
+    from src.hands.calibration.ui_exploration import title_bar_nodes
+
+    frame = title_bar_nodes(tree)
+    # Enfocar y desplazar los admite casi cualquier panel: no hacen de el un control.
+    return sum(
+        1 for node in tree.nodes
+        if node.enabled and set(node.actions) - {"focus", "scroll"} and node.node_id not in frame
+    )
 
 
 def _to_plain(value: Any) -> Any:
@@ -269,10 +309,15 @@ class _RunContext:
     original_display_id: Optional[str] = None
     temp_files: List[str] = field(default_factory=list)
     browser_tab_open: bool = False
+    # Titulo de la ventana del navegador antes de abrir la pestana temporal: el de la pestana del usuario.
+    user_tab_title: str = ""
     initial_pointer: Optional[Tuple[float, float]] = None
     pointer_moved: bool = False
-    launch_outcome: Any = None
+    # Version de la aplicacion abierta ("" si no se sabe): va en el mapa.
+    app_version: str = ""
     topology_watcher: Any = None
+    # Ventana que el usuario tenia delante antes de abrir la aplicacion.
+    previous_foreground: Optional[WindowInfo] = None
 
 
 # ============================================================================
@@ -385,6 +430,23 @@ class UICalibrationPipeline:
         self.navigation_containers = navigation_containers
         self._lock = threading.Lock()
         self._wait_event = threading.Event()
+        # Cancelacion de la calibracion en curso (12.2.5).
+        self._cancel_event = threading.Event()
+        self._active_explorer: Any = None
+
+    def cancel(self) -> None:
+        """Pide detener la calibracion en curso.
+
+        La etapa en marcha termina y la siguiente no empieza; la exploracion en
+        profundidad se detiene en su siguiente paso. Despues se hace la limpieza
+        de siempre (cerrar la ventana que abrio JARVIS, restaurar la que
+        reutilizo). Si aun no se habia guardado, no queda perfil. Sin
+        calibracion en curso no hace nada: la siguiente empieza limpia.
+        """
+        self._cancel_event.set()
+        explorer = self._active_explorer
+        if explorer is not None:
+            explorer.request_stop()
 
     # ------------------------------------------------------------------
     # Dependencias perezosas
@@ -484,6 +546,7 @@ class UICalibrationPipeline:
         depth: str = DEPTH_SURFACE,
         branch_ref: Any = None,
         reuse_window: bool = True,
+        exploration_level: Optional[str] = None,
     ) -> CalibrationReport:
         """Calibra una aplicacion por el flujo unico y devuelve el informe.
 
@@ -499,6 +562,9 @@ class UICalibrationPipeline:
                 presupuesto) o ``"branch"`` (solo la rama de ``branch_ref``).
             reuse_window: reutiliza una ventana ya abierta (y la restaura al
                 terminar) en lugar de exigir una instancia nueva.
+            exploration_level: hasta donde explora en profundidad: "segura"
+                (menus y pestanas), "navegacion" (y listas de navegacion) o
+                "amplia" (y botones y enlaces). Por defecto, el del pipeline.
         """
         if policy not in (POLICY_PRODUCT, POLICY_TEST):
             raise ValueError("policy debe ser 'product' o 'test'")
@@ -506,16 +572,24 @@ class UICalibrationPipeline:
             raise ValueError("depth debe ser 'surface', 'deep' o 'branch'")
         if depth == DEPTH_BRANCH and not branch_ref:
             raise ValueError("depth='branch' requiere branch_ref")
+        from src.hands.calibration.ui_exploration import EXPLORATION_LEVELS, LEVEL_NAVIGATION, LEVEL_SAFE
+
+        level = exploration_level or (LEVEL_NAVIGATION if self.explore_navigation else LEVEL_SAFE)
+        if level not in EXPLORATION_LEVELS:
+            raise ValueError("exploration_level debe ser uno de: %s" % ", ".join(EXPLORATION_LEVELS))
 
         app_info = self._app_info(app)
         report = CalibrationReport(app_id=app_info["app_key"], app_name=app_info["name"])
         report.metrics["timings"] = {}
         report.metrics["policy"] = policy
         report.metrics["depth"] = depth
+        report.metrics["exploration_level"] = level
         ctx = _RunContext()
         started = time.monotonic()
 
         with self._lock:
+            # Una cancelacion pedida antes de empezar no era de esta calibracion.
+            self._cancel_event.clear()
             try:
                 self._run(app_info, report, ctx, monitor_reference, policy, depth, branch_ref, reuse_window)
             except _StageFailure as failure:
@@ -597,6 +671,17 @@ class UICalibrationPipeline:
 
     def _timed(self, report: CalibrationReport, stage: str, started: float) -> None:
         report.metrics["timings"][stage] = round(time.monotonic() - started, 3)
+        # Cancelada: la etapa siguiente no empieza. Una vez guardado el perfil
+        # ya no se da por cancelada: lo guardado se habia verificado.
+        if self._cancel_event.is_set() and stage not in (STAGE_PERSISTENCE, STAGE_EXPLORATION):
+            raise _StageFailure(stage, "calibracion cancelada")
+
+    @staticmethod
+    def _require_same_topology(ctx: _RunContext, topology: Any, stage: str, action: str) -> None:
+        """Detiene la calibracion si los monitores han cambiado antes de ``action``."""
+        watcher = ctx.topology_watcher
+        if watcher is not None and not watcher.assert_unchanged(topology.fingerprint):
+            raise _StageFailure(stage, "la topologia de monitores cambio antes de %s" % action)
 
     def _run(
         self,
@@ -629,17 +714,20 @@ class UICalibrationPipeline:
         self._timed(report, STAGE_MONITOR, t)
 
         t = time.monotonic()
-        if ctx.topology_watcher is not None and not ctx.topology_watcher.assert_unchanged(topology.fingerprint):
-            raise _StageFailure(STAGE_WINDOW, "la topologia de monitores cambio antes de preparar la ventana")
+        self._require_same_topology(ctx, topology, STAGE_WINDOW, "preparar la ventana")
         window = self._stage_prepare_window(adapter, window, display, topology)
         ctx.window = window
         report.window = self._window_summary(window)
         self._timed(report, STAGE_WINDOW, t)
 
         if not ctx.owned and self._is_browser(app_info["name"]):
-            ctx.browser_tab_open = self._open_temporary_tab(adapter, window)
-            if not ctx.browser_tab_open:
+            ctx.user_tab_title = self._window_title(adapter, window)
+            if not self._open_temporary_tab(adapter, window):
                 raise _StageFailure(STAGE_WINDOW, "no se pudo abrir la pestana temporal de calibracion")
+            # Solo si el titulo cambia consta que hay una pestana nueva que cerrar al acabar.
+            ctx.browser_tab_open = self._title_changed(adapter, window, ctx.user_tab_title)
+            if not ctx.browser_tab_open:
+                report.warnings.append("no consta que se abriera la pestana temporal: no se cerrara ninguna")
 
         capture_ok = caps.get(Capability.SCREEN_CAPTURE) == CapabilityStatus.DISPONIBLE
         access_ok = caps.get(Capability.ACCESSIBILITY_TREE) == CapabilityStatus.DISPONIBLE
@@ -649,7 +737,7 @@ class UICalibrationPipeline:
         self._timed(report, STAGE_STABILITY, t)
 
         t = time.monotonic()
-        self._stage_environment(adapter, window, report)
+        self._stage_environment(adapter, window, access_ok, report)
         self._timed(report, STAGE_ENVIRONMENT, t)
 
         from src.hands.detection.calibration_quality_gate import take_detection_snapshot
@@ -661,8 +749,7 @@ class UICalibrationPipeline:
         self._timed(report, STAGE_ACCESSIBILITY, t)
 
         t = time.monotonic()
-        if ctx.topology_watcher is not None and not ctx.topology_watcher.assert_unchanged(topology.fingerprint):
-            raise _StageFailure(STAGE_CAPTURE, "la topologia de monitores cambio antes de capturar")
+        self._require_same_topology(ctx, topology, STAGE_CAPTURE, "capturar")
         capture, image_path = self._stage_capture(adapter, window, capture_ok, ctx, report)
         self._timed(report, STAGE_CAPTURE, t)
 
@@ -686,14 +773,18 @@ class UICalibrationPipeline:
         self._timed(report, STAGE_FUSION, t)
 
         t = time.monotonic()
-        gate_result, window_rect_work = self._stage_quality_gate(
-            fused, window, transformer, work_space, capture, report
-        )
+        try:
+            gate_result, _ = self._stage_quality_gate(fused, window, transformer, work_space, capture, report)
+        except _StageFailure:
+            if depth == DEPTH_SURFACE or not self._explores_visually(access_ok, report):
+                raise
+            self._calibrate_by_visual_exploration(
+                app_info, window, depth, branch_ref, access_ok, report, ctx, display, topology)
+            return
         self._timed(report, STAGE_QUALITY_GATE, t)
 
         t = time.monotonic()
-        if ctx.topology_watcher is not None and not ctx.topology_watcher.assert_unchanged(topology.fingerprint):
-            raise _StageFailure(STAGE_POINTER, "la topologia de monitores cambio antes de verificar el puntero")
+        self._require_same_topology(ctx, topology, STAGE_POINTER, "verificar el puntero")
         records = self._stage_transform_and_verify(
             app_info, gate_result, transformer, work_space, window, display, snapshot, ctx, report
         )
@@ -709,7 +800,10 @@ class UICalibrationPipeline:
             report.stage_failed = STAGE_POINTER
             report.error = "ningun control supero la verificacion geometrica"
 
-        if depth in (DEPTH_DEEP, DEPTH_BRANCH):
+        if depth in (DEPTH_DEEP, DEPTH_BRANCH) and self._cancel_event.is_set():
+            report.exploration = {"aborted": True, "abort_reason": "calibracion cancelada"}
+            report.warnings.append("exploracion omitida: calibracion cancelada")
+        elif depth in (DEPTH_DEEP, DEPTH_BRANCH):
             t = time.monotonic()
             self._stage_exploration(
                 app_info, window, depth, branch_ref, access_ok, report,
@@ -800,11 +894,11 @@ class UICalibrationPipeline:
     def _stage_launch(
         self, app_info: Dict[str, Any], ctx: _RunContext, report: CalibrationReport, reuse_window: bool
     ) -> WindowInfo:
+        ctx.previous_foreground = self._foreground_before_launch()
         try:
             outcome = self.launcher.open(app_info["name"], timeout=self.launch_timeout)
         except Exception as exc:
             raise _StageFailure(STAGE_LAUNCH, "el lanzador fallo: %s" % exc)
-        ctx.launch_outcome = outcome
         if not _get(outcome, "success", False):
             error = _get(outcome, "error")
             raise _StageFailure(
@@ -818,6 +912,9 @@ class UICalibrationPipeline:
         reused = bool(_get(outcome, "reused_existing", False))
         if reused and not reuse_window:
             raise _StageFailure(STAGE_LAUNCH, "la aplicacion ya estaba abierta y no se permite reutilizarla")
+        from src.hands.apps.platform_launch import version_of
+
+        ctx.app_version = version_of(outcome)
         ctx.window = window
         ctx.owned = not reused
         report.launched_by_jarvis = not reused
@@ -829,6 +926,15 @@ class UICalibrationPipeline:
             ctx.original_display_id = _get(ctx.original_window, "display_id")
         report.evidence["launch"] = self._redact(_to_plain(_get(outcome, "evidence", {}) or {}))
         return window
+
+    def _foreground_before_launch(self) -> Optional[WindowInfo]:
+        """Ventana en primer plano antes de abrir nada, para devolversela al usuario al acabar."""
+        try:
+            result = self.adapter.get_foreground_window()
+        except Exception as exc:
+            logger.debug("[CALIBRATION-PIPELINE] no se pudo leer la ventana en primer plano: %s", exc)
+            return None
+        return result.value if _get(result, "ok", False) else None
 
     def _stage_monitor(
         self,
@@ -970,6 +1076,9 @@ class UICalibrationPipeline:
         res = adapter.maximize_window(wid)
         if not res.ok:
             raise _StageFailure(STAGE_WINDOW, "no se pudo maximizar la ventana: %s" % res.error)
+        # Una ventana de tamano fijo (Calculadora de macOS) no se maximiza: el
+        # adaptador la deja entera dentro del area util y se calibra asi.
+        resizable = bool((_get(res, "details", None) or {}).get("resizable", True))
         res = adapter.activate_window(wid)
         if not res.ok:
             raise _StageFailure(STAGE_WINDOW, "la ventana no quedo en primer plano: %s" % res.error)
@@ -991,7 +1100,7 @@ class UICalibrationPipeline:
         coverage = 0.0
         if frame is not None and display.work_area.area > 0:
             coverage = frame.intersection_area(display.work_area) / display.work_area.area
-        if not prepared.is_maximized and coverage < 0.9:
+        if resizable and not prepared.is_maximized and coverage < 0.9:
             raise _StageFailure(
                 STAGE_WINDOW,
                 "la ventana no quedo maximizada (cobertura del area util %.2f)" % coverage,
@@ -1079,10 +1188,7 @@ class UICalibrationPipeline:
         while True:
             res = adapter.get_accessibility_tree(int(window.window_id), pid=window.pid)
             if res.ok and res.value is not None:
-                accionables = sum(
-                    1 for n in res.value.nodes
-                    if getattr(n, "enabled", False) and (getattr(n, "actions", None) or getattr(n, "native_patterns", None))
-                )
+                accionables = _actionable_controls(res.value)
             if accionables >= self.min_accessible_controls or time.monotonic() >= limite:
                 break
             self._wait_event.wait(0.25)
@@ -1115,17 +1221,29 @@ class UICalibrationPipeline:
             self._wait_event.wait(poll)
         return False
 
-    def _stage_environment(self, adapter: Any, window: WindowInfo, report: CalibrationReport) -> None:
+    # Motivos que solo impiden capturar: con accesibilidad se calibra igual.
+    _CAPTURE_ONLY_REASONS = frozenset({
+        "permission_missing:%s" % PermissionKind.SCREEN_RECORDING.value,
+        "check_unknown:%s_permission" % PermissionKind.SCREEN_RECORDING.value,
+    })
+
+    def _stage_environment(
+        self, adapter: Any, window: WindowInfo, access_ok: bool, report: CalibrationReport
+    ) -> None:
         from src.hands.detection.calibration_quality_gate import check_interaction_environment
 
         check = check_interaction_environment(adapter, int(window.window_id))
         report.evidence["environment"] = _to_plain(_get(check, "environment"))
-        if not _get(check, "allowed", False):
+        reasons = list(_get(check, "reasons", []) or [])
+        blocking = [r for r in reasons if not (access_ok and r in self._CAPTURE_ONLY_REASONS)]
+        if blocking or not (reasons or _get(check, "allowed", False)):
             raise _StageFailure(
                 STAGE_ENVIRONMENT,
-                "el entorno no permite capturar ni interactuar: %s" % ", ".join(_get(check, "reasons", []) or []),
-                reasons=list(_get(check, "reasons", []) or []),
+                "el entorno no permite capturar ni interactuar: %s" % ", ".join(blocking),
+                reasons=blocking,
             )
+        if reasons:
+            report.warnings.append("sin captura de pantalla: se calibra solo con accesibilidad")
 
     def _stage_accessibility(self, adapter: Any, window: WindowInfo, access_ok: bool, report: CalibrationReport) -> Any:
         if not access_ok:
@@ -1170,6 +1288,7 @@ class UICalibrationPipeline:
     @staticmethod
     def _save_temp_png(capture: Any, ctx: _RunContext) -> Optional[str]:
         """Guarda la captura en un PNG temporal que se borra en la limpieza."""
+        path: Optional[str] = None
         try:
             import numpy as np
             from PIL import Image
@@ -1190,6 +1309,11 @@ class UICalibrationPipeline:
             return path
         except Exception as exc:
             logger.warning("[CALIBRATION-PIPELINE] no se pudo guardar la captura temporal: %s", exc)
+            if path is not None:
+                try:
+                    os.remove(path)
+                except OSError as cleanup_error:
+                    logger.debug("[CALIBRATION-PIPELINE] no se pudo borrar %s: %s", path, cleanup_error)
             return None
 
     # ------------------------------------------------------------------
@@ -1206,12 +1330,7 @@ class UICalibrationPipeline:
         transformer: Any,
         report: CalibrationReport,
     ) -> Tuple[List[Any], Any]:
-        from src.eyes.detection.visual_ui_detector_fusion import (
-            SOURCE_OMNIPARSER,
-            SOURCE_PADDLEOCR,
-            SOURCE_QWEN3VL,
-            SOURCE_UIA,
-        )
+        from src.eyes.detection.visual_ui_detector_fusion import SOURCE_UIA
         from src.hands.calibration.coordinate_spaces import CoordinateSpace
 
         work_space = CoordinateSpace["FRAME_PIXELS"] if capture is not None else CoordinateSpace[
@@ -1227,11 +1346,7 @@ class UICalibrationPipeline:
             counts[SOURCE_UIA] = len(access)
             detectors[SOURCE_UIA] = {"source": tree.source, "status": "used"}
 
-        accessible_actionable = sum(
-            1 for c in candidates
-            if (_get(c, "raw", {}) or {}).get("is_enabled")
-            and ((_get(c, "raw", {}) or {}).get("actions") or (_get(c, "raw", {}) or {}).get("patterns"))
-        )
+        accessible_actionable = _actionable_controls(tree) if tree is not None else 0
         if self.visual_detectors == "never":
             run_visual, visual_reason = False, "desactivada (visual_detectors=never)"
         elif self.visual_detectors == "always":
@@ -1251,32 +1366,11 @@ class UICalibrationPipeline:
         }
 
         if run_visual and capture is not None and image_path:
-            manifest = None
-            if self.use_optional_detectors:
-                try:
-                    manifest = self._detector_manifest()
-                except Exception as exc:
-                    report.warnings.append("manifiesto de detectores no disponible: %s" % exc)
-            available = set(manifest.available_sources()) if manifest is not None else set()
-            for source in ("qwen3vl", "omniparser", "paddleocr"):
-                entry = self._manifest_entry(manifest, source)
-                detectors[source] = {
-                    "status": _get(entry, "status", "no_comprobado"),
-                    "version": _get(entry, "version", ""),
-                    "model": _get(entry, "model", ""),
-                }
-            if self._manifest_has(available, "qwen3vl"):
-                found = self._qwen_candidates(app_info["name"], capture, image_path, window, report)
+            visual, visual_status = self._visual_candidates(app_info["name"], capture, image_path, window, report)
+            detectors.update(visual_status)
+            for source, found in visual.items():
                 candidates.extend(found)
-                counts[SOURCE_QWEN3VL] = len(found)
-            if self._manifest_has(available, "omniparser"):
-                found = self._omniparser_candidates(manifest, image_path, window, report)
-                candidates.extend(found)
-                counts[SOURCE_OMNIPARSER] = len(found)
-            if self._manifest_has(available, "paddleocr"):
-                found = self._paddleocr_candidates(manifest, image_path, window, report)
-                candidates.extend(found)
-                counts[SOURCE_PADDLEOCR] = len(found)
+                counts[source] = len(found)
 
         report.metrics["candidates_by_source"] = counts
         report.metrics["detectors"] = detectors
@@ -1284,6 +1378,40 @@ class UICalibrationPipeline:
         if not candidates:
             raise _StageFailure(STAGE_DETECTION, "ningun detector produjo candidatos")
         return candidates, work_space
+
+    def _visual_candidates(
+        self, app_name: str, capture: Any, image_path: str, window: WindowInfo, report: CalibrationReport
+    ) -> Tuple[Dict[str, List[Any]], Dict[str, Any]]:
+        """Candidatos de cada detector visual disponible y estado de todos ellos."""
+        from src.eyes.detection.visual_ui_detector_fusion import (
+            SOURCE_OMNIPARSER,
+            SOURCE_PADDLEOCR,
+            SOURCE_QWEN3VL,
+        )
+
+        manifest = None
+        if self.use_optional_detectors:
+            try:
+                manifest = self._detector_manifest()
+            except Exception as exc:
+                report.warnings.append("manifiesto de detectores no disponible: %s" % exc)
+        available = set(manifest.available_sources()) if manifest is not None else set()
+        status: Dict[str, Any] = {}
+        for source in ("qwen3vl", "omniparser", "paddleocr"):
+            entry = self._manifest_entry(manifest, source)
+            status[source] = {
+                "status": _get(entry, "status", "no_comprobado"),
+                "version": _get(entry, "version", ""),
+                "model": _get(entry, "model", ""),
+            }
+        found: Dict[str, List[Any]] = {}
+        if self._manifest_has(available, "qwen3vl"):
+            found[SOURCE_QWEN3VL] = self._qwen_candidates(app_name, capture, image_path, window, report)
+        if self._manifest_has(available, "omniparser"):
+            found[SOURCE_OMNIPARSER] = self._omniparser_candidates(manifest, image_path, window, report)
+        if self._manifest_has(available, "paddleocr"):
+            found[SOURCE_PADDLEOCR] = self._paddleocr_candidates(manifest, image_path, window, report)
+        return found, status
 
     @staticmethod
     def _manifest_has(available: set, prefix: str) -> bool:
@@ -2011,8 +2139,10 @@ class UICalibrationPipeline:
             topology_fingerprint=str(getattr(topology, "fingerprint", "") or ""),
             window_fingerprint=str(env.window_fingerprint()),
             display_id=display.display_id,
-            scale_factor=float(display.scale_factor),
-            dpi=int(display.dpi),
+            # Las de la ventana, que son las que compara la vigencia: una aplicacion que no
+            # se adapta a la escala del monitor tiene otras y su perfil nacia caducado.
+            scale_factor=float(display.scale_factor if env.scale_factor is None else env.scale_factor),
+            dpi=int(display.dpi if env.dpi is None else env.dpi),
             display_pixel_size=(int(display.pixel_width), int(display.pixel_height)),
             orientation=display.orientation,
             window_state="maximized" if window.is_maximized else "normal",
@@ -2049,17 +2179,40 @@ class UICalibrationPipeline:
                 while time.monotonic() < deadline:
                     res = adapter.get_window(int(current.window_id))
                     if not res.ok or res.value is None or not res.value.is_visible:
+                        ctx.window = None
                         break
                     self._wait_event.wait(0.2)
+                self._quit_own_app(app_info["name"])
             outcome = self.launcher.open(app_info["name"], timeout=self.launch_timeout)
             window = _get(outcome, "window")
-            if not _get(outcome, "success", False) or window is None:
+            if not _get(outcome, "success", False) or window is None or _get(outcome, "reused_existing", False):
+                # Una ventana reutilizada es del usuario (la abrio mientras tanto): ni se prepara ni se cierra.
                 return None
+            ctx.window = window
             prepared = self._stage_prepare_window(adapter, window, display, topology)
             ctx.window = prepared
             return int(prepared.window_id), int(prepared.pid)
 
         return _reset
+
+    def _quit_own_app(self, name: str) -> None:
+        """Sale del programa que abrio JARVIS si no le quedan ventanas (en macOS seguiria en el Dock)."""
+        quit_own = getattr(self.launcher, "quit_own", None)
+        if callable(quit_own):
+            quit_own(name)
+
+    def _exploration_policy(self, level: str, in_user_browser: bool) -> Any:
+        """Politica de seguridad de la exploracion para el nivel pedido."""
+        from src.hands.calibration.ui_exploration import DEFAULT_NAVIGATION_CONTAINERS, ExplorationSafetyPolicy
+
+        if self.explorer_policy is not None:
+            return self.explorer_policy
+        containers = self.navigation_containers
+        policy = ExplorationSafetyPolicy.for_level(
+            level, navigation_containers=DEFAULT_NAVIGATION_CONTAINERS if containers is None else containers)
+        # Las pestanas del navegador del usuario son suyas.
+        policy.allow_tabs = not in_user_browser
+        return policy
 
     def _stage_exploration(
         self,
@@ -2084,37 +2237,39 @@ class UICalibrationPipeline:
         se reproduce cada camino desde la raiz con las coordenadas guardadas.
         """
         from src.hands.calibration.ui_exploration import (
-            DEFAULT_NAVIGATION_CONTAINERS,
             INTERACTION_CLICK,
+            LEVEL_BROAD,
             DeepUIExplorer,
-            ExplorationSafetyPolicy,
             persist_state_map_logically,
         )
 
-        if not access_ok:
-            report.exploration = {"aborted": True, "abort_reason": "la exploracion requiere accesibilidad"}
-            report.warnings.append("exploracion omitida: accesibilidad no disponible")
+        level = report.metrics["exploration_level"]
+        visual = self._explores_visually(access_ok, report)
+        if visual and access_ok and level != LEVEL_BROAD and report.validated_elements():
+            # Tiene pocos controles, pero los dice: sus menus se exploran sin mirar la captura.
+            visual = False
+        reason = self._exploration_blocked(access_ok, visual, report)
+        if reason:
+            report.exploration = {"aborted": True, "abort_reason": reason}
+            report.warnings.append("exploracion omitida: %s" % reason)
             return
+        adapter, budget = self._exploration_means(visual, app_info, window, ctx, report)
         target_ref = None
         if depth == DEPTH_BRANCH:
             target_ref = dict(branch_ref) if isinstance(branch_ref, dict) else {"name": str(branch_ref)}
         owned = bool(getattr(ctx, "owned", False))
         reset = self._reset_owned_app(app_info, ctx, display, topology) if (owned and ctx is not None) else None
         explorer = DeepUIExplorer(
-            adapter=self.adapter,
-            policy=self.explorer_policy or ExplorationSafetyPolicy(
-                allow_navigation=self.explore_navigation,
-                navigation_containers=(
-                    self.navigation_containers if self.navigation_containers is not None
-                    else DEFAULT_NAVIGATION_CONTAINERS
-                ),
-            ),
-            budget=self.explorer_budget,
+            adapter=adapter,
+            policy=self._exploration_policy(level, not owned and self._is_browser(app_info["name"])),
+            budget=budget,
             store=self._store,
             app_id=app_info["app_key"],
             interaction=INTERACTION_CLICK,
             reset_root=reset,
         )
+        # ``cancel()`` detiene la exploracion por este explorador.
+        self._active_explorer = explorer
         try:
             result = explorer.explore(
                 int(window.window_id),
@@ -2126,26 +2281,113 @@ class UICalibrationPipeline:
             report.exploration = {"aborted": True, "abort_reason": str(exc)}
             report.warnings.append("exploracion fallida: %s" % exc)
             return
+        finally:
+            self._active_explorer = None
         report.exploration = result.to_dict()
+        report.exploration["visual"] = visual
         if result.aborted:
             report.warnings.append("exploracion detenida: %s" % result.abort_reason)
+        kept = False
         try:
-            self._save_ui_map(app_info, result, explorer, ctx, display, depth, report)
+            kept = self._save_ui_map(app_info, result, explorer, ctx, display, depth, report)
         except Exception as exc:
             report.warnings.append("mapa de navegacion no guardado: %s" % exc)
-        if result.state_map.states:
+        if result.state_map.states and not kept:
             saved, reason = persist_state_map_logically(app_info["app_key"], result.state_map)
             report.exploration["catalog_saved"] = saved
             if not saved:
                 report.warnings.append("mapa de estados no guardado en el catalogo: %s" % reason)
 
+    def _calibrate_by_visual_exploration(
+        self, app_info: Dict[str, Any], window: WindowInfo, depth: str, branch_ref: Any, access_ok: bool,
+        report: CalibrationReport, ctx: _RunContext, display: DisplayInfo, topology: Any,
+    ) -> None:
+        """Aplicacion sin controles accesibles: el resultado es su mapa de navegacion.
+
+        Una caja vista en la captura no demuestra que se pueda pulsar, asi que no
+        hay perfil de controles. Lo que la demuestra es un clic de la exploracion
+        con un cambio visible.
+        """
+        started = time.monotonic()
+        self._stage_exploration(
+            app_info, window, depth, branch_ref, access_ok, report, ctx=ctx, display=display, topology=topology)
+        self._timed(report, STAGE_EXPLORATION, started)
+        exploration = report.exploration or {}
+        transitions = (exploration.get("state_map") or {}).get("transitions") or []
+        if not any(transition["evidence"].get("changed") for transition in transitions):
+            raise _StageFailure(
+                STAGE_EXPLORATION,
+                exploration.get("abort_reason") or exploration.get("budget_exhausted")
+                or "ningun clic produjo un cambio visible")
+        report.success = True
+        report.warnings.append("sin controles accesibles: hay mapa de navegacion, no perfil de controles")
+
+    def _explores_visually(self, access_ok: bool, report: CalibrationReport) -> bool:
+        """True si la accesibilidad no da controles bastantes y se puede mirar la captura."""
+        detection = report.metrics.get("visual_detection") or {}
+        poor_tree = int(detection.get("accessible_actionable", 0) or 0) < self.min_accessible_controls
+        return self.visual_detectors != "never" and "capture" in report.metrics and (not access_ok or poor_tree)
+
+    @staticmethod
+    def _exploration_blocked(access_ok: bool, visual: bool, report: CalibrationReport) -> str:
+        """Motivo por el que no se puede explorar, o cadena vacia."""
+        from src.hands.calibration.ui_exploration import LEVEL_BROAD
+
+        if not visual:
+            return "" if access_ok else "la exploracion requiere accesibilidad"
+        if report.metrics["exploration_level"] != LEVEL_BROAD:
+            return (
+                "sus controles solo se ven en la captura: hay que pedir la exploracion %s "
+                "(\"calibra %s a fondo en modo amplio\")" % (LEVEL_BROAD, report.app_name)
+            )
+        return ""
+
+    def _exploration_means(
+        self, visual: bool, app_info: Dict[str, Any], window: WindowInfo, ctx: _RunContext, report: CalibrationReport
+    ) -> Tuple[Any, Any]:
+        """Adaptador y presupuesto de la exploracion; ``visual``: por la captura (3.8.6.16.3)."""
+        if not visual:
+            return self.adapter, self.explorer_budget
+        from src.core.ui_element_model import ElementClassification
+        from src.hands.calibration.ui_exploration import ExplorationBudget
+        from src.hands.calibration.visual_exploration import CLICKABLE_TYPES, VisualControl, VisualTreeAdapter
+
+        clickable = (ElementClassification.VISUAL_INTERACTABLE_CANDIDATE, ElementClassification.UIA_ACTIONABLE)
+
+        def detect(capture: Any) -> List[Any]:
+            image_path = self._save_temp_png(capture, ctx)
+            if image_path is None:
+                return []
+            # Informe aparte: las metricas de la calibracion no se pisan.
+            notes = CalibrationReport(app_id=report.app_id, app_name=report.app_name)
+            found, _ = self._visual_candidates(app_info["name"], capture, image_path, window, notes)
+            report.warnings.extend(w for w in notes.warnings if w not in report.warnings)
+            candidates = [candidate for batch in found.values() for candidate in batch]
+            fused = self.fusion.fuse(
+                candidates, image_path=image_path, window_handle=int(window.window_id),
+                process_id=int(window.pid), screen=0,
+            )
+            return [
+                VisualControl(c.name, (int(c.bbox[0]), int(c.bbox[1]), int(c.bbox[2]), int(c.bbox[3])), c.type)
+                for c in fused.candidates if (c.classification in clickable or c.type in CLICKABLE_TYPES) and c.bbox
+            ]
+
+        # El estado se reconoce por la imagen: vale o no vale, sin parecidos.
+        budget = dataclasses.replace(
+            self.explorer_budget or ExplorationBudget(max_seconds=VISUAL_EXPLORATION_SECONDS), return_similarity=1.0)
+        return VisualTreeAdapter(self.adapter, detect), budget
+
     def _save_ui_map(
         self, app_info: Dict[str, Any], result: Any, explorer: Any, ctx: Any, display: Any, depth: str,
         report: CalibrationReport,
-    ) -> None:
+    ) -> bool:
+        """Guarda el mapa; True si se queda el que habia, con lo nuevo, porque este esta a medias."""
+        from src.hands.calibration.ui_map_validity import assess_map_validity
         from src.hands.calibration.ui_navigation_map import (
             UINavigator,
             build_navigation_map,
+            load_navigation_map,
+            merge_navigation_map,
             save_navigation_map,
             verify_all_paths,
         )
@@ -2156,18 +2398,42 @@ class UICalibrationPipeline:
 
             machine_id = generate_machine_id()
         current = getattr(ctx, "window", None) if ctx is not None else None
-        data = build_navigation_map(result, app_info["app_key"], machine_id, window=current, display=display)
+        version = str(getattr(ctx, "app_version", "") or "")
+        data = build_navigation_map(
+            result, app_info["app_key"], machine_id, window=current, display=display, app_version=version,
+            extra={"visual": True} if report.exploration["visual"] else None,
+        )
+        if not data["states"]:
+            return False  # no llego a ver la aplicacion: un mapa vacio pasaria por uno bueno
+        partial = result.aborted or depth != DEPTH_DEEP or self._cancel_event.is_set()
+        previous = load_navigation_map(app_info["app_key"], machine_id) if partial else None
+        if (
+            previous is not None
+            and len(previous.get("states") or {}) > len(data["states"])
+            and not assess_map_validity(previous, current, display, version).needs_exploration
+        ):
+            added = merge_navigation_map(previous, data)
+            if added:
+                save_navigation_map(previous)
+            report.warnings.append(
+                "esta exploracion no ha visto la aplicacion entera: se conserva el mapa anterior, mas completo "
+                "(%d pantallas nuevas anadidas)" % added)
+            report.exploration["ui_map_states"] = len(previous["states"])
+            return True
         if (
             depth == DEPTH_DEEP
+            and not result.aborted
             and explorer.reset_root is not None
             and current is not None
             and len(data["states"]) > 1
         ):
             # Prueba del mapa: cada camino desde la raiz con coordenadas guardadas.
             navigator = UINavigator(explorer, data, int(current.window_id), int(current.pid))
-            verification = verify_all_paths(navigator)
+            deadline = time.monotonic() + PATH_VERIFICATION_SECONDS
+            verification = verify_all_paths(
+                navigator, keep_going=lambda: time.monotonic() < deadline and not self._cancel_event.is_set())
             report.exploration["path_verification"] = {
-                "ok": verification["ok"], "failed": verification["failed"],
+                "ok": verification["ok"], "failed": verification["failed"], "pending": verification["pending"],
             }
             if verification["failed"]:
                 report.warnings.append(
@@ -2177,6 +2443,7 @@ class UICalibrationPipeline:
         path = save_navigation_map(data)
         report.exploration["ui_map_path"] = str(path)
         report.exploration["ui_map_states"] = len(data["states"])
+        return False
 
     # ------------------------------------------------------------------
     # Navegadores y limpieza
@@ -2184,8 +2451,22 @@ class UICalibrationPipeline:
 
     @staticmethod
     def _is_browser(name: str) -> bool:
-        key = _app_key(name)
-        return any(b in key for b in BROWSER_KEYS)
+        # Por palabras: "edge" tambien esta dentro de "knowledge".
+        return not set(_app_key(name).split("_")).isdisjoint(BROWSER_KEYS)
+
+    @staticmethod
+    def _window_title(adapter: Any, window: WindowInfo) -> str:
+        current = adapter.get_window(int(window.window_id))
+        return str(current.value.title or "") if current.ok and current.value is not None else ""
+
+    def _title_changed(self, adapter: Any, window: WindowInfo, before: str, timeout: float = 2.0) -> bool:
+        """True en cuanto el titulo de la ventana deja de ser ``before``."""
+        deadline = time.monotonic() + timeout
+        while self._window_title(adapter, window) == before:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
 
     @staticmethod
     def _open_temporary_tab(adapter: Any, window: WindowInfo) -> bool:
@@ -2210,22 +2491,54 @@ class UICalibrationPipeline:
                 adapter.move_pointer(ctx.initial_pointer[0], ctx.initial_pointer[1])
             except Exception as exc:
                 report.warnings.append("no se pudo restaurar el puntero: %s" % exc)
+        self._release_window(adapter, ctx, report)
+        self._return_foreground(adapter, ctx, report)
+
+    def _return_foreground(self, adapter: Any, ctx: _RunContext, report: CalibrationReport) -> None:
+        """Devuelve el primer plano a la ventana que el usuario tenia delante (12.6.5).
+
+        Solo si era otra ventana y sigue existiendo; si no se puede, queda un
+        aviso y la calibracion no cambia de resultado.
+        """
+        previous = ctx.previous_foreground
+        calibrated = ctx.window
+        if previous is None or (calibrated is not None and int(previous.window_id) == int(calibrated.window_id)):
+            return
+        try:
+            current = adapter.get_window(int(previous.window_id))
+            if not current.ok or current.value is None:
+                report.warnings.append("la ventana que estaba en primer plano ya no existe")
+                return
+            result = adapter.activate_window(int(previous.window_id))
+            if not result.ok:
+                report.warnings.append("no se pudo devolver el primer plano a la ventana anterior: %s" % result.error)
+        except Exception as exc:
+            report.warnings.append("error devolviendo el primer plano a la ventana anterior: %s" % exc)
+
+    def _release_window(self, adapter: Any, ctx: _RunContext, report: CalibrationReport) -> None:
+        """Cierra la ventana que abrio JARVIS o deja la del usuario como estaba."""
         window = ctx.window
         if window is None:
             return
         wid = int(window.window_id)
         if ctx.browser_tab_open:
             try:
-                if adapter.is_foreground(wid):
-                    adapter.press_keys(["primary_modifier", "w"])
-                else:
+                title = self._window_title(adapter, window)
+                if not adapter.is_foreground(wid):
                     report.warnings.append("la pestana temporal no se cerro: la ventana no estaba en primer plano")
+                elif title == ctx.user_tab_title or not _is_blank_tab(title):
+                    report.warnings.append(
+                        "la pestana temporal no se cerro: delante no estaba ella, sino una pestana del usuario u otra pagina")
+                else:
+                    adapter.press_keys(["primary_modifier", "w"])
             except Exception as exc:
                 report.warnings.append("error cerrando la pestana temporal: %s" % exc)
         if ctx.owned:
             try:
                 res = adapter.close_window(wid)
-                if not res.ok:
+                if res.ok:
+                    self._quit_own_app(report.app_name)
+                else:
                     report.warnings.append("no se pudo cerrar la ventana abierta por JARVIS: %s" % res.error)
             except Exception as exc:
                 report.warnings.append("error cerrando la ventana abierta por JARVIS: %s" % exc)
@@ -2242,7 +2555,8 @@ class UICalibrationPipeline:
                 adapter.maximize_window(wid)
             else:
                 adapter.restore_window(wid)
-                if original.bounds is not None:
+                # Minimizada, Windows da como posicion (-32000, -32000): quedaria fuera de la pantalla.
+                if original.bounds is not None and not original.is_minimized:
                     adapter.set_window_bounds(wid, original.bounds)
             if original.is_minimized:
                 report.warnings.append(

@@ -54,9 +54,9 @@ class TestCaptureMonitor:
         ):
             assert cap.capture_monitor(99) is None
 
-    @patch("src.eyes.capture.screen_capture.pyautogui")
+    @patch("src.eyes.capture.screen_capture.ImageGrab")
     @patch("src.eyes.capture.screen_capture.get_monitor_info")
-    def test_capture_monitor_success(self, mock_get_info, mock_pyautogui, tmp_path):
+    def test_capture_monitor_success(self, mock_get_info, mock_imggrab, tmp_path):
         mock_get_info.return_value = MagicMock(
             monitor_id=1, left=0, top=0, width=100, height=100, right=100, bottom=100
         )
@@ -66,22 +66,53 @@ class TestCaptureMonitor:
         screenshot.height = 100
         save_path = str(tmp_path / "test.png")
         screenshot.save = lambda p: open(p, "wb").close()
-        mock_pyautogui.screenshot.return_value = screenshot
+        mock_imggrab.grab.return_value = screenshot
 
         cap = ScreenCapture()
         result = cap.capture_monitor(1, save_path=save_path)
         assert result is not None
         assert os.path.exists(result)
+        mock_imggrab.grab.assert_called_once_with(bbox=(0, 0, 100, 100), all_screens=True)
 
     @patch("src.eyes.capture.screen_capture.pyautogui")
+    @patch("src.eyes.capture.screen_capture.ImageGrab")
     @patch("src.eyes.capture.screen_capture.get_monitor_info")
-    def test_capture_monitor_exception_returns_none(self, mock_get_info, mock_pyautogui):
+    def test_capture_monitor_exception_returns_none(self, mock_get_info, mock_imggrab, mock_pyautogui):
         mock_get_info.return_value = MagicMock(
-            monitor_id=1, left=0, top=0, width=100, height=100, right=100, bottom=100
+            monitor_id=1, left=0, top=0, width=100, height=100, right=100, bottom=100, is_primary=True
         )
+        mock_imggrab.grab.side_effect = RuntimeError("fail")
         mock_pyautogui.screenshot.side_effect = RuntimeError("fail")
         cap = ScreenCapture()
         assert cap.capture_monitor(1) is None
+
+    @patch("src.eyes.capture.screen_capture.pyautogui")
+    @patch("src.eyes.capture.screen_capture.ImageGrab")
+    @patch("src.eyes.capture.screen_capture.get_monitor_info")
+    def test_pyautogui_solo_es_respaldo_del_monitor_principal(
+            self, mock_get_info, mock_imggrab, mock_pyautogui, tmp_path):
+        mock_imggrab.grab.side_effect = RuntimeError("fail")
+        mock_pyautogui.screenshot.return_value = MagicMock(size=(100, 100))
+        cap = ScreenCapture()
+
+        for principal, capturado in ((True, True), (False, False)):
+            mock_get_info.return_value = MagicMock(
+                monitor_id=2, left=-100, top=0, width=100, height=100, is_primary=principal)
+            resultado = cap.capture_monitor(2, save_path=str(tmp_path / "monitor.png"))
+            assert (resultado is not None) is capturado
+
+    @patch("src.eyes.capture.screen_capture.ImageGrab")
+    @patch("src.eyes.capture.screen_capture.get_monitor_info")
+    def test_sin_ruta_la_captura_va_a_la_carpeta_temporal(self, mock_get_info, mock_imggrab, tmp_path, monkeypatch):
+        monkeypatch.setattr(sc_module.tempfile, "tempdir", str(tmp_path))
+        mock_get_info.return_value = MagicMock(monitor_id=1, left=0, top=0, width=10, height=10)
+        mock_imggrab.grab.return_value = MagicMock(size=(10, 10))
+
+        ruta = ScreenCapture().capture_monitor(1)
+
+        assert ruta is not None
+        assert os.path.dirname(ruta) == str(tmp_path.resolve())
+        assert os.path.basename(ruta).startswith("temp_monitor_1_")
 
 
 class TestCaptureRegion:
@@ -181,7 +212,8 @@ class TestCaptureActiveWindow:
 class TestScreenCaptureGetWorldState:
     def test_get_world_state_no_analyzer(self):
         cap = ScreenCapture()
-        cap.analyzer = None
+        # Sin esto se crearia un ScreenAnalyzer real: capturas de verdad y llamadas al modelo.
+        cap._get_analyzer = MagicMock(return_value=None)
         with patch("src.eyes.capture.screen.WorldState") as mock_ws:
             mock_ws.return_value = MagicMock()
             result = cap.get_world_state()
@@ -198,7 +230,7 @@ class TestScreenCaptureGetWorldState:
 class TestScreenCaptureGetApplicationState:
     def test_get_application_state_no_analyzer(self):
         cap = ScreenCapture()
-        cap.analyzer = None
+        cap._get_analyzer = MagicMock(return_value=None)
         with patch("src.eyes.capture.screen.ApplicationInfo", return_value=MagicMock()):
             result = cap.get_application_state("chrome")
             assert result is not None

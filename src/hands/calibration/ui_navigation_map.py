@@ -22,6 +22,11 @@ COMPROBARLO:
 - `verify_all_paths`: para cada estado, reinicia a la raiz y reproduce el
   camino; devuelve el informe por estado. Es la prueba de que el mapa sirve.
 
+Lo guardado caduca: una caja solo se usa con el tamano y la escala de ventana con
+que se tomo (`same_geometry`) y un tramo que deja de llevar a donde llevaba queda en
+`invalid_edges` y no se usa hasta volver a verificarlo. `ui_map_validity.py` decide
+que parte del mapa esta obsoleta y la pone al dia.
+
 Escribir texto solo se permite con ``allow_text=True`` (aplicaciones propias de
 prueba): la exploracion nunca escribe en aplicaciones del usuario.
 """
@@ -37,6 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.core.atomic_write import replace_file
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
@@ -56,6 +62,13 @@ ESTADO_SIMILITUD_MINIMA = 0.9
 # coordenadas guardadas sirven (`verify_all_paths`).
 COORDS_LIVE = "live"
 COORDS_STORED = "stored"
+
+# Tolerancia (unidades de escritorio) al comparar el tamano del area cliente.
+CLIENT_SIZE_TOLERANCE = 2.0
+
+_MISSING_ELEMENT = "el elemento no esta en la interfaz actual ni tiene caja guardada valida para la ventana actual"
+_OBSOLETE_BOX = "sin caja guardada valida para el tamano y la escala actuales de la ventana"
+_TEXT_PERMISSION = "escribir texto requiere allow_text=True (en apps del usuario, solo con su permiso)"
 
 
 def _ahora() -> str:
@@ -86,9 +99,11 @@ def build_navigation_map(
     window: Any = None,
     display: Any = None,
     extra: Optional[Dict[str, Any]] = None,
+    app_version: str = "",
 ) -> Dict[str, Any]:
     """JSON del mapa a partir de un `ExplorationResult` con capa fisica."""
     state_map = result.state_map
+    environment = map_environment(window, display, app_version)
     physical = dict(getattr(result, "physical_states", {}) or {})
     states: Dict[str, Any] = {}
     for state_id, state in state_map.states.items():
@@ -113,6 +128,7 @@ def build_navigation_map(
             "visible_elements": list(state.visible_elements),
             "labels": list(snapshot.get("labels", []) or []),
             "window_client": snapshot.get("window_client"),
+            "geometry": {**environment, "client_size": _size_of(snapshot.get("window_client"))},
             "elements": list(snapshot.get("elements", []) or []),
         }
     transitions = [t.to_dict() for t in state_map.transitions]
@@ -136,6 +152,8 @@ def build_navigation_map(
             "errors": list(result.errors),
         },
         "path_verification": None,
+        "environment": environment,
+        "invalid_edges": [],
     }
     if window is not None:
         data["window"] = {
@@ -155,6 +173,43 @@ def build_navigation_map(
     return data
 
 
+def _size_of(client: Optional[List[float]]) -> Optional[List[float]]:
+    return [client[2] - client[0], client[3] - client[1]] if client else None
+
+
+def map_environment(window: Any, display: Any = None, app_version: str = "") -> Dict[str, Any]:
+    """Entorno en que se toma o se usa un mapa; lo que no se sabe queda en ``None``."""
+    client = _rect_list(getattr(window, "client_bounds", None))
+    return {
+        "app_version": str(app_version or "") or None,
+        "display_id": getattr(display, "display_id", None) or getattr(window, "display_id", None),
+        "scale_factor": getattr(window, "scale_factor", None),
+        "dpi": getattr(window, "dpi", None),
+        "client_size": _size_of(client),
+    }
+
+
+def same_value(saved: Any, current: Any) -> bool:
+    """Igualdad de un dato del entorno; lo desconocido no cuenta como cambio."""
+    if saved is None or current is None:
+        return True
+    if isinstance(saved, (list, tuple)):
+        return all(abs(float(a) - float(b)) <= CLIENT_SIZE_TOLERANCE for a, b in zip(saved, current))
+    if isinstance(saved, (int, float)):
+        return abs(float(saved) - float(current)) < 1e-6
+    return saved == current
+
+
+def same_geometry(saved: Optional[Dict[str, Any]], current: Dict[str, Any]) -> bool:
+    """Las cajas tomadas con el entorno ``saved`` valen con ``current``.
+
+    El monitor no cuenta: las cajas son relativas a la ventana, y en otro monitor
+    con la misma escala y el mismo tamano siguen valiendo.
+    """
+    saved = saved or {}
+    return all(same_value(saved.get(key), current.get(key)) for key in ("scale_factor", "dpi", "client_size"))
+
+
 def _rect_list(rect: Any) -> Optional[List[float]]:
     if rect is None:
         return None
@@ -172,7 +227,7 @@ def save_navigation_map(data: Dict[str, Any], path: Optional[Path] = None, base_
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=True, indent=2, sort_keys=True)
-        os.replace(tmp, destino)
+        replace_file(tmp, destino)
     except Exception:
         try:
             os.unlink(tmp)
@@ -186,11 +241,30 @@ def load_navigation_map(app_key: str, machine_id: str, base_dir: Optional[Path] 
     path = map_path(app_key, machine_id, base_dir)
     if not path.exists():
         return None
-    with open(path, "r", encoding="utf-8") as handle:
-        data = json.load(handle)
-    if int(data.get("schema", 0) or 0) != SCHEMA_VERSION:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        current = isinstance(data, dict) and int(data.get("schema", 0) or 0) == SCHEMA_VERSION
+    except (OSError, ValueError, TypeError) as exc:
+        # Un mapa ilegible es como no tenerlo: la accion pide calibrar a fondo otra vez.
+        logger.warning("Mapa navegable ilegible (%s): %s", path.name, exc)
         return None
-    return data
+    return data if current else None
+
+
+def merge_navigation_map(previous: Dict[str, Any], partial: Dict[str, Any]) -> int:
+    """Anade a ``previous`` las pantallas que solo ha visto una exploracion a medias; cuantas eran.
+
+    Solo si las dos parten de la misma pantalla inicial: los caminos salen de ella.
+    """
+    known = previous.get("states") or {}
+    if partial.get("root_state_id") != previous.get("root_state_id"):
+        return 0
+    added = {state_id: state for state_id, state in partial["states"].items() if state_id not in known}
+    known.update(added)
+    previous["transitions"] = list(previous.get("transitions") or []) + [
+        transition for transition in partial["transitions"] if transition["to_state"] in added]
+    return len(added)
 
 
 def find_elements(data: Dict[str, Any], text: str) -> List[Dict[str, Any]]:
@@ -214,6 +288,10 @@ def find_elements(data: Dict[str, Any], text: str) -> List[Dict[str, Any]]:
 # ============================================================================
 # NAVEGACION VERIFICADA
 # ============================================================================
+
+
+class RootStateMismatch(RuntimeError):
+    """Tras reiniciar, la aplicacion no esta en el estado raiz del mapa."""
 
 
 @dataclass
@@ -344,10 +422,15 @@ class UINavigator:
         observed = self.observe()
         ok, _ = self.matches_state(observed, self.data["root_state_id"])
         if not ok:
-            raise RuntimeError("tras reiniciar, la aplicacion no esta en el estado raiz del mapa")
+            raise RootStateMismatch("tras reiniciar, la aplicacion no esta en el estado raiz del mapa")
         return observed
 
     # ---------------------------------------------------------------- clic
+
+    def stored_boxes_valid(self, state_id: str) -> bool:
+        """Las cajas guardadas de un estado valen para la ventana tal como esta ahora."""
+        window = self.explorer.adapter.get_window(int(self.explorer._main_window_id))
+        return not window.ok or same_geometry(self._state(state_id).get("geometry"), map_environment(window.value))
 
     def _client_rect(self) -> Optional[Tuple[float, float, float, float]]:
         window = self.explorer.adapter.get_window(int(self.explorer._main_window_id))
@@ -364,11 +447,16 @@ class UINavigator:
                 return element
         raise KeyError("el elemento %s no esta en el estado %s del mapa" % (element_key, state_id))
 
-    def _stored_box_now(self, element: Dict[str, Any]) -> Optional[Tuple[float, float, float, float]]:
-        """Caja guardada (normalizada al area cliente) llevada a la ventana actual."""
+    def _stored_box_now(
+        self, state_id: str, element: Dict[str, Any]
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Caja guardada (normalizada al area cliente) llevada a la ventana actual.
+
+        ``None`` si no hay o si se tomo con otro tamano o escala de ventana.
+        """
         norm = element.get("box_client_norm")
         client = self._client_rect()
-        if not norm or client is None:
+        if not norm or client is None or not self.stored_boxes_valid(state_id):
             return None
         cl, ct, cr, cb = client
         width, height = cr - cl, cb - ct
@@ -399,6 +487,15 @@ class UINavigator:
             return None
         return float(box.left), float(box.top), float(box.right), float(box.bottom)
 
+    def _is_at(self, element: Dict[str, Any], observed: Any, x: float, y: float) -> bool:
+        """En ese punto hay un elemento como el guardado (se repite y no se sabe cual de ellos es)."""
+        ref = self._element_ref(element)
+        return any(
+            self.explorer._matches(node, ref, tree) and (not ref["name"] or node.name == ref["name"])
+            and node.bbox is not None and node.bbox.left <= x < node.bbox.right and node.bbox.top <= y < node.bbox.bottom
+            for tree in observed.trees.values() for node in tree.nodes
+        )
+
     def click_stored(
         self,
         state_id: str,
@@ -409,8 +506,9 @@ class UINavigator:
         """Clic sobre un elemento del mapa, verificado antes de pulsar.
 
         Antes del clic: primer plano propio, el punto cae dentro de la caja
-        ACTUAL del elemento si el arbol lo localiza (si no, la coordenada
-        guardada ya no le corresponde y no se pulsa), y `PointerVerifier`
+        ACTUAL del elemento (o, si hay varios iguales, dentro de la de uno de
+        ellos; si no, la coordenada guardada ya no le corresponde y no se
+        pulsa), y `PointerVerifier`
         comprueba posicion real, ventana y elemento bajo el puntero.
         ``observed``: observacion actual (evita leer el arbol otra vez).
         """
@@ -424,15 +522,19 @@ class UINavigator:
             return evidence
         current = observed if observed is not None else explorer._observe_once()
         live = self._live_box(element, current)
-        stored = self._stored_box_now(element)
+        stored = self._stored_box_now(state_id, element)
         if self.coordinates == COORDS_LIVE and live is not None:
             box, evidence.coordinate_source = live, COORDS_LIVE
         elif stored is not None:
             box, evidence.coordinate_source = stored, COORDS_STORED
         else:
-            evidence.reason = "el elemento no esta en la interfaz actual ni tiene caja guardada relativa a la ventana"
+            evidence.reason = _MISSING_ELEMENT if self.coordinates == COORDS_LIVE else _OBSOLETE_BOX
             return evidence
         x, y = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+        if live is None and not self._is_at(element, current, x, y):
+            # La caja guardada ya no es suya: pulsarla abriria lo que ocupe ahora ese sitio.
+            evidence.reason = _MISSING_ELEMENT
+            return evidence
         evidence.click_point = [round(x, 1), round(y, 1)]
         if live is not None and stored is not None:
             dx = (live[0] + live[2]) / 2.0 - (stored[0] + stored[2]) / 2.0
@@ -462,18 +564,55 @@ class UINavigator:
             evidence.reason = "el clic fallo: %s" % clicked.error
         return evidence
 
-    def go_to(self, state_id: str, from_root: bool = True) -> NavigationOutcome:
-        """Llega a ``state_id`` por su camino desde la raiz, paso a paso."""
+    # ------------------------------------------------------- tramos invalidados
+
+    @staticmethod
+    def _edge_id(edge: Dict[str, Any]) -> Tuple[str, str]:
+        return str(edge.get("from_state")), str(edge.get("element_key"))
+
+    def _invalid_edges(self) -> List[Dict[str, Any]]:
+        return self.data.setdefault("invalid_edges", [])
+
+    def _broken_edge(self, path: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        broken = {self._edge_id(edge) for edge in self._invalid_edges()}
+        return next((edge for edge in path if self._edge_id(edge) in broken), None)
+
+    def _invalidate(self, edge: Dict[str, Any], reason: str) -> None:
+        if self._broken_edge([edge]) is None:
+            self._invalid_edges().append({
+                "from_state": edge.get("from_state"), "element_key": edge.get("element_key"),
+                "to_state": edge.get("to_state"), "reason": reason, "at": _ahora(),
+            })
+            logger.info("[MAPA] tramo invalidado: %s", reason)
+
+    def _revalidate(self, path: List[Dict[str, Any]]) -> None:
+        verified = {self._edge_id(edge) for edge in path}
+        self.data["invalid_edges"] = [e for e in self._invalid_edges() if self._edge_id(e) not in verified]
+
+    # -------------------------------------------------------------- recorrido
+
+    def go_to(self, state_id: str, from_root: bool = True, revalidate: bool = False) -> NavigationOutcome:
+        """Llega a ``state_id`` por su camino desde la raiz, paso a paso.
+
+        Un camino con un tramo invalidado no se intenta, salvo con ``revalidate``:
+        si vuelve a llegar, el tramo queda verificado de nuevo.
+        """
         started = time.monotonic()
-        state = self._state(state_id)
-        path = state.get("path_from_root")
+        steps: List[StepEvidence] = []
+
+        def outcome(reason: str = "") -> NavigationOutcome:
+            return NavigationOutcome(not reason, state_id, steps, reason, time.monotonic() - started)
+
+        path = self._state(state_id).get("path_from_root")
         if path is None:
-            return NavigationOutcome(False, state_id, reason="estado sin camino verificado desde la raiz")
+            return outcome("estado sin camino verificado desde la raiz")
+        broken = None if revalidate else self._broken_edge(path)
+        if broken is not None:
+            return outcome("camino invalidado en %r: hay que volver a verificarlo" % broken.get("element_key"))
         try:
             current = self.reset_to_root() if from_root else self.observe()
         except RuntimeError as exc:
-            return NavigationOutcome(False, state_id, reason=str(exc), seconds=time.monotonic() - started)
-        steps: List[StepEvidence] = []
+            return outcome(str(exc))
         for index, edge in enumerate(path):
             step = StepEvidence(
                 index=index, element_key=str(edge.get("element_key", "")),
@@ -481,29 +620,38 @@ class UINavigator:
                 expected_to=str(edge["to_state"]),
             )
             steps.append(step)
-            if index == 0 and not from_root:
-                # Con from_root la raiz ya se comprobo al reiniciar; en los
-                # pasos siguientes el estado de partida es el que el paso
-                # anterior acaba de verificar (por sus etiquetas distintivas).
-                ok_from, _ = self.matches_state(current, step.expected_from)
-                if not ok_from:
-                    step.reason = "antes del clic la aplicacion no estaba en el estado esperado"
-                    return NavigationOutcome(False, state_id, steps, step.reason, time.monotonic() - started)
-            self.click_stored(step.expected_from, step.element_key, step, observed=current)
-            if not step.pointer_ok:
-                return NavigationOutcome(False, state_id, steps, step.reason, time.monotonic() - started)
-            current = self.observe()
-            step.observed_to = current.state_id
-            step.reached, step.similarity = self.matches_state(current, step.expected_to, step.expected_from)
-            if not step.reached:
-                step.reason = "despues del clic la aplicacion no llego al estado esperado"
-                return NavigationOutcome(False, state_id, steps, step.reason, time.monotonic() - started)
-        return NavigationOutcome(True, state_id, steps, "", time.monotonic() - started)
+            # Con from_root la raiz ya se comprobo al reiniciar; en los pasos
+            # siguientes el estado de partida es el que acaba de verificar el
+            # paso anterior (por sus etiquetas distintivas).
+            if index == 0 and not from_root and not self.matches_state(current, step.expected_from)[0]:
+                step.reason = "antes del clic la aplicacion no estaba en el estado esperado"
+                return outcome(step.reason)
+            current = self._take_step(step, edge, current)
+            if current is None:
+                return outcome(step.reason)
+        self._revalidate(path)
+        return outcome()
+
+    def _take_step(self, step: StepEvidence, edge: Dict[str, Any], current: Any) -> Any:
+        """Un clic del camino; devuelve lo observado o ``None`` si no llego."""
+        self.click_stored(step.expected_from, step.element_key, step, observed=current)
+        if not step.pointer_ok:
+            if step.reason == _MISSING_ELEMENT:
+                self._invalidate(edge, step.reason)
+            return None
+        observed = self.observe()
+        step.observed_to = observed.state_id
+        step.reached, step.similarity = self.matches_state(observed, step.expected_to, step.expected_from)
+        if not step.reached:
+            step.reason = "despues del clic la aplicacion no llego al estado esperado"
+            self._invalidate(edge, step.reason)
+            return None
+        return observed
 
     def type_into(self, state_id: str, element_key: str, text: str, allow_text: bool = False) -> StepEvidence:
         """Clic en un campo guardado y escritura. Solo aplicaciones propias de prueba."""
         if not allow_text:
-            raise PermissionError("escribir texto requiere allow_text=True (nunca en apps del usuario)")
+            raise PermissionError(_TEXT_PERMISSION)
         step = self.click_stored(state_id, element_key)
         if not step.pointer_ok:
             return step
@@ -513,13 +661,46 @@ class UINavigator:
             step.reason = "no se pudo escribir: %s" % typed.error
         return step
 
+    def type_in_node(self, node: Any, text: str, allow_text: bool = False) -> StepEvidence:
+        """Sustituye el contenido de un campo del arbol actual, con el permiso del usuario.
 
-def verify_all_paths(navigator: UINavigator, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        El clic se verifica antes de pulsar. ``pointer_ok`` es False si no se
+        llego a escribir.
+        """
+        from src.hands.calibration.ui_exploration import ACTION_ACTIVATE, ExplorationAbort
+
+        if not allow_text:
+            raise PermissionError(_TEXT_PERMISSION)
+        explorer = self.explorer
+        step = StepEvidence(0, explorer.element_key(node), "", "", "", coordinate_source=COORDS_LIVE)
+        try:
+            explorer._click_node(node, ACTION_ACTIVATE, int(node.window_id or explorer._main_window_id))
+        except ExplorationAbort as exc:
+            step.reason = str(exc)
+            return step
+        step.click_point = list(explorer._last_evidence.get("click_point") or [])
+        adapter = explorer.adapter
+        for write in (lambda: adapter.press_keys(["primary_modifier", "a"]), lambda: adapter.type_text(str(text))):
+            written = write()
+            if not written.ok:
+                step.reason = "no se pudo escribir: %s" % written.error
+                return step
+        step.pointer_ok = True
+        return step
+
+
+def verify_all_paths(
+    navigator: UINavigator, data: Optional[Dict[str, Any]] = None, keep_going: Callable[[], bool] = lambda: True
+) -> Dict[str, Any]:
     """Reproduce el camino de cada estado desde la raiz con las coordenadas
-    GUARDADAS (prueba de que el mapa sirve) y anota el resultado en el mapa."""
+    GUARDADAS (prueba de que el mapa sirve) y anota el resultado en el mapa.
+
+    Cada camino reinicia la aplicacion: ``keep_going`` se consulta antes de cada
+    uno y, si dice que no, los que faltan quedan como ``pending``.
+    """
     data = data if data is not None else navigator.data
     report: Dict[str, Any] = {
-        "checked_at": _ahora(), "coordinates": COORDS_STORED, "states": {}, "ok": 0, "failed": 0,
+        "checked_at": _ahora(), "coordinates": COORDS_STORED, "states": {}, "ok": 0, "failed": 0, "pending": 0,
     }
     previous = navigator.coordinates
     navigator.coordinates = COORDS_STORED
@@ -527,7 +708,10 @@ def verify_all_paths(navigator: UINavigator, data: Optional[Dict[str, Any]] = No
         for state_id, state in (data.get("states") or {}).items():
             if state_id == data.get("root_state_id"):
                 continue
-            outcome = navigator.go_to(state_id)
+            if not keep_going():
+                report["pending"] += 1
+                continue
+            outcome = navigator.go_to(state_id, revalidate=True)
             report["states"][state_id] = outcome.to_dict()
             if outcome.ok:
                 report["ok"] += 1
@@ -546,9 +730,14 @@ __all__ = [
     "build_navigation_map",
     "save_navigation_map",
     "load_navigation_map",
+    "merge_navigation_map",
     "map_path",
     "default_maps_dir",
     "find_elements",
+    "map_environment",
+    "same_geometry",
+    "same_value",
+    "RootStateMismatch",
     "StepEvidence",
     "NavigationOutcome",
     "UINavigator",

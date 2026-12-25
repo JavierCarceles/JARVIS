@@ -94,7 +94,11 @@ def preguntar(texto: str, si_por_defecto: bool, auto_si: bool) -> bool:
 
 
 def machine_id_local() -> str:
-    """Mismo calculo que `generate_machine_id()` de src/hands/inventory/system_inventory.py."""
+    """Mismo identificador que `generate_machine_id()` de src/hands/inventory/system_inventory.py."""
+    try:
+        return str(uuid.UUID((RAIZ / "data" / "machine_id").read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        pass  # JARVIS todavia no lo ha guardado en este equipo
     node = platform.node() or "unknown"
     system = platform.system() or "unknown"
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"jarvis-local-{node}-{system}"))
@@ -159,7 +163,7 @@ def preparar_gh(auto_si: bool) -> str:
             raise ErrorBbdd("GitHub CLI se instalo pero no se encuentra. Cierra esta ventana y vuelve a ejecutar el script.")
 
     estado = subprocess.run([gh, "auth", "status", "--hostname", "github.com"],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
     if estado.returncode != 0:
         print("\nHay que iniciar sesion en GitHub una sola vez. Se abrira el navegador:")
         print("copia el codigo que aparece aqui, pegalo en la web y acepta.\n")
@@ -169,7 +173,7 @@ def preparar_gh(auto_si: bool) -> str:
             raise ErrorBbdd("No se inicio sesion en GitHub.")
 
     r = subprocess.run([gh, "release", "view", TAG, "-R", REPO, "--json", "tagName"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise ErrorBbdd(f"No se puede acceder a la release '{TAG}' de {REPO}. "
                         f"Comprueba que has iniciado sesion con la cuenta propietaria.\n{r.stderr.strip()}")
@@ -178,7 +182,7 @@ def preparar_gh(auto_si: bool) -> str:
 
 def assets_release(gh: str) -> list[str]:
     r = subprocess.run([gh, "release", "view", TAG, "-R", REPO, "--json", "assets"],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     return [a["name"] for a in json.loads(r.stdout).get("assets", [])]
 
 

@@ -35,7 +35,7 @@ from src.memory.storage import Entity, MemoryManager
 from unittest.mock import MagicMock
 
 REAL_SQLITE = "data/system_inventory.sqlite3"
-MACHINE_ID = "4de10a54-5054-515b-aa57-1b30a1feb801"
+MACHINE_ID = "<MACHINE_ID>"
 
 
 def leer_candidatos_reales():

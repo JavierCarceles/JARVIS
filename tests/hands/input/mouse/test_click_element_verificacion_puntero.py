@@ -9,7 +9,10 @@ Todos los tests usan un adaptador de escritorio falso: no tocan el SO real,
 ni mueven el puntero real, ni abren ventanas.
 """
 
+import sys
 from unittest.mock import patch
+
+import pytest
 
 from src.desktop.platform_contract import (
     DESKTOP_PIXELS,
@@ -18,7 +21,7 @@ from src.desktop.platform_contract import (
     Rect,
 )
 from src.hands.calibration.coordinate_spaces import CoordinateSpace, SpaceBox, SpacePoint
-from src.hands.input.mouse import click_element
+from src.hands.input.mouse import click_element, drag_between
 
 
 class _FakePosition:
@@ -248,7 +251,7 @@ class TestClickElementVerificacionPuntero:
             with patch("pyautogui.click") as click_falso:
                 ok = click_element(button="right", wait_after=0.0)
         assert ok is True
-        click_falso.assert_called_once_with(button="right")
+        click_falso.assert_called_once_with(button="right", clicks=1)
 
     def test_click_aborta_por_failsafe(self):
         adapter = _adapter_con_ventana()
@@ -305,3 +308,126 @@ class TestClickElementVerificacionPuntero:
             )
         assert ok is True
         assert adapter.click_calls == [("left", 1)]
+
+
+# ---------------------------------------------------------------------------
+# Doble clic y arrastre (14.2.3, 14.2.6)
+# ---------------------------------------------------------------------------
+
+
+class _AdapterConArrastre(_FakeAdapter):
+    """Adaptador falso que ademas anota los arrastres."""
+
+    def __init__(self):
+        super().__init__()
+        self.window = _FakeWindow(10, 100)
+        self.foreground_ids = {10}
+        self.drag_calls = []
+        self.drag_fallo = None
+
+    def drag_pointer(self, x, y, button="left"):
+        self.drag_calls.append((float(x), float(y), button))
+        if self.drag_fallo is not None:
+            return PlatformResult.failure(self.drag_fallo, "arrastre rechazado (falso)")
+        return PlatformResult.success(None)
+
+
+class _PyautoguiFalso:
+    """Respaldo sustituido: anota lo que se le pide."""
+
+    def __init__(self):
+        self.llamadas = []
+
+    def moveTo(self, x, y):
+        self.llamadas.append(("moveTo", x, y))
+
+    def dragTo(self, x, y, duration=0.0, button="left"):
+        del duration
+        self.llamadas.append(("dragTo", x, y, button))
+
+    def click(self, button="left", clicks=1):
+        self.llamadas.append(("click", button, clicks))
+
+
+@pytest.fixture
+def respaldo(monkeypatch):
+    doble = _PyautoguiFalso()
+    monkeypatch.setitem(sys.modules, "pyautogui", doble)
+    return doble
+
+
+def _arrastrar(adapter, **kwargs):
+    defaults = dict(x1=100.0, y1=100.0, x2=300.0, y2=200.0, wait_after=0.0, window_id=10, pid=100)
+    defaults.update(kwargs)
+    with patch("src.hands.input.mouse._desktop_platform", return_value=adapter):
+        return drag_between(**defaults)
+
+
+class TestDobleClic:
+    @pytest.mark.parametrize("count", [2, 3])
+    def test_el_numero_de_clics_llega_al_adaptador(self, count):
+        adapter = _adapter_con_ventana()
+
+        assert _click_ok(adapter, count=count) is True
+        assert adapter.click_calls == [("left", count)]
+
+    @pytest.mark.parametrize("count", [0, 4, -1, True, "2", 1.5])
+    def test_un_numero_de_clics_que_no_vale_no_mueve_ni_pulsa(self, count):
+        adapter = _adapter_con_ventana()
+
+        assert _click_ok(adapter, count=count) is False
+        assert (adapter.move_calls, adapter.click_calls) == ([], [])
+
+    def test_sin_adaptador_el_respaldo_recibe_el_numero_de_clics(self, respaldo):
+        with patch("src.hands.input.mouse._desktop_platform", return_value=None):
+            assert click_element(button="right", count=2, wait_after=0.0) is True
+        assert respaldo.llamadas == [("click", "right", 2)]
+
+
+class TestArrastre:
+    def test_comprueba_el_origen_y_arrastra_hasta_el_destino(self, respaldo):
+        adapter = _AdapterConArrastre()
+
+        assert _arrastrar(adapter) is True
+        assert adapter.move_calls == [(100.0, 100.0)]
+        assert adapter.drag_calls == [(300.0, 200.0, "left")]
+        assert respaldo.llamadas == []
+
+    def test_si_el_origen_no_esta_sobre_la_ventana_esperada_no_se_pulsa(self, respaldo):
+        adapter = _AdapterConArrastre()
+        adapter.window = _FakeWindow(99, 1)  # otra ventana bajo el puntero
+
+        assert _arrastrar(adapter) is False
+        assert adapter.drag_calls == []
+        assert respaldo.llamadas == []
+
+    def test_un_fallo_real_del_adaptador_no_se_tapa_con_el_respaldo(self, respaldo):
+        adapter = _AdapterConArrastre()
+        adapter.drag_fallo = PlatformErrorCode.PERMISSION_DENIED
+
+        assert _arrastrar(adapter) is False
+        assert respaldo.llamadas == []
+
+    def test_si_el_adaptador_no_sabe_arrastrar_se_usa_el_respaldo(self, respaldo):
+        adapter = _AdapterConArrastre()
+        adapter.drag_fallo = PlatformErrorCode.NOT_SUPPORTED
+
+        assert _arrastrar(adapter, button="right") is True
+        assert respaldo.llamadas == [("moveTo", 100, 100), ("dragTo", 300, 200, "right")]
+
+    @pytest.mark.parametrize("cambio", [{"button": "otro"}, {"x1": "a"}, {"y2": None}, {"x2": True}])
+    def test_con_argumentos_que_no_valen_no_se_toca_el_raton(self, respaldo, cambio):
+        adapter = _AdapterConArrastre()
+
+        assert _arrastrar(adapter, **cambio) is False
+        assert (adapter.move_calls, adapter.drag_calls, respaldo.llamadas) == ([], [], [])
+
+
+def test_las_acciones_del_raton_quedan_registradas_con_su_capacidad():
+    datos = [getattr(funcion, "_jarvis_action_info") for funcion in (click_element, drag_between)]
+    registradas = {info.name: info for info in datos}
+
+    assert registradas["drag_mouse"].capability == "mouse.drag"
+    assert registradas["click_mouse"].category == "mouse"
+    assert registradas["click_mouse"].effects == ["element_clicked"]
+    assert "count" in registradas["click_mouse"].parameters

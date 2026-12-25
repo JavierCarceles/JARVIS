@@ -1,51 +1,35 @@
 """
-Control del teclado - VERSION MIGRADA.
+Teclado de JARVIS: acciones registradas sobre el contrato de escritorio.
 
-Este modulo se transforma de acciones primitivas a capacidades reutilizables
-para el sistema de planificacion jerarquica de JARVIS.
+Cada accion envia sus teclas con el adaptador de escritorio del sistema
+(``press_keys`` y ``type_text``), igual en Windows y en macOS: los atajos de
+edicion usan ``primary_modifier`` (Ctrl en Windows, Cmd en macOS). pyautogui
+solo es el respaldo cuando el sistema no tiene adaptador o este no admite la
+operacion; un fallo real del adaptador (permiso de Accesibilidad sin conceder,
+sesion bloqueada, tecla desconocida) no se tapa: es un ``RuntimeError`` que dice
+por que.
 
-TRANSFORMACION PRINCIPAL:
-Antes: Funciones de teclado independientes
-Ahora: Capacidades reutilizables con precondiciones, efectos y costes
-
-Integracion con la nueva arquitectura:
-- Cada accion se convierte en una capacidad con metadatos
-- Soporta precondiciones y efectos para el grafo de estados
-- Tiene coste asociado para la planificacion A*
-- Puede requerir contexto del sistema (campo activo, aplicacion enfocada)
-- Se integra con el sistema de estado para verificar condiciones
-
-Ejemplo de transformacion:
-
-ANTIGUO:
-def escribir_texto(texto: str) -> str:
-    # Logica directa
-
-NUEVO:
-@keyboard_capability(
-    name="type_text",
-    description="Escribir texto en el campo activo",
-    preconditions=["field_focused", "keyboard_available"],
-    effects=["text_typed", "field_updated"],
-    cost=1.0,
-    required_resources=["focused_element"]
-)
-def type_text(text: str, field_id: Optional[str] = None) -> bool:
-    # Verificar estado del sistema
-    # Ejecutar escritura
-    # Verificar exito
+Con ``window_id`` no se envia nada, y se devuelve ``False``, cuando esa ventana
+no tiene el foco: las teclas irian a otra aplicacion. Sin el, se niega si la
+que esta delante es la del propio JARVIS (``own_window``): escribir ahi le
+hablaria a el, y cerrarla o copiar en ella lo apagaria. Las acciones no declaran
+precondiciones (nadie produce "campo enfocado" ni "texto seleccionado"); el
+permiso de entrada lo comprueba la puerta de preflight del registro.
 """
 
 from __future__ import annotations
 
+import re
+import signal
+import threading
 import time
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Dict, List, Optional, Callable
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, List, Optional, Sequence
 
 import sys as _sys
 
-from src.desktop.native_imports import lazy_module as _lazy_module, lazy_windll as _lazy_windll
+from src.desktop.native_imports import is_macos, is_windows, lazy_module as _lazy_module
+from src.desktop.own_window import runs_jarvis
 
 if _sys.platform == "win32":
     import pyautogui
@@ -54,12 +38,9 @@ else:
 
 from src.core.config import get_keyboard_config
 from src.core.log import get_logger
-from src.hands.actions.action_registry import (
-    register_action,
-    ActionType,
-    ActionInfo,
-    get_action_registry,
-)
+from src.hands.actions.action_registry import ActionType, register_action
+# Mismo adaptador y misma regla de respaldo que el raton.
+from src.hands.input.mouse import _can_fallback, _desktop_platform
 
 logger = get_logger(__name__)
 
@@ -71,841 +52,420 @@ try:
 except ImportError as _pyautogui_exc:  # NativeDependencyUnavailable fuera de Windows
     logger.warning("pyautogui no disponible; el teclado no podra enviar entradas: %s", _pyautogui_exc)
 
-
-# ============================================================================
-# NUEVO SISTEMA: CAPACIDADES DEL TECLADO
-# ============================================================================
-
-class KeyModifier(Enum):
-    """Modificadores de tecla soportados."""
-    CTRL = "ctrl"
-    ALT = "alt"
-    SHIFT = "shift"
-    WIN = "win"
-
-
-@dataclass
-class KeyboardCapabilities:
-    """Capacidades del teclado para el sistema de planificacion."""
-    
-    # Capacidad basica: escribir texto
-    type_text: Dict[str, Any]
-    # Capacidad: presionar teclas individuales
-    press_key: Dict[str, Any]
-    # Capacidad: combinaciones de teclas
-    hotkey: Dict[str, Any]
-    # Capacidad: operaciones de texto comunes
-    text_operations: Dict[str, Any]
-    # Capacidad: navegacion por teclado
-    navigation: Dict[str, Any]
-    # Capacidad: atajos de sistema
-    system_shortcuts: Dict[str, Any]
+# Nombres habituales de pyautogui que el contrato de escritorio llama de otra forma.
+_KEY_ALIASES = {
+    "esc": "escape", "del": "delete", "return": "enter", "pgup": "pageup", "pgdn": "pagedown",
+    "control": "ctrl", "command": "cmd", "super": "win", "windows": "win",
+}
+PRIMARY = "primary_modifier"
+# Lo que tarda en llegar a la consola un Ctrl+C mandado por JARVIS.
+_INTERRUPT_SETTLE_SECONDS = 0.3
+# Teclas que atiende el sistema y no la ventana que este delante.
+_SYSTEM_KEYS = frozenset({"volumemute", "volumedown", "volumeup", "printscreen", "capslock", "numlock"})
 
 
 # ============================================================================
-# DECORADOR PARA CAPACIDADES DEL TECLADO
+# REGISTRO
 # ============================================================================
+
 
 def keyboard_capability(
     name: str,
     description: str,
-    preconditions: List[str] = None,
-    effects: List[str] = None,
+    effects: Optional[List[str]] = None,
     cost: float = 1.0,
-    required_resources: List[str] = None,
+    required_resources: Optional[List[str]] = None,
     application: Optional[str] = None,
     success_checker: Optional[Callable] = None,
     planner_enabled: bool = True,
-    keyboard_action: str = "basic"
+    keyboard_action: str = "basic",
+    destructive: bool = False,
 ):
+    """Registra una accion de teclado en el registro de acciones.
+
+    ``destructive``: puede perder trabajo sin guardar; el flujo de voz pide
+    confirmacion antes de ejecutarla.
     """
-    Decorador para registrar capacidades del teclado en el sistema de planificacion.
-    
-    Args:
-        name: Nombre de la capacidad
-        description: Descripcion detallada
-        preconditions: Condiciones requeridas para ejecutar
-        effects: Efectos sobre el estado del sistema
-        cost: Coste de ejecucion para planificacion
-        required_resources: Recursos necesarios
-        application: Aplicacion asociada
-        success_checker: Funcion para verificar exito
-        planner_enabled: Puede ser usada por el planificador?
-        keyboard_action: Tipo de accion de teclado basica
-    """
-    
+
     def decorator(func: Callable):
-        # Crear metadatos de la accion
-        action_info = ActionInfo(
-            name=name,
-            description=description,
-            action_type=ActionType.INTERACTION,
-            function=func,
-            parameters=func.__annotations__,
-            module=func.__module__,
-            category="keyboard",
-            tags=["keyboard", keyboard_action],
-            confidence_threshold=0.8,
-            preconditions=preconditions or [],
-            effects=effects or [],
-            cost=cost,
-            dependencies=required_resources or [],
-            capability=f"keyboard.{keyboard_action}",
-            application=application,
-            required_resources=required_resources or [],
-            success_checker=success_checker,
-            planner_enabled=planner_enabled
-        )
-        
-        # Registrar en el action registry
         register_action(
             name=name,
             description=description,
             action_type=ActionType.INTERACTION,
             category="keyboard",
-            tags=["keyboard", keyboard_action],
-            preconditions=preconditions or [],
+            tags=["keyboard", keyboard_action] + (["destructive"] if destructive else []),
             effects=effects or [],
             cost=cost,
             capability=f"keyboard.{keyboard_action}",
             application=application,
             required_resources=required_resources or [],
-            planner_enabled=planner_enabled
+            success_checker=success_checker,
+            planner_enabled=planner_enabled,
         )(func)
-        
         logger.info(f"Capacidad registrada: {name}")
         return func
-    
+
     return decorator
 
 
 # ============================================================================
-# CAPACIDADES MIGRADAS DEL TECLADO
+# ENVIO DE TECLAS
 # ============================================================================
+
+
+def _logical_keys(keys: Sequence[Any]) -> List[str]:
+    """Teclas en minusculas con el nombre que entiende el contrato de escritorio."""
+    cleaned = [str(key).strip().lower() for key in keys if str(key or "").strip()]
+    return [_KEY_ALIASES.get(key, key) for key in cleaned]
+
+
+def _for_this_system(keys: List[str]) -> List[str]:
+    """En macOS, "control c" o "control s" son Cmd+C y Cmd+S: con Control no copian ni guardan."""
+    letter = len(keys[-1]) == 1 and keys[-1].isalpha() if keys else False
+    if is_macos() and letter and set(keys[:-1]) in ({"ctrl"}, {"ctrl", "shift"}):
+        return [PRIMARY if key == "ctrl" else key for key in keys]
+    return keys
+
+
+def _has_focus(adapter: Any, window_id: Optional[int]) -> bool:
+    """True si no se pide ventana o la pedida es la que tiene el foco."""
+    if window_id is None:
+        return True
+    try:
+        return bool(adapter is not None and adapter.is_foreground(int(window_id)))
+    except Exception as exc:
+        logger.warning("No se pudo comprobar el foco de la ventana %s: %s", window_id, exc)
+        return False
+
+
+def _for_the_system(keys: Sequence[str]) -> bool:
+    """Cambiar de ventana, el menu Inicio, el volumen o los bloqueos: da igual que ventana haya delante."""
+    switch = {"alt"} if is_windows() else {PRIMARY, "cmd"}
+    switching = keys[-1] == "tab" and not switch.isdisjoint(keys)
+    return switching or keys[-1] in _SYSTEM_KEYS or ("win" in keys and is_windows())
+
+
+def _refuse_own_window(adapter: Any) -> None:
+    """Lo que se teclea va a la ventana que este delante: si es la de JARVIS, se niega y lo dice."""
+    try:
+        front = adapter.get_foreground_window() if adapter is not None else None
+        own = front is not None and front.ok and front.value is not None and runs_jarvis(front.value)
+    except Exception as exc:
+        logger.debug("No se pudo mirar que ventana esta delante: %s", exc)
+        return
+    if own:
+        raise RuntimeError("Delante est\u00e1 mi propia ventana. Pon delante la tuya y d\u00edmelo otra vez")
+
+
+@contextmanager
+def _deaf_to_own_interrupt(keys: Sequence[str]) -> Iterator[None]:
+    """Un Ctrl+C mandado por JARVIS puede llegar a la terminal del editor en el que corre: no es una orden de apagarse."""
+    copying = keys[-1] == "c" and bool({"ctrl", PRIMARY} & set(keys))
+    if not copying or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+        time.sleep(_INTERRUPT_SETTLE_SECONDS)
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler if previous is None else previous)
+
+
+def _fallback_keys(keys: Sequence[str]) -> List[str]:
+    """Las mismas teclas con el nombre que entiende pyautogui."""
+    primary = "command" if is_macos() else "ctrl"
+    return [primary if key == PRIMARY else key for key in keys]
+
+
+def _press(keys: Sequence[Any], window_id: Optional[int] = None) -> bool:
+    """Pulsa una tecla o una combinacion. ``RuntimeError`` con el motivo si el sistema no la acepta."""
+    logical = _logical_keys(keys)
+    if not logical:
+        logger.info("Ninguna tecla que pulsar")
+        return False
+    combo = "+".join(logical)
+    adapter = _desktop_platform()
+    if not _has_focus(adapter, window_id):
+        logger.warning("Teclas %s no enviadas: la ventana %s no tiene el foco", combo, window_id)
+        return False
+    if window_id is None and not _for_the_system(logical):
+        _refuse_own_window(adapter)
+    with _deaf_to_own_interrupt(logical):
+        if adapter is not None:
+            result = adapter.press_keys(logical)
+            if result.ok:
+                return True
+            if not _can_fallback(result):
+                raise RuntimeError(f"No se pudo pulsar {combo}: {result.error.for_user()}")
+        # Respaldo: sistema sin adaptador o entrada no soportada por el.
+        pyautogui.hotkey(*_fallback_keys(logical))
+        return True
+
+
+def _type(text: str, interval: float, window_id: Optional[int] = None) -> bool:
+    """Escribe ``text``. ``RuntimeError`` con el motivo si el sistema no lo acepta."""
+    adapter = _desktop_platform()
+    if not _has_focus(adapter, window_id):
+        logger.warning("Texto no enviado: la ventana %s no tiene el foco", window_id)
+        return False
+    if window_id is None:
+        _refuse_own_window(adapter)
+    if adapter is not None:
+        result = adapter.type_text(text)
+        if result.ok:
+            return True
+        if not _can_fallback(result):
+            raise RuntimeError(f"No se pudo escribir el texto: {result.error.for_user()}")
+    pyautogui.write(text, interval=interval)
+    return True
+
+
+def _typing_interval(interval: Optional[float]) -> float:
+    """Pausa entre teclas del respaldo: la pedida o la de config.json; nunca negativa."""
+    value: Any = getattr(keyboard_config, "typing_interval", 0.05) if interval is None else interval
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        logger.warning("Intervalo de escritura invalido. Se utilizara 0.05.")
+        return 0.05
+
+
+# ============================================================================
+# ACCIONES
+# ============================================================================
+
 
 @keyboard_capability(
     name="type_text",
     description="Escribir texto en el campo activo",
-    preconditions=["keyboard_available", "field_focused"],
     effects=["text_typed", "field_updated", "content_changed"],
     cost=2.0,
-    required_resources=["focused_field"]
+    required_resources=["focused_field"],
 )
-def type_text(text: str, interval: Optional[float] = None, field_id: Optional[str] = None) -> bool:
+def type_text(
+    text: str,
+    interval: Optional[float] = None,
+    field_id: Optional[str] = None,
+    window_id: Optional[int] = None,
+) -> bool:
+    """Escribe ``text`` donde este el foco.
+
+    ``field_id`` no se usa: no hay forma de saber que campo tiene el foco.
+    ``interval`` solo afecta al respaldo pyautogui.
     """
-    Escribir texto en el campo activo o en un campo especifico.
-    
-    Nueva arquitectura:
-    - Verifica disponibilidad del teclado
-    - Puede verificar si un campo especifico esta enfocado
-    - Registra cambios en el estado
-    - Devuelve exito/fracaso para el planificador
-    """
-    
+    del field_id  # firma publica: se acepta y no se usa
     if not text:
         logger.info("Texto vacio proporcionado")
         return False
-    
     text = str(text)
-    preview = text[:50]
-    logger.info("Escribiendo texto: '" + preview + "...'")
-    
-    try:
-        # Validar intervalo de escritura
-        if interval is None:
-            interval = getattr(keyboard_config, "typing_interval", 0.05)
-        
-        typing_interval = max(0.0, float(interval))
-        
-        # Ejecutar escritura
-        pyautogui.write(text, interval=typing_interval)
-        
-        logger.debug(f"Texto escrito: {preview}...")
-        return True
-        
-    except Exception as e:
-        logger.error(f"Error en type_text: {e}")
-
-        return False
+    # Solo la longitud: lo dictado puede ser privado y no va al log.
+    logger.info("Escribiendo texto (%d caracteres)", len(text))
+    return _type(text, _typing_interval(interval), window_id)
 
 
 @keyboard_capability(
     name="press_key",
     description="Presionar una tecla individual",
-    preconditions=["keyboard_available"],
     effects=["key_pressed", "input_executed"],
     cost=0.5,
-    required_resources=[]
 )
-def press_key(key: str, hold_time: float = 0.1) -> bool:
-    """
-    Presionar una tecla individual.
-    
-    Nueva arquitectura:
-    - Validacion de teclas validas
-    - Tiempo de espera configurable
-    - Registro de la accion ejecutada
-    """
-    
+def press_key(key: str, hold_time: float = 0.1, window_id: Optional[int] = None) -> bool:
+    """Pulsa una tecla; ``hold_time`` es la espera posterior."""
     if not key:
         logger.info("Tecla vacia proporcionada")
         return False
-    
-    key = str(key).strip()
-    logger.debug(f"Presionando tecla: {key}")
-    
-    try:
-        # Ejecutar pulsacion
-        pyautogui.press(key)
-        
-        # Esperar si es necesario (para teclas especiales)
-        if hold_time > 0:
-            time.sleep(hold_time)
-        
-        logger.info(f"Tecla '{key}' presionada")
-        return True
-        
-    except Exception as e:
-        logger.error(f"Error en press_key: {e}")
-
-        return False
+    pressed = _press([key], window_id)
+    if pressed and hold_time > 0:
+        time.sleep(hold_time)
+    return pressed
 
 
 @keyboard_capability(
     name="execute_hotkey",
     description="Ejecutar combinaci\u00f3n de teclas",
-    preconditions=["keyboard_available", "application_active"],
     effects=["hotkey_executed", "shortcut_triggered"],
     cost=1.0,
-    required_resources=["active_application"]
+    required_resources=["active_application"],
 )
-def execute_hotkey(*keys: str, hold_time: float = 0.1) -> bool:
+def execute_hotkey(
+    *keys: str,
+    combo: Any = None,
+    hold_time: float = 0.1,
+    window_id: Optional[int] = None,
+) -> bool:
+    """Pulsa una combinacion de teclas.
+
+    Desde codigo las teclas van como argumentos (``execute_hotkey("ctrl", "c")``).
+    Por el registro de acciones, que no pasa argumentos sueltos, van en
+    ``combo`` (el primer parametro de un comando): una lista (``["ctrl", "c"]``)
+    o un texto (``"ctrl+c"``; en ``"ctrl++"`` la ultima es la tecla +).
     """
-    Ejecutar combinacion de teclas (hotkeys).
-    
-    Nueva arquitectura:
-    - Soporte para multiples modificadores
-    - Validacion de combinaciones validas
-    - Contexto de aplicacion requerido
-    """
-    
-    if not keys:
-        logger.info("Ninguna tecla proporcionada para hotkey")
-        return False
-    
-    # Limpiar y validar teclas
-    cleaned_keys = [str(key).strip().lower() for key in keys if key]
-    if not cleaned_keys:
-        logger.info("Teclas invalidas en hotkey")
-        return False
-    
-    hotkey_str = " + ".join(cleaned_keys)
-    logger.info(f"Ejecutando hotkey: {hotkey_str}")
-    
-    try:
-        # Ejecutar hotkey
-        pyautogui.hotkey(*cleaned_keys)
-        
-        # Esperar estabilidad
-        if hold_time > 0:
-            time.sleep(hold_time)
-        
-        logger.info(f"Hotkey ejecutado: {hotkey_str}")
-        return True
-        
-    except Exception as e:
-        logger.error(f"Error en execute_hotkey: {e}")
-
-        return False
+    extra = re.split(r"\+(?=.)", combo) if isinstance(combo, str) else list(combo or [])
+    wanted = _for_this_system(_logical_keys(list(keys) + extra))
+    if wanted in (["alt", "f4"], [PRIMARY, "q"], ["cmd", "q"]):
+        # Por aqui se cerraba sin la pregunta que hace ``close_window``.
+        raise RuntimeError("Eso cierra lo que tengas delante. Dime 'cierra la ventana' y te pregunto antes")
+    pressed = _press(wanted, window_id)
+    if pressed and hold_time > 0:
+        time.sleep(hold_time)
+    return pressed
 
 
-# Capacidad comun para operaciones de texto
 @keyboard_capability(
     name="copy_text",
-    description="Copiar texto seleccionado (Ctrl+C)",
-    preconditions=["text_selected", "clipboard_available"],
+    description="Copiar texto seleccionado (Ctrl+C; Cmd+C en macOS)",
     effects=["text_copied", "clipboard_updated"],
     cost=1.0,
-    required_resources=["selected_text"]
+    required_resources=["selected_text"],
 )
 def copy_text() -> bool:
-    """Copiar texto seleccionado al portapapeles."""
-    
-    logger.info("Ejecutando Ctrl+C (Copiar)...")
-    
-    try:
-        execute_hotkey("ctrl", "c")
-        logger.info("Texto copiado al portapapeles")
-        return True
-    except Exception as e:
-        logger.error(f"Error en copy_text: {e}")
-
-        return False
+    """Copia la seleccion al portapapeles."""
+    return _press([PRIMARY, "c"])
 
 
 @keyboard_capability(
     name="paste_text",
-    description="Pegar texto desde el portapapeles (Ctrl+V)",
-    preconditions=["clipboard_available", "field_focused"],
+    description="Pegar texto desde el portapapeles (Ctrl+V; Cmd+V en macOS)",
     effects=["text_pasted", "field_updated"],
     cost=1.0,
-    required_resources=["focused_field", "clipboard_content"]
+    required_resources=["focused_field", "clipboard_content"],
 )
 def paste_text() -> bool:
-    """Pegar texto desde el portapapeles."""
-    
-    logger.info("Ejecutando Ctrl+V (Pegar)...")
-    
-    try:
-        execute_hotkey("ctrl", "v")
-        logger.info("Texto pegado")
-        return True
-    except Exception as e:
-        logger.error(f"Error en paste_text: {e}")
-
-        return False
+    """Pega el portapapeles donde este el foco."""
+    return _press([PRIMARY, "v"])
 
 
 @keyboard_capability(
     name="cut_text",
-    description="Cortar texto seleccionado (Ctrl+X)",
-    preconditions=["text_selected", "clipboard_available"],
+    description="Cortar texto seleccionado (Ctrl+X; Cmd+X en macOS)",
     effects=["text_cut", "clipboard_updated", "field_cleared"],
     cost=1.0,
-    required_resources=["selected_text"]
+    required_resources=["selected_text"],
 )
 def cut_text() -> bool:
-    """Cortar texto seleccionado al portapapeles."""
-    
-    logger.info("Ejecutando Ctrl+X (Cortar)...")
-    
-    try:
-        execute_hotkey("ctrl", "x")
-        logger.info("Texto cortado")
-        return True
-    except Exception as e:
-        logger.error(f"Error en cut_text: {e}")
-
-
-        return False
+    """Corta la seleccion al portapapeles."""
+    return _press([PRIMARY, "x"])
 
 
 @keyboard_capability(
     name="select_all",
-    description="Seleccionar todo el texto (Ctrl+A)",
-    preconditions=["field_focused", "text_available"],
+    description="Seleccionar todo el texto (Ctrl+A; Cmd+A en macOS)",
     effects=["text_selected", "selection_complete"],
     cost=0.8,
-    required_resources=["focused_field"]
+    required_resources=["focused_field"],
 )
 def select_all_text() -> bool:
-    """Seleccionar todo el texto en el campo activo."""
-    
-    logger.info("Ejecutando Ctrl+A (Seleccionar todo)...")
-    
-    try:
-        execute_hotkey("ctrl", "a")
-        logger.info("Texto seleccionado completo")
-        return True
-    except Exception as e:
-        logger.error(f"Error en select_all_text: {e}")
-
-        return False
+    """Selecciona todo el texto del campo activo."""
+    return _press([PRIMARY, "a"])
 
 
-# Capacidad para navegacion por teclado
 @keyboard_capability(
     name="navigate_tab",
     description="Navegar con Tabulador",
-    preconditions=["keyboard_available", "ui_navigable"],
     effects=["field_changed", "focus_moved"],
     cost=0.5,
-    required_resources=[]
 )
 def navigate_tab(forward: bool = True) -> bool:
-    """
-    Navegar entre campos con Tabulador.
-    
-    Args:
-        forward: True para Tab adelante, False para Shift+Tab atras
-    """
-    
-    direction = "adelante" if forward else "atr\u00e1s"
-    logger.info(f"Navegacion con Tab: {direction}")
-    
-    try:
-        if forward:
-            press_key("tab")
-        else:
-            execute_hotkey("shift", "tab")
-        
-        logger.info(f"Navegacion completada: {direction}")
-        return True
-    except Exception as e:
-        logger.error(f"Error en navigate_tab: {e}")
-
-        return False
+    """Pasa al campo siguiente (Tab) o al anterior (Mayus+Tab)."""
+    return _press(["tab"] if forward else ["shift", "tab"])
 
 
 @keyboard_capability(
     name="navigate_enter",
     description="Confirmar con Enter",
-    preconditions=["field_focused", "form_submittable"],
     effects=["form_submitted", "action_confirmed"],
     cost=0.5,
-    required_resources=["focused_field"]
+    required_resources=["focused_field"],
 )
 def navigate_enter() -> bool:
-    """Confirmar accion con la tecla Enter."""
-    
-    logger.info("Presionando Enter para confirmar...")
-    
-    try:
-        press_key("enter")
-        logger.info("Accion confirmada con Enter")
-
-        return True
-    except Exception as e:
-        logger.error(f"Error en navigate_enter: {e}")
-
-        return False
+    """Confirma con la tecla Enter."""
+    return _press(["enter"])
 
 
-# Capacidad para atajos de sistema
 @keyboard_capability(
     name="switch_window",
-    description="Cambiar de ventana (Alt+Tab)",
-    preconditions=["multiple_windows", "window_switchable"],
+    description="Cambiar de ventana (Alt+Tab; Cmd+Tab en macOS)",
     effects=["window_switched", "focus_changed"],
     cost=1.5,
-    required_resources=[]
 )
 def switch_window() -> bool:
-    """Cambiar a la siguiente ventana con Alt+Tab."""
-    
-    logger.info("Ejecutando Alt+Tab (Cambiar ventana)...")
-    
-    try:
-        execute_hotkey("alt", "tab")
-        logger.info("Ventana cambiada")
-        return True
-    except Exception as e:
-        logger.error(f"Error en switch_window: {e}")
-
-        return False
+    """Cambia a la aplicacion siguiente."""
+    return _press([PRIMARY, "tab"] if is_macos() else ["alt", "tab"])
 
 
 @keyboard_capability(
     name="close_window",
-    description="Cerrar ventana (Alt+F4)",
-    preconditions=["window_closable", "no_unsaved_data"],
+    description="Cerrar la ventana activa",
     effects=["window_closed", "application_terminated"],
     cost=1.0,
-    required_resources=["active_window"]
+    required_resources=["active_window"],
+    # Cierra la ventana que tenga el foco, sea la que sea.
+    destructive=True,
 )
 def close_window() -> bool:
-    """Cerrar la ventana activa con Alt+F4."""
-    
-    logger.info("Ejecutando Alt+F4 (Cerrar ventana)...")
-    
-    try:
-        execute_hotkey("alt", "f4")
-        logger.info("Ventana cerrada")
-        return True
-    except Exception as e:
-        logger.error(f"Error en close_window: {e}")
+    """Cierra de forma ordenada la ventana que tiene el foco.
 
-        return False
+    Se lo pide a la ventana por el adaptador de escritorio (la aplicacion
+    puede preguntar si guarda). Alt+F4 solo queda como respaldo en Windows
+    cuando no hay adaptador o este no sabe leer o cerrar la ventana activa; en
+    macOS ese atajo no cierra nada, asi que alli se dice que no se pudo.
+    """
+    adapter = _desktop_platform()
+    if adapter is not None:
+        front = adapter.get_foreground_window()
+        if front.ok:
+            _check_closable(front.value)
+        result = adapter.close_window(int(front.value.window_id)) if front.ok else front
+        if result.ok:
+            return True
+        if not _can_fallback(result):
+            raise RuntimeError(f"No se pudo cerrar la ventana activa: {result.error.for_user()}")
+    if is_macos():
+        raise RuntimeError("No se pudo cerrar la ventana activa: el sistema no ofrece c\u00f3mo hacerlo")
+    return _press(["alt", "f4"])
+
+
+def _check_closable(window: Any) -> None:
+    """``RuntimeError`` si cerrar ``window`` apagaria JARVIS o el ordenador, o si no hay ninguna."""
+    # Import diferido: el lanzador de aplicaciones importa muchos modulos.
+    from src.hands.apps.platform_launch import _is_shell_window
+
+    if window is None or _is_shell_window(window):
+        # Al escritorio de Windows, cerrar le pide apagar el equipo.
+        raise RuntimeError("No hay ninguna ventana delante que cerrar")
+    if runs_jarvis(window, closing=True):
+        raise RuntimeError("Esa ventana es la m\u00eda: si la cierro, me apago")
 
 
 @keyboard_capability(
     name="open_start_menu",
     description="Abrir men\u00fa de inicio (Tecla Windows)",
-    preconditions=["system_available"],
     effects=["start_menu_opened", "menu_visible"],
     cost=0.5,
-    required_resources=[]
 )
 def open_start_menu() -> bool:
-    """Abrir el menu de inicio de Windows."""
-    
-    logger.info("[KEYBOARD] Abriendo menu de inicio...")
-    
-    try:
-        press_key("win")
-        time.sleep(0.2)  # Esperar a que el menu se abra
-        logger.info(r"[KEYBOARD] Menu de inicio abierto")
-
-        return True
-    except Exception as e:
-        logger.error(r"[KEYBOARD] Error en open_start_menu: %s", e)
-
-        return False
+    """Abre el menu Inicio de Windows; en otro sistema no existe."""
+    if not is_windows():
+        raise RuntimeError("El men\u00fa Inicio solo existe en Windows")
+    opened = _press(["win"])
+    if opened:
+        time.sleep(0.2)  # el menu tarda en abrirse
+    return opened
 
 
-# ============================================================================
-# FUNCIONES DE COMPATIBILIDAD (mantenidas para transicion)
-# ============================================================================
-
-def _get_typing_interval(interval: Optional[float]) -> float:
-    """Obtiene el intervalo de escritura (mantenido por compatibilidad)."""
-    if interval is None:
-        interval = getattr(keyboard_config, "typing_interval", 0.05)
-    
-    try:
-        return max(0.0, float(interval))
-    except (TypeError, ValueError):
-        logger.warning(r"Intervalo de escritura invalido. Se utilizara 0.05.")
-
-        return 0.05
-
-
-def escribir_texto(texto: str, interval: Optional[float] = None) -> str:
-    """
-    Escribe texto en el campo activo (mantenido por compatibilidad).
-    """
-    texto = str(texto)
-    preview = texto[:50]
-    typing_interval = _get_typing_interval(interval)
-    
-    logger.info(r"[-] Accion: Escribiendo texto: '%s...'", preview)
-
-    
-    try:
-        pyautogui.write(texto, interval=typing_interval)
-        return f"Texto '{preview}...' escrito."
-    except Exception as e:
-        logger.error(r"Error en escribir_texto: %s", e)
-
-        return f"Error al escribir texto: {e}"
-
-
-def presionar_enter() -> str:
-    """
-    Presiona la tecla Enter (mantenido por compatibilidad).
-    """
-    logger.debug(r"[-] Accion: Presionando ENTER...")
-
-    try:
-        pyautogui.press("enter")
-        return "Enter presionado."
-    except Exception as e:
-        logger.error(r"Error en presionar_enter: %s", e)
-
-        return f"Error al presionar Enter: {e}"
-
-
-def presionar_tecla(tecla: str) -> str:
-    """
-    Presiona una tecla especifica (mantenido por compatibilidad).
-    """
-    tecla = str(tecla).strip()
-    
-    logger.debug(r"[-] Accion: Presionando tecla '%s'...", tecla)
-
-    
-    if not tecla:
-        return "Error al presionar tecla: la tecla est\u00e1 vac\u00eda."
-    
-    try:
-        pyautogui.press(tecla)
-        return f"Tecla '{tecla}' presionada."
-    except Exception as e:
-        logger.error(r"Error en presionar_tecla: %s", e)
-
-        return f"Error al presionar tecla: {e}"
-
-
-def copiar() -> str:
-    """
-    Ejecuta Ctrl+C (Copiar) (mantenido por compatibilidad).
-    """
-    logger.info(r"[-] Accion: Ejecutando Control + C (Copiar)...")
-
-    try:
-        pyautogui.hotkey("ctrl", "c")
-        return "Texto copiado al portapapeles."
-    except Exception as e:
-        logger.error(r"Error en copiar: %s", e)
-
-        return f"Error al copiar: {e}"
-
-
-def pegar() -> str:
-    """
-    Ejecuta Ctrl+V (Pegar) (mantenido por compatibilidad).
-    """
-    logger.info(r"[-] Accion: Ejecutando Control + V (Pegar)...")
-
-    try:
-        pyautogui.hotkey("ctrl", "v")
-        return "Texto pegado."
-    except Exception as e:
-        logger.error(r"Error en pegar: %s", e)
-
-        return f"Error al pegar: {e}"
-
-
-def cortar() -> str:
-    """
-    Ejecuta Ctrl+X (Cortar) (mantenido por compatibilidad).
-    """
-    logger.info(r"[-] Accion: Ejecutando Control + X (Cortar)...")
-
-    try:
-        pyautogui.hotkey("ctrl", "x")
-        return "Texto cortado."
-    except Exception as e:
-        logger.error(r"Error en cortar: %s", e)
-
-        return f"Error al cortar: {e}"
-
-
-def seleccionar_todo() -> str:
-    """
-    Ejecuta Ctrl+A (Seleccionar todo) (mantenido por compatibilidad).
-    """
-    logger.debug(r"[-] Accion: Ejecutando Control + A (Seleccionar todo)...")
-
-    try:
-        pyautogui.hotkey("ctrl", "a")
-        return "Todo seleccionado."
-    except Exception as e:
-        logger.error(r"Error en seleccionar_todo: %s", e)
-
-        return f"Error al seleccionar: {e}"
-
-
-def cambiar_ventana() -> str:
-    """
-    Ejecuta Alt+Tab (Cambiar ventana) (mantenido por compatibilidad).
-    """
-    logger.debug(r"[-] Accion: Ejecutando Alt + Tab (Cambiar ventana)...")
-
-    try:
-        pyautogui.hotkey("alt", "tab")
-        return "Ventana cambiada."
-    except Exception as e:
-        logger.error(r"Error en cambiar_ventana: %s", e)
-
-        return f"Error al cambiar ventana: {e}"
-
-
-def cerrar_ventana() -> str:
-    """
-    Ejecuta Alt+F4 (Cerrar ventana) (mantenido por compatibilidad).
-    """
-    logger.debug(r"[-] Accion: Ejecutando Alt + F4 (Cerrar ventana)...")
-
-    try:
-        pyautogui.hotkey("alt", "f4")
-        return "Ventana cerrada."
-    except Exception as e:
-        logger.error(r"Error en cerrar_ventana: %s", e)
-
-        return f"Error al cerrar ventana: {e}"
-
-
-
-def tecla_super() -> str:
-    """
-    Presiona la tecla Windows (Super) (mantenido por compatibilidad).
-    """
-    logger.debug("[-] Accion: Presionando tecla Windows (Super)...")
-    try:
-        pyautogui.press("win")
-        return "Tecla Super presionada."
-    except Exception as e:
-        logger.error(f"Error al presionar Super: {e}")
-
-
-
-def abrir_menu_inicio() -> str:
-    """
-    Abre el menu de inicio de Windows (mantenido por compatibilidad).
-    """
-    logger.info(r"[-] Accion: Abriendo menu de inicio...")
-
-    try:
-
-        pyautogui.press("win")
-        time.sleep(0.2)
-        return "Men\u00fa de inicio abierto."
-    except Exception as e:
-        logger.error(r"Error en abrir_menu_inicio: %s", e)
-        return f"Error al abrir men\u00fa: {e}"
-
-
-
-# ============================================================================
-# SISTEMA DE CAPACIDADES (nuevo para planificacion)
-# ============================================================================
-
-class KeyboardCapabilitySystem:
-    """
-    Sistema de capacidades del teclado para la planificacion jerarquica.
-    
-    Proporciona un conjunto de capacidades reutilizables que el planificador
-    puede utilizar para construir rutas complejas de interaccion con el teclado.
-    """
-    
-    def __init__(self):
-        """Inicializar el sistema de capacidades."""
-        self.capabilities = self._initialize_capabilities()
-    
-    def _initialize_capabilities(self) -> Dict[str, Dict[str, Any]]:
-        """Inicializar el catalogo de capacidades."""
-        return {
-            "text": {
-                "type_text": {
-                    "description": "Escribir texto en campo activo",
-                    "cost": 2.0,
-                    "preconditions": ["keyboard_available", "field_focused"],
-                    "effects": ["text_typed", "field_updated"]
-                },
-                "copy_text": {
-                    "description": "Copiar texto (Ctrl+C)",
-                    "cost": 1.0,
-                    "preconditions": ["text_selected", "clipboard_available"],
-                    "effects": ["text_copied", "clipboard_updated"]
-                },
-                "paste_text": {
-                    "description": "Pegar texto (Ctrl+V)",
-                    "cost": 1.0,
-                    "preconditions": ["clipboard_available", "field_focused"],
-                    "effects": ["text_pasted", "field_updated"]
-                },
-                "cut_text": {
-                    "description": "Cortar texto (Ctrl+X)",
-                    "cost": 1.0,
-                    "preconditions": ["text_selected", "clipboard_available"],
-                    "effects": ["text_cut", "clipboard_updated"]
-                },
-                "select_all_text": {
-                    "description": "Seleccionar todo (Ctrl+A)",
-                    "cost": 0.8,
-                    "preconditions": ["field_focused", "text_available"],
-                    "effects": ["text_selected", "selection_complete"]
-                }
-            },
-            "navigation": {
-                "navigate_tab": {
-                    "description": "Navegar con Tabulador",
-                    "cost": 0.5,
-                    "preconditions": ["keyboard_available", "ui_navigable"],
-                    "effects": ["field_changed", "focus_moved"]
-                },
-                "navigate_enter": {
-                    "description": "Confirmar con Enter",
-                    "cost": 0.5,
-                    "preconditions": ["field_focused", "form_submittable"],
-                    "effects": ["form_submitted", "action_confirmed"]
-                }
-            },
-            "shortcuts": {
-                "execute_hotkey": {
-                    "description": "Ejecutar combinaci\u00f3n de teclas",
-                    "cost": 1.0,
-                    "preconditions": ["keyboard_available", "application_active"],
-                    "effects": ["hotkey_executed", "shortcut_triggered"]
-                },
-                "switch_window": {
-                    "description": "Cambiar ventana (Alt+Tab)",
-                    "cost": 1.5,
-                    "preconditions": ["multiple_windows", "window_switchable"],
-                    "effects": ["window_switched", "focus_changed"]
-                },
-                "close_window": {
-                    "description": "Cerrar ventana (Alt+F4)",
-                    "cost": 1.0,
-                    "preconditions": ["window_closable", "no_unsaved_data"],
-                    "effects": ["window_closed", "application_terminated"]
-                },
-                "open_start_menu": {
-                    "description": "Abrir men\u00fa de inicio",
-                    "cost": 0.5,
-                    "preconditions": ["system_available"],
-                    "effects": ["start_menu_opened", "menu_visible"]
-                }
-            },
-            "basic": {
-                "press_key": {
-                    "description": "Presionar tecla individual",
-                    "cost": 0.5,
-                    "preconditions": ["keyboard_available"],
-                    "effects": ["key_pressed", "input_executed"]
-                }
-            }
-        }
-    
-    def get_capabilities_for_context(self, context: Dict[str, Any]) -> List[str]:
-        """
-        Obtener capacidades que se pueden ejecutar con el contexto dado.
-        
-        Args:
-            context: Contexto actual del sistema (aplicacion activa, estado, etc.)
-        """
-        available_capabilities = []
-        
-        for category, caps in self.capabilities.items():
-            for cap_name, cap_info in caps.items():
-                # Verificar precondiciones contra el contexto
-                required_conditions = cap_info.get("preconditions", [])
-                if self._check_conditions(required_conditions, context):
-                    available_capabilities.append(f"{category}.{cap_name}")
-        
-        return available_capabilities
-    
-    def _check_conditions(self, conditions: List[str], context: Dict[str, Any]) -> bool:
-        """Verificar si las condiciones se cumplen en el contexto dado."""
-        for condition in conditions:
-            # Simplificado: en un sistema real esto seria mas complejo
-            if condition == "keyboard_available":
-                # Asumir que el teclado esta disponible por defecto
-                continue
-            elif condition == "field_focused":
-                # Verificar si hay un campo enfocado en el contexto
-                if not context.get("focused_field"):
-                    return False
-            elif condition == "application_active":
-                # Verificar si hay una aplicacion activa
-                if not context.get("active_application"):
-                    return False
-            elif condition == "text_selected":
-                # Verificar si hay texto seleccionado
-                if not context.get("text_selected"):
-                    return False
-            # Anadir mas condiciones segun sea necesario
-        
-        return True
-    
-    def can_execute_capability(self, capability_name: str, context: Dict[str, Any]) -> bool:
-        """Se puede ejecutar una capacidad con el contexto dado?"""
-        parts = capability_name.split(".")
-        if len(parts) != 2:
-            return False
-        
-        category, cap_name = parts
-        if category not in self.capabilities:
-            return False
-        
-        cap_info = self.capabilities[category].get(cap_name)
-        if not cap_info:
-            return False
-        
-        required_conditions = cap_info.get("preconditions", [])
-        return self._check_conditions(required_conditions, context)
-
-
-# Instancia global del sistema de capacidades
-_keyboard_capability_system: Optional[KeyboardCapabilitySystem] = None
-
-
-def get_keyboard_capability_system() -> KeyboardCapabilitySystem:
-    """Obtener la instancia global del sistema de capacidades del teclado."""
-    global _keyboard_capability_system
-    
-    if _keyboard_capability_system is None:
-        _keyboard_capability_system = KeyboardCapabilitySystem()
-    
-    return _keyboard_capability_system
+__all__ = [
+    "keyboard_capability",
+    "type_text",
+    "press_key",
+    "execute_hotkey",
+    "copy_text",
+    "paste_text",
+    "cut_text",
+    "select_all_text",
+    "navigate_tab",
+    "navigate_enter",
+    "switch_window",
+    "close_window",
+    "open_start_menu",
+]

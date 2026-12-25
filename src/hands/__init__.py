@@ -10,6 +10,8 @@ from src.hands.input import mouse
 
 # Importar y registrar modulos de aplicaciones
 from src.hands.browsers import chrome
+from src.hands.browsers import tabs  # registra las acciones de pestanas
+from src.hands.actions import capture_actions  # registra las acciones de captura y vision
 
 __all__ = [
     'Executor', 

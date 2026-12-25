@@ -34,7 +34,7 @@ import pytest
 
 from src.core.operation_errors import ErrorCode, IdempotencyRegistry, OperationStage
 from src.desktop.platform_contract import Capability, CapabilityStatus
-from src.hands.apps.launch_windows import WindowsLaunchAdapter
+from src.hands.apps.launch_windows import WindowsLaunchAdapter, _shortcut_process_names
 from src.hands.apps.platform_launch import (
     NOT_FOUND,
     TARGET_AUMID,
@@ -126,7 +126,9 @@ class TestLanzamientoBase:
         assert _codigo(resultado.error) == codigo
         assert resultado.error.stage == etapa
 
-    @pytest.mark.parametrize("url", ["ftp://servidor/x", "file:///C:/x", "javascript:alert(1)"])
+    @pytest.mark.parametrize("url", [
+        "ftp://servidor/x", "file:///C:/x", "javascript:alert(1)", "http://", "https://exa mple.com",
+    ])
     def test_url_no_http_no_se_abre(self, url):
         abiertas: List[str] = []
         resultado = ApplicationLaunchAdapter().launch(
@@ -267,6 +269,28 @@ class TestAdaptadorWindows:
         resultado = servicio._target_preflight(destino)
         assert resultado is not None and not resultado.success
         assert _codigo(resultado.error) == ErrorCode.UNSUPPORTED_URI
+
+    @pytest.mark.parametrize(("nombre", "destino", "procesos"), [
+        ("Spotify", "C:\\Users\\x\\AppData\\Roaming\\Spotify\\Spotify.exe", ["Spotify.exe"]),
+        ("Discord", "C:\\Users\\x\\AppData\\Local\\Discord\\Update.exe", ["Discord.exe"]),
+        ("GitHub Desktop", "C:\\Users\\x\\AppData\\Local\\GitHubDesktop\\Update.exe", ["GitHubDesktop.exe"]),
+        ("YouTube", "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe", []),
+    ])
+    def test_proceso_de_un_acceso_directo_que_arranca_otro_programa(self, nombre, destino, procesos):
+        assert _shortcut_process_names(nombre, destino) == procesos
+
+    def test_el_nombre_del_inventario_va_sin_la_extension_del_acceso_directo(self, monkeypatch):
+        """Como "Discord.lnk" no se reconocia ni su proceso ni el titulo de su ventana."""
+        monkeypatch.setattr(
+            "src.hands.apps.application_launch_classifier.resolver_target_acceso_directo",
+            lambda ruta: "C:\\Apps\\Discord\\Update.exe")
+        candidato = SimpleNamespace(
+            name="Discord.lnk", destination="C:\\Menu\\Discord.lnk", launch_type="acceso_directo", candidate_id="c1")
+
+        destino = _windows()._candidate_to_target(candidato)
+
+        assert destino is not None
+        assert (destino.display_name, destino.process_names) == ("Discord", ["Discord.exe"])
 
     def test_acceso_directo_inexistente(self, tmp_path):
         abiertos: List[str] = []

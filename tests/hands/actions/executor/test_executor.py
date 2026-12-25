@@ -10,7 +10,7 @@ Cubre:
 - Metodos de instancia: _evaluate_condition, _check_node_preconditions,
   _verify_node_success, _should_replan, _extract_capability_from_action,
   _action_provides_capability, _try_alternative, _parse_args,
-  _positional_to_named_parameters, _get_legacy_function,
+  _positional_to_named_parameters,
   execute_plan, execute_plan_with_replan, _replan_after_failure,
   _find_alternative_nodes, process_and_execute, create_goal_from_command,
   can_execute, list_commands, get_plannable_actions, get_action_info,
@@ -42,23 +42,12 @@ from src.hands.actions.action_registry import ActionInfo, ActionRegistry, Action
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
 
-def _patch_executor_logger():
-    """Returns a patch object that adds ``exception`` to the executor module logger."""
-    patcher = patch("src.hands.actions.executor.logger")
-    mock = patcher.start()
-    mock.exception = lambda *a, **kw: None
-    mock.info = MagicMock()
-    mock.warning = MagicMock()
-    mock.debug = MagicMock()
-    mock.error = MagicMock()
-    return mock
-
-
 @pytest.fixture
 def patched_logger():
-    patcher = _patch_executor_logger()
-    yield patcher
-    patcher.stop()
+    """Logger del modulo del ejecutor sustituido solo durante el test (el parche se quita al acabar)."""
+    with patch("src.hands.actions.executor.logger") as mock:
+        mock.exception = lambda *a, **kw: None
+        yield mock
 
 
 @pytest.fixture
@@ -355,11 +344,6 @@ class TestExecutorInit:
 
     def test_init_has_action_registry(self, executor):
         assert executor.action_registry is not None
-
-    def test_init_has_modules(self, executor):
-        assert "apps" in executor.modules
-        assert "key" in executor.modules
-        assert "mouse" in executor.modules
 
     def test_init_timeout_config(self, executor):
         assert executor.timeout_config is not None
@@ -1138,36 +1122,6 @@ class TestPositionalToNamedParameters:
 
 
 # ---------------------------------------------------------------------------
-# _get_legacy_function
-# ---------------------------------------------------------------------------
-
-class TestGetLegacyFunction:
-    def test_finds_function(self, executor):
-        func = executor._get_legacy_function("type_text")
-        assert func is not None
-        assert callable(func)
-
-    def test_finds_mouse_function(self, executor):
-        func = executor._get_legacy_function("move_to_position")
-        assert func is not None
-        assert callable(func)
-
-    def test_finds_keyboard_function(self, executor):
-        func = executor._get_legacy_function("press_key")
-        assert func is not None
-        assert callable(func)
-
-    def test_not_found(self, executor):
-        assert executor._get_legacy_function("nonexistent_function") is None
-
-    def test_empty_name(self, executor):
-        assert executor._get_legacy_function("") is None
-
-    def test_none_name(self, executor):
-        assert executor._get_legacy_function(None) is None  # type: ignore
-
-
-# ---------------------------------------------------------------------------
 # execute_plan / execute_plan_with_replan
 # ---------------------------------------------------------------------------
 
@@ -1504,14 +1458,37 @@ class TestGoalAchieved:
 # ---------------------------------------------------------------------------
 
 class TestProcessAndExecute:
+    @pytest.fixture
+    def tecleado(self):
+        """Lo que recibe el doble de ``type_text``."""
+        return []
+
+    @pytest.fixture
+    def executor(self, patched_logger, tecleado):
+        """Executor con un registro propio en el que ``type_text`` es un doble.
+
+        Con el registro global estos tests tecleaban "hello" de verdad en la
+        ventana que tuviera el foco.
+        """
+        del patched_logger  # solo se pide por su efecto
+        registro = ActionRegistry()
+
+        def type_text(text: str) -> bool:
+            tecleado.append(text)
+            return True
+
+        registro.register_action(name="type_text", description="Escribe texto (doble)")(type_text)
+        return Executor(registro)
+
     def test_no_command_returns_text(self, executor):
         result = executor.process_and_execute("Hello world, how are you?")
         assert "Hello world" in result
 
-    def test_command_pattern_matched(self, executor):
+    def test_command_pattern_matched(self, executor, tecleado):
         result = executor.process_and_execute("[CMD: type_text('hello')]")
         # type_text is a registered action, should be executed
         assert isinstance(result, str)
+        assert tecleado == ["hello"]
 
     def test_non_string_input(self, executor):
         result = executor.process_and_execute(42)  # type: ignore
@@ -1531,9 +1508,10 @@ class TestProcessAndExecute:
         result = executor.process_and_execute("[CMD: type_text({'text': 'hello'})]")
         assert isinstance(result, str)
 
-    def test_command_no_args(self, executor):
+    def test_command_no_args(self, executor, tecleado):
         result = executor.process_and_execute("[CMD: type_text]")
         assert isinstance(result, str)
+        assert tecleado == []  # sin texto no se llega a la accion
 
 
 # ---------------------------------------------------------------------------
@@ -1627,6 +1605,10 @@ class TestListCommands:
     def test_non_empty(self, executor):
         commands = executor.list_commands()
         assert len(commands) > 0
+
+    def test_solo_lista_acciones_registradas(self, executor):
+        """Antes ofrecia cualquier funcion publica de los modulos, que ya no se puede ejecutar por su nombre."""
+        assert set(executor.list_commands()) == set(executor.action_registry.list_actions())
 
 
 # ---------------------------------------------------------------------------

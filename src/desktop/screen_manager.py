@@ -194,16 +194,14 @@ class ScreenManager:
         self.chrome_config = get_chrome_config()
         self.project_root = Path(get_project_root())
 
-        detected = self._load_monitors_from_windows()
+        detected = self._detect_monitors()
         if detected:
             self.monitors: List[MonitorInfo] = detected
-            logger.info(
-                "[SCREEN-MANAGER] Topologia detectada directamente desde Windows."
-            )
+            logger.info("[SCREEN-MANAGER] Topologia detectada directamente del sistema.")
         else:
             self.monitors = self._load_monitors_from_config()
             logger.warning(
-                "[SCREEN-MANAGER] Deteccion Win32 no disponible; se utiliza "
+                "[SCREEN-MANAGER] El sistema no dice que monitores hay; se utiliza "
                 "config.json como fallback."
             )
 
@@ -444,6 +442,28 @@ class ScreenManager:
 
         return monitors
 
+    def _detect_monitors(self) -> List[MonitorInfo]:
+        """Monitores que hay ahora mismo, por Win32 en Windows y por el contrato de escritorio en los demas."""
+        return self._load_monitors_from_windows() if os.name == "nt" else self._load_monitors_from_platform()
+
+    def _load_monitors_from_platform(self) -> List[MonitorInfo]:
+        """Monitores fuera de Windows, en puntos y numerados de izquierda a derecha, como al mover una ventana."""
+        displays = sorted(
+            self.get_platform_displays(),
+            key=lambda d: (round(d.bounds.center[0], 3), round(d.bounds.center[1], 3), str(d.display_id)),
+        )
+        monitors = []
+        for index, display in enumerate(displays):
+            left, top = int(round(display.bounds.left)), int(round(display.bounds.top))
+            width, height = int(round(display.bounds.width)), int(round(display.bounds.height))
+            monitors.append(MonitorInfo(
+                handle=0, left=left, top=top, right=left + width, bottom=top + height, width=width, height=height,
+                is_primary=display.is_primary, index=index, monitor_id=index + 1,
+                name=display.name or f"Monitor {index + 1}", device_name=str(display.display_id),
+                scaled_width=width, scaled_height=height, coordinate_system=display.coordinate_space,
+            ))
+        return monitors
+
     # ========================================================================
     # FALLBACK CONFIG
     # ========================================================================
@@ -563,10 +583,10 @@ class ScreenManager:
     # ========================================================================
 
     def refresh_monitors(self) -> bool:
-        detected = self._load_monitors_from_windows()
+        detected = self._detect_monitors()
         if not detected:
             logger.warning(
-                "[SCREEN-MANAGER] Refresh Win32 fallido; se conserva la "
+                "[SCREEN-MANAGER] Refresh fallido; se conserva la "
                 "topologia actualmente cargada."
             )
             return False

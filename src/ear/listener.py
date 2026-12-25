@@ -22,7 +22,6 @@ except Exception as _exc:  # pragma: no cover - depende del entorno
     WhisperModel = None
 from dataclasses import dataclass
 
-from src.core.config import get_timeout_config
 from src.core.log import get_logger
 from src.ear.asr_config import (
     ASRConfig,
@@ -36,9 +35,30 @@ from src.ear.transcription import (
     build_transcription_record,
     set_last_transcription,
 )
-from src.memory.conversation import ConversationMemory
 
 logger = get_logger(__name__)
+
+# Bloques con los que se mide el ruido de fondo y lo que se espera a cada uno.
+_CALIBRATION_BLOCKS = 20
+_CALIBRATION_WAIT_SECONDS = 1.0
+# shortcut: el techo evita que hablar durante la calibracion deje sordo a JARVIS;
+# subirlo si un sitio con ruido de fondo mas alto da detecciones falsas.
+_MIN_THRESHOLD, _MAX_THRESHOLD = 0.01, 0.03
+
+
+def _rescan_devices() -> None:
+    """Vuelve a mirar que microfonos hay.
+
+    PortAudio hace la lista una sola vez, al iniciarse: sin reiniciarlo no ve
+    el que se acaba de conectar, y JARVIS seguiria sordo hasta cerrarlo.
+    """
+    if sd is None:
+        return
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception as exc:
+        logger.warning("No se pudo actualizar la lista de microfonos: %s", exc)
 
 
 @dataclass
@@ -118,25 +138,30 @@ class CalibrationNode(AudioNode):
         logger.debug("Calibrando umbral de deteccion de voz...")
         levels = []
         
-        for _ in range(20):
-            if audio_queue.empty():
+        for _ in range(_CALIBRATION_BLOCKS):
+            try:
+                # El primer bloque tarda en llegar: sin esperarlo la cola siempre
+                # estaba vacia y el umbral no se calibraba nunca.
+                chunk = audio_queue.get(timeout=_CALIBRATION_WAIT_SECONDS)
+            except queue.Empty:
                 break
-            chunk = audio_queue.get()
             levels.append(self._rms(chunk.flatten()))
         
         if not levels:
             logger.debug("No se detecto audio durante calibracion, usando valor por defecto")
-            threshold = 0.01
+            threshold = _MIN_THRESHOLD
         else:
-            noise_level = np.median(levels)
-            threshold = max(noise_level * self.capabilities.sensitivity_multiplier, 0.01)
+            noise_level = float(np.median(levels))
+            wanted = noise_level * self.capabilities.sensitivity_multiplier
+            threshold = min(max(wanted, _MIN_THRESHOLD), _MAX_THRESHOLD)
         
         
         return {
             "node": self.name,
             "success": True,
             "threshold": threshold,
-            "noise_level": noise_level if levels else 0.0
+            "noise_level": noise_level if levels else 0.0,
+            "measured": bool(levels),
         }
         
     def _rms(self, audio: np.ndarray) -> float:
@@ -306,6 +331,7 @@ class DetectionNode(AudioNode):
         start_time = time.time()
         timeout = 30  # 30 segundos timeout para mayor tolerancia
         
+        received = False
         while True:
             if audio_queue.empty():
                 time.sleep(0.01)
@@ -316,10 +342,13 @@ class DetectionNode(AudioNode):
                         "node": self.name,
                         "success": False,
                         "speech_detected": False,
+                        # Un microfono vivo entrega bloques sin parar, tambien en silencio.
+                        "audio_received": received,
                         "error": "Timeout esperando voz"
                     }
                 continue
             
+            received = True
             chunk = audio_queue.get().flatten()
             if self._rms(chunk) > threshold:
                 logger.info(r"Habla detectada")
@@ -358,14 +387,14 @@ class RecordingNode(AudioNode):
         speech_chunks = []
         silence_time = 0
         recording_time = 0
+        started = time.time()
         
         while True:
             if audio_queue.empty():
-                # Wait for audio data instead of breaking immediately
+                # Se espera al siguiente bloque. El limite se mide con el reloj: sumar aqui
+                # la duracion de un bloque por cada sondeo cortaba las ordenes a los 3 s.
                 time.sleep(0.01)
-                recording_time += self.capabilities.block_duration
-                timeout_check = recording_time >= self.capabilities.max_recording_time
-                if timeout_check:
+                if time.time() - started >= self.capabilities.max_recording_time:
                     break
                 continue
             
@@ -383,6 +412,8 @@ class RecordingNode(AudioNode):
                recording_time >= self.capabilities.max_recording_time:
                 break
         
+        if not speech_chunks:
+            return {"node": self.name, "success": False, "error": "El microfono dejo de entregar audio"}
         audio = np.concatenate(speech_chunks)
         
         return {
@@ -418,7 +449,9 @@ class Ear:
         self.asr_config = load_asr_config()
         self.model_size = model_size or self.asr_config.model_size
         self.language = language or self.asr_config.language
-        self.conversation_memory = ConversationMemory()
+        # Umbral de ruido medido la primera vez que se abre el microfono. Se conserva:
+        # medirlo en cada escucha se comeria la respuesta inmediata a una pregunta.
+        self._noise_calibration: Optional[Dict[str, Any]] = None
         # Estado de la entrada de audio (4.5.6.13): DISPONIBLE, SIN_PERMISO,
         # NO_SOPORTADO o NO_VERIFICADO con detalle e instrucciones.
         self.last_audio_status: Optional[Dict[str, Any]] = None
@@ -537,11 +570,16 @@ class Ear:
                 callback=callback,
             ):
                 # Paso 1: Calibracion (solo una vez al inicio)
-                logger.info(r"Calibrando umbral de audio...")
-                calibration_result = self.calibration_node.execute(audio_queue)
-                if not calibration_result["success"]:
-                    logger.error(r"Fallo en calibracion de audio")
-                    return None
+                calibration_result = self._noise_calibration
+                if calibration_result is None:
+                    logger.info(r"Calibrando umbral de audio...")
+                    calibration_result = self.calibration_node.execute(audio_queue)
+                    if not calibration_result["success"]:
+                        logger.error(r"Fallo en calibracion de audio")
+                        return None
+                    if calibration_result.get("measured", True):
+                        # Si el primer bloque tardo demasiado (Bluetooth) no se ha medido nada: se repite la proxima vez.
+                        self._noise_calibration = calibration_result
                 
                 threshold = calibration_result["threshold"]
                 noise_level = calibration_result.get("noise_level", 0.0)
@@ -554,7 +592,13 @@ class Ear:
                         # Paso 2: Deteccion de voz
                         logger.debug(r"Esperando deteccion de voz...")
                         detection_result = self.detection_node.execute(audio_queue, threshold)
+                        if detection_result.get("audio_received") is False:
+                            # Ni un bloque en todo el tiempo de espera: el dispositivo ya no esta.
+                            self._mark_audio_lost("El microfono no entrega audio")
+                            return None
                         if not detection_result["success"]:
+                            if not self.check_audio_input().get("available"):
+                                return None  # han denegado el permiso con el microfono ya abierto: solo llega silencio
                             continue
                         
                         # Paso 3: Grabacion de audio
@@ -586,13 +630,6 @@ class Ear:
                                 logger.debug(r"Ignorado: No se escucho el nombre de Jarvis en la frase.")
                                 continue
                         
-                        # Guardar en memoria conversacional
-                        try:
-                            self.conversation_memory.add_user_message(texto_final)
-                        except Exception as e:
-                            logger.debug("Ear.listen: %s", e)
-                            # Continuar igualmente, no es critico
-                        
                         # Devolver el texto transcrito y volver a empezar para seguir escuchando
                         self.last_transcription = transcription_result.get("record")
                         set_last_transcription(self.last_transcription)
@@ -605,7 +642,15 @@ class Ear:
                     
         except Exception as e:
             logger.error("Captura de audio fallida: %s", e)
+            self._mark_audio_lost(str(e))
             return None
+
+    def _mark_audio_lost(self, detail: str) -> None:
+        """Deja la entrada de audio como no disponible: el bucle avisa, espera y la vuelve a comprobar."""
+        self.last_audio_status = {
+            "available": False, "status": "NO_VERIFICADO", "detail": detail,
+            "instructions": "No puedo abrir el microfono: comprueba que esta conectado y que no lo usa otro programa.",
+        }
 
     def check_audio_input(self, refresh: bool = False) -> Dict[str, Any]:
         """
@@ -615,10 +660,14 @@ class Ear:
         consentimiento de microfono y dispositivos de sounddevice; macOS:
         ``AVCaptureDevice``, el permiso pertenece a la app anfitriona). Si falta
         el permiso devuelve ``SIN_PERMISO`` con instrucciones y no se abre el
-        microfono. Un estado disponible se cachea; los demas se recalculan.
+        microfono. Solo se recuerda ``DISPONIBLE``; los demas se recalculan: en
+        macOS el permiso esta sin decidir hasta que el usuario contesta.
         """
-        if not refresh and self.last_audio_status and self.last_audio_status.get("available"):
-            return self.last_audio_status
+        last = self.last_audio_status or {}
+        if not refresh and last.get("status") == "DISPONIBLE" and last.get("available"):
+            return last
+        if last.get("available") is False:
+            _rescan_devices()
         if sd is None:
             status = {
                 "available": False, "status": "NO_SOPORTADO",

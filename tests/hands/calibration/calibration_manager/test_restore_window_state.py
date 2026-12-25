@@ -4,7 +4,9 @@ Tests for _restore_window_state (3.5.2.3) - verify reusable state without destro
 import unittest
 from unittest.mock import patch, MagicMock
 import ctypes
-import win32con
+import pytest
+
+win32con = pytest.importorskip("win32con")  # solo Windows
 
 from src.hands.calibration.calibration_manager import CalibrationManager, _WindowStateSnapshot
 

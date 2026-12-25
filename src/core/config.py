@@ -16,7 +16,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 from src.core.log import get_logger
 
@@ -559,6 +559,13 @@ def _load_default_monitors() -> List[MonitorConfig]:
 # ============================================================================
 
 
+def _without_nulls(value: Any) -> Any:
+    """La configuracion sin las claves puestas a ``null``: valen lo que su valor por defecto."""
+    if isinstance(value, dict):
+        return {key: _without_nulls(item) for key, item in value.items() if item is not None}
+    return value
+
+
 def load_config() -> Config:
     """
     Carga la configuracion desde config/config.json.
@@ -571,9 +578,10 @@ def load_config() -> Config:
         with open(
             CONFIG_PATH,
             "r",
-            encoding="utf-8",
+            # Con o sin BOM: el Bloc de notas y PowerShell lo anaden al guardar.
+            encoding="utf-8-sig",
         ) as file:
-            config_data = json.load(file)
+            config_data = _without_nulls(json.load(file))
 
         if not isinstance(
             config_data,
@@ -1194,12 +1202,10 @@ def load_config() -> Config:
     except FileNotFoundError:
         return Config()
 
-    except json.JSONDecodeError as exc:
-        logger.debug("load_config: %s", exc)
-        return Config()
-
-    except OSError as exc:
-        logger.debug("load_config: %s", exc)
+    except (OSError, TypeError, ValueError) as exc:
+        # JSON invalido, fichero ilegible o un valor de otro tipo (un null donde va un
+        # numero): JARVIS arranca con los valores por defecto, pero lo dice.
+        logger.warning("%s no se puede usar (%s): se usan los valores por defecto", CONFIG_PATH, exc)
         return Config()
 
 

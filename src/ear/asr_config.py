@@ -90,7 +90,7 @@ def _config_path() -> Path:
 def _read_section(name: str, path: Optional[Path]) -> Dict[str, Any]:
     target = Path(path) if path is not None else _config_path()
     try:
-        with open(target, "r", encoding="utf-8") as handle:
+        with open(target, "r", encoding="utf-8-sig") as handle:  # como el resto de la configuracion
             data = json.load(handle)
     except FileNotFoundError:
         return {}
@@ -111,10 +111,14 @@ def _apply(instance: Any, section: Dict[str, Any], label: str) -> Any:
                 logger.warning("Clave desconocida en %s: %s", label, key)
             continue
         current = getattr(instance, key)
+        if value is None:
+            # null solo significa "sin valor" en los campos opcionales (que ya
+            # valen None); en los demas se conserva el valor por defecto.
+            if current is not None:
+                logger.warning("Valor nulo en %s.%s: se conserva %r", label, key, current)
+            continue
         try:
-            if value is None:
-                setattr(instance, key, None)
-            elif isinstance(current, bool):
+            if isinstance(current, bool):
                 setattr(instance, key, bool(value))
             elif isinstance(current, int):
                 setattr(instance, key, int(value))

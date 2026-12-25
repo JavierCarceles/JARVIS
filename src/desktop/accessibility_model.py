@@ -484,6 +484,35 @@ def normalize_uia_tree(tree: Any) -> AccessibilityTree:
 # ---------------------------------------------------------------------------
 
 
+def _ax_selectable(role: str, subrole: str, attributes: Dict[str, Any]) -> bool:
+    """Pestana o fila que se puede seleccionar.
+
+    AX no tiene un patron de seleccion: una pestana es un ``AXRadioButton`` de un
+    ``AXTabGroup`` (se pulsa) y una fila se elige con su atributo ``AXSelected``.
+    Un ``AXRadioButton`` suelto es una opcion de un ajuste y no cuenta.
+    """
+    if role == "AXRadioButton":
+        return subrole == "AXTabButton" or attributes.get("_parent_role") == "AXTabGroup"
+    return role == "AXRow" and bool(attributes.get("_selected_settable"))
+
+
+def name_ax_rows(nodes: Sequence[AccessibilityNode]) -> None:
+    """Da a cada fila AX sin nombre el de su primer texto (nodos en preorden).
+
+    ``AXRow`` no tiene titulo: el texto esta en una celda, y sin nombre la fila no
+    se puede reencontrar ni saber si seleccionarla es seguro.
+    """
+    for index, row in enumerate(nodes):
+        if row.native_role != "AXRow" or row.name:
+            continue
+        for node in nodes[index + 1:]:
+            if node.depth <= row.depth:
+                break
+            if node.native_role == "AXStaticText" and node.name:
+                row.name = node.name
+                break
+
+
 def normalize_ax_attributes(
     attributes: Dict[str, Any],
     window_id: int,
@@ -499,15 +528,18 @@ def normalize_ax_attributes(
     ``AXSubrole``, ``AXTitle``, ``AXDescription``, ``AXIdentifier``,
     ``AXValue``, ``AXPosition`` (x, y), ``AXSize`` (w, h), ``AXEnabled``,
     ``AXFocused``, ``AXHidden``) mas ``_actions`` (lista de nombres de acciones
-    AX) y ``_onscreen`` (bool opcional calculado por el adaptador con la
-    interseccion caja/pantallas). Posicion y tamano estan en puntos globales
-    de Quartz (``DESKTOP_POINTS``).
+    AX), ``_onscreen`` (bool opcional calculado por el adaptador con la
+    interseccion caja/pantallas), ``_parent_role`` (rol del padre) y
+    ``_selected_settable`` (la fila admite ``AXSelected``). Posicion y tamano
+    estan en puntos globales de Quartz (``DESKTOP_POINTS``).
     """
     role = str(attributes.get("AXRole") or "")
     subrole = str(attributes.get("AXSubrole") or "")
     title = attributes.get("AXTitle") or attributes.get("AXDescription") or ""
     identifier = str(attributes.get("AXIdentifier") or "")
     value = attributes.get("AXValue")
+    if not title and role == "AXStaticText":
+        title = value or ""  # el texto visible de un rotulo AX es su valor
     position = attributes.get("AXPosition")
     size = attributes.get("AXSize")
     rect: Optional[Rect] = None
@@ -528,6 +560,8 @@ def normalize_ax_attributes(
     settable = attributes.get("_value_settable")
     if settable and "set_value" not in actions:
         actions.append("set_value")
+    if "select" not in actions and _ax_selectable(role, subrole, attributes):
+        actions.append("select")
     hidden = bool(attributes.get("AXHidden", False))
     onscreen = attributes.get("_onscreen")
     offscreen = (onscreen is False) or rect is None
@@ -594,5 +628,6 @@ __all__ = [
     "normalize_uia_element",
     "normalize_uia_tree",
     "normalize_ax_attributes",
+    "name_ax_rows",
     "build_tree",
 ]

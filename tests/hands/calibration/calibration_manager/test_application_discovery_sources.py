@@ -21,13 +21,14 @@ Reutiliza unicamente implementaciones y contratos reales:
 from __future__ import annotations
 
 import os
-import winreg
 from typing import Any, Dict, List
+from unittest.mock import patch
 
 import psutil
-import pygetwindow as gw
 import pytest
-from unittest.mock import patch
+
+winreg = pytest.importorskip("winreg")  # solo Windows
+import pygetwindow as gw
 
 from src.hands.calibration.calibration_manager import CalibrationManager
 

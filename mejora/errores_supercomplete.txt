@@ -535,6 +535,7 @@ SINTOMA_SALIDA: 3 FAILED (assert True is False, _queue.Empty) con watchdog insta
 CAUSA: los tests daban por hecho que watchdog no estaba instalado; esta en requirements.txt.
 CORRECCION: fixture fobs_sin_watchdog que oculta watchdog en sys.modules y carga una copia real del modulo de produccion, de modo que se ejecuta su rama except ImportError. Hallazgo sin corregir: con watchdog real, start() sobre una ruta inexistente deja escapar queue.Empty de watchdog.
 VERIFICACION: Mac con y sin watchdog: PASSED. PENDIENTE en Windows.
+ACTUALIZACION 2026-12-24 (Mac, sin ejecutar): el hallazgo sin corregir ya esta corregido en `filesystem_observer.py`: ruta inexistente = FileNotFoundError antes de watchdog; cualquier error interno de watchdog = ObserverUnavailableError con el observador detenido. Tests nuevos en tests/hands/inventory/test_filesystem_observer.py. PENDIENTE en Windows.
 ESTADO: ABIERTO
 REPETICIONES_TIPO: 2 (ERR-0048, ERR-0054)
 MEMORIA_PERSISTENTE: Si. Un test no debe depender de que un paquete este o no instalado: simular su ausencia.
@@ -565,6 +566,7 @@ SINTOMA_SALIDA: "Se esperaba una transicion al restaurar Notepad".
 CAUSA (inferida del codigo): AdaptiveCapture crea DXcamCapture sin match_monitor(); cuando dxcam no tiene frame nuevo, el respaldo mss capturaba el monitor PRINCIPAL y no el vigilado. El test decia colocar Notepad en el secundario pero no lo movia.
 CORRECCION: screen_capture.py: el respaldo asocia la salida de dxcam a su monitor una vez y captura ese monitor (sin dxcam sigue el principal). El test mueve Notepad al monitor secundario y lo maximiza. Sin corregir (solo informado): dxcam da RGB de 3 canales y mss BGRA de 4; _frame_diff da 1.0 si cambia la forma.
 VERIFICACION: script con dxcam/mss falsos: el respaldo pide el monitor correcto. PENDIENTE en Windows.
+ACTUALIZACION 2026-12-24 (Mac, sin ejecutar): lo que quedaba solo informado ya esta corregido en `screen_capture.py`: el respaldo mss se recorta a la region y pasa de BGRA a RGB de 3 canales (`_match_dxcam_format`), y `grab()` vuelve a informar el backend de la camara. Test nuevo tests/eyes/capture/screen_capture/test_formato_fallback_mss.py. PENDIENTE en Windows.
 ESTADO: ABIERTO
 REPETICIONES_TIPO: 1 (primera aparicion de TIPO_NORMALIZADO CAPTURA_MONITOR_EQUIVOCADO en este archivo)
 MEMORIA_PERSISTENTE: No aplica (primera aparicion).

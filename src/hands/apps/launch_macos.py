@@ -53,7 +53,6 @@ from src.hands.apps.platform_launch import (
     NOT_FOUND,
     RESOLVED,
     TARGET_BUNDLE,
-    TARGET_URL,
     ApplicationLaunchAdapter,
     LaunchOutcome,
     LaunchPreflight,
@@ -67,7 +66,11 @@ from src.hands.apps.platform_launch import (
 logger = get_logger(__name__)
 
 APPLICATION_ROOTS = ("/Applications", "~/Applications", "/System/Applications")
-_SAFE_QUERY_TEXT = re.compile(r"^[A-Za-z0-9 ._+-]{1,80}$")
+# Letras de cualquier idioma ("Musica" con tilde es el nombre visible de Music.app);
+# fuera quedan las comillas, el asterisco y la barra, que cambiarian la consulta.
+_SAFE_QUERY_TEXT = re.compile(r"^[\w .+-]{1,80}$")
+# Marca de com.apple.quarantine que pone macOS cuando el usuario aprueba la aplicacion.
+_QUARANTINE_USER_APPROVED = 0x0040
 _SAFE_BUNDLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$")
 SUBPROCESS_TIMEOUT = 10.0
 
@@ -135,13 +138,23 @@ class MacLaunchBoundary:
             return {}
 
     def is_quarantined(self, bundle_path: str) -> Optional[bool]:
-        """``xattr -p com.apple.quarantine``: True si existe el atributo."""
+        """``xattr -p com.apple.quarantine``: True si esta en cuarentena sin aprobar.
+
+        El atributo no desaparece al aprobar la aplicacion: macOS solo activa un
+        bit de su primer campo (``0083;...`` pasa a ``00c3;...``).
+        """
         try:
             result = self._run(["xattr", "-p", "com.apple.quarantine", bundle_path])
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("xattr no disponible: %s", exc)
             return None
-        return result.returncode == 0 and bool((result.stdout or "").strip())
+        value = (result.stdout or "").strip()
+        if result.returncode != 0 or not value:
+            return False
+        try:
+            return not int(value.split(";")[0], 16) & _QUARANTINE_USER_APPROVED
+        except ValueError:
+            return True
 
     def gatekeeper_assess(self, bundle_path: str) -> Optional[bool]:
         """``spctl --assess --type execute``: True aceptada, False rechazada, None sin dato."""
@@ -182,6 +195,17 @@ class MacLaunchBoundary:
                 logger.debug("psutil no pudo listar procesos: %s", exc)
         return pids
 
+    def quit_process(self, pid: int) -> bool:
+        """Salir (Cmd+Q) por ``NSRunningApplication``: no pide el permiso de automatizacion."""
+        try:
+            from AppKit import NSRunningApplication  # type: ignore
+
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
+            return bool(app is not None and app.terminate())
+        except Exception as exc:
+            logger.debug("No se pudo pedir la salida del proceso %s: %s", pid, exc)
+            return False
+
 
 _DEFAULT_BOUNDARY: Optional[MacLaunchBoundary] = None
 
@@ -212,6 +236,7 @@ def bundle_identity(bundle_path: str, boundary: Optional[MacLaunchBoundary] = No
         "bundle_name": name,
         "executable": executable,
         "executable_path": executable_path,
+        "version": str(info.get("CFBundleShortVersionString", "") or info.get("CFBundleVersion", "") or ""),
     }
 
 
@@ -266,6 +291,7 @@ def register_bundles_in_inventory(
         return 0
     from src.hands.inventory.system_inventory import generate_machine_id
     from src.hands.inventory.system_inventory_storage import (
+        PREFIJO_SCAN_REGISTRO,
         SCAN_MODE_INCREMENTAL,
         SCAN_RESULT_PARTIAL,
         SystemInventoryStorage,
@@ -278,7 +304,9 @@ def register_bundles_in_inventory(
     mid = machine_id or generate_machine_id()
     storage.initialize(machine_id_actual=mid)
     storage.record_machine(mid)
-    scan_id = "puntual-macos-%s" % uuid.uuid4().hex[:12]
+    # Con el prefijo de los registros: si no, pasaba por ser el ultimo escaneo del disco, a
+    # medias, y el siguiente arranque volvia a recorrerlo entero.
+    scan_id = "%smacos-%s" % (PREFIJO_SCAN_REGISTRO, uuid.uuid4().hex[:12])
     now = datetime.now(timezone.utc).isoformat()
     storage.begin_scan_run(scan_id, mid, "/", SCAN_MODE_INCREMENTAL, started_at=now)
     inserted = 0
@@ -316,6 +344,7 @@ class MacOSLaunchAdapter(ApplicationLaunchAdapter):
     """Adaptador macOS del contrato de lanzamiento (NO VERIFICADO sin Mac)."""
 
     platform_name = "macos"
+    outlives_its_windows = True
 
     def __init__(
         self,
@@ -375,7 +404,11 @@ class MacOSLaunchAdapter(ApplicationLaunchAdapter):
             app_id=bundle_id,
             process_names=[executable] if executable else [],
             machine_id=self._machine_id,
-            evidence={"bundle_path": bundle_path, "executable_path": ident.get("executable_path")},
+            evidence={
+                "bundle_path": bundle_path,
+                "executable_path": ident.get("executable_path"),
+                "version": ident.get("version") or None,
+            },
         )
 
     def discover(self, name: str) -> List[LaunchTarget]:
@@ -471,6 +504,12 @@ class MacOSLaunchAdapter(ApplicationLaunchAdapter):
         started = time.time()
         executable_path = target.evidence.get("executable_path")
         before = self.boundary.running_pids(target.target, executable_path)
+        evidence: Dict[str, Any] = {
+            "launch_started_at": started, "preexisting_pids": sorted(before), "mechanism": "open -b"}
+        if before:
+            # Una aplicacion ya en marcha no da un proceso nuevo: la verificacion necesita
+            # saber que ventanas habia para reconocer la que se abre ahora.
+            evidence["preexisting_window_ids"] = self._snapshot_window_ids()
         try:
             code = self.boundary.open_bundle(target.target)
         except subprocess.TimeoutExpired:
@@ -491,7 +530,7 @@ class MacOSLaunchAdapter(ApplicationLaunchAdapter):
                 target, target.display_name,
             )
         pid = None
-        deadline = time.monotonic() + min(5.0, max(0.5, float(timeout)))
+        deadline = time.monotonic() + min(1.0 if before else 5.0, max(0.5, float(timeout)))
         while time.monotonic() < deadline:
             pids = [p for p in self.boundary.running_pids(target.target, executable_path) if p not in before]
             if pids:
@@ -499,9 +538,11 @@ class MacOSLaunchAdapter(ApplicationLaunchAdapter):
                 break
             time.sleep(self.poll_interval)
         return LaunchOutcome(
-            True, pid=pid, target=target, launched=True, app_name=target.display_name,
-            evidence={"launch_started_at": started, "preexisting_pids": sorted(before), "mechanism": "open -b"},
+            True, pid=pid, target=target, launched=True, app_name=target.display_name, evidence=evidence,
         )
+
+    def quit_process(self, pid: int) -> bool:
+        return self.boundary.quit_process(pid)
 
     def find_running(self, target: LaunchTarget) -> List[int]:
         if target.target_type == TARGET_BUNDLE:

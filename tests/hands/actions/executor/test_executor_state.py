@@ -46,7 +46,7 @@ def _patch_executor_logger():
     mock.warning = MagicMock()
     mock.debug = MagicMock()
     mock.error = MagicMock()
-    return mock
+    return patcher
 
 
 @pytest.fixture
@@ -629,3 +629,43 @@ class TestStateMappingConsistency:
         chrome_state = executor.current_state.application_states.get("Chrome", {})
         comparison = compare_declared_and_observable_state(chrome_state, ApplicationState.OPEN)
         assert comparison["match"] is True
+
+
+class TestEfectosDeOtraCosa:
+    """Un efecto que solo se parece al de la aplicacion no cambia su estado."""
+
+    def test_cerrar_una_pestana_no_cierra_el_navegador(self, executor):
+        executor.current_state.application_states["Chrome"] = {"open": True, "active": True}
+        node = _make_node("n1", "browser_close_tab", application="Chrome", effects=["tab_closed"])
+        executor._update_world_state(node, _make_result("n1"))
+        assert executor.current_state.application_states["Chrome"]["open"] is True
+        assert executor._get_state_for_planning().get("chrome_closed") is not True
+
+    def test_las_ultimas_acciones_quedan_en_el_orden_real(self, executor):
+        for paso in ("a", "b", "a"):
+            executor._update_world_state(_make_node(paso, "test"), _make_result(paso))
+        assert executor.current_state.last_actions[-2:] == ["b", "a"]
+        assert executor.current_state.last_actions.count("a") == 1
+
+    def test_una_accion_que_sale_bien_borra_la_marca_de_fallo(self, executor):
+        executor.memory_manager = MagicMock()
+        node = _make_node("n1", "test", application="My App", effects=[])
+        executor._update_world_state_after_failure(node, _make_result("n1", ExecutionStatus.FAILED, error="fallo"))
+        assert executor.current_state.application_states["My App"]["last_action_failed"] is True
+
+        executor._update_world_state(node, _make_result("n1"))
+
+        assert "last_action_failed" not in executor.current_state.application_states["My App"]
+        executor.memory_manager.update_world_state.assert_any_call("app_my_app", {"last_action_failed": False})
+
+
+def test_las_precondiciones_de_un_paso_se_miran_sobre_una_sola_instantanea(executor):
+    """Cada instantanea copia el estado entero: antes se sacaba una por condicion."""
+    executor.current_state.application_states["Chrome"] = {"open": True, "active": False}
+    nodo = _make_node("n1", preconditions=["chrome_open", {"a": 1, "b": 2}, "chrome_active", lambda estado: True])
+    with patch.object(executor, "_get_state_for_planning", wraps=executor._get_state_for_planning) as instantanea:
+        pendientes = executor._unmet_node_preconditions(nodo)
+    assert instantanea.call_count == 1
+    assert len(pendientes) == 2
+    assert "chrome_active" in pendientes
+    assert executor._evaluate_condition("chrome_open") is True  # sin instantanea saca la suya

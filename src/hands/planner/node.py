@@ -20,6 +20,14 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from src.core.log import get_logger
+# La clave de aplicacion y los hechos de un efecto viven en el modulo de tipos
+# (no depende de nada) y se siguen importando desde aqui.
+from src.hands.planner.preconditions_effects_types import (
+    application_state_key,
+    apply_effects,
+    atom_state_changes,
+    evaluate_condition,
+)
 
 logger = get_logger(__name__)
 
@@ -74,8 +82,22 @@ TASK_FINAL_STATUSES = frozenset(
 # Estados del ciclo de vida de un Goal (4.2.3.3). Se guardan en
 # ``Goal.metadata["status"]`` para no cambiar el constructor ni la
 # serializacion que ya consumen Brain, HTN y la memoria.
-GOAL_STATUSES = ("pending", "executing", "completed", "failed", "aborted")
+GOAL_STATUSES = ("pending", "executing", "completed", "failed", "aborted", "blocked")
 
+
+
+def apply_declared_effects(state: Optional[Dict[str, Any]], effects: Any) -> Dict[str, Any]:
+    """Estado que queda al aplicar a una copia de ``state`` los efectos que declara un paso.
+
+    Lo usan el planificador para simular un plan y el ejecutor para anotar lo
+    que deja un paso confirmado: los dos tienen que ver los mismos hechos. Si
+    uno de los efectos no se puede aplicar, el paso no deja ninguno.
+    """
+    try:
+        return apply_effects(effects, state)
+    except ValueError as exc:
+        logger.warning("Efectos de un paso no aplicados: %s", exc)
+        return _copy_state(state)
 
 
 def _copy_state(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -237,43 +259,9 @@ class Node:
             return bool(current_state.get(precondition, False))
 
         if isinstance(precondition, dict):
-            condition_type = precondition.get("type", "state_true")
-            if isinstance(condition_type, Enum):
-                condition_type = condition_type.value
-            key = precondition.get("key", precondition.get("state"))
-            expected = precondition.get("value", precondition.get("expected_value"))
-
-            if condition_type in {"state_equals", "state_exists", "state_true", "state_greater_than", "state_less_than"} and key is None:
-                return False
-            if condition_type == "state_equals":
-                return current_state.get(key) == expected
-            if condition_type == "state_exists":
-                return key in current_state and current_state.get(key) is not None
-            if condition_type == "state_true":
-                return bool(current_state.get(key, False))
-            if condition_type == "state_greater_than":
-                return _safe_float(current_state.get(key, 0)) > _safe_float(expected)
-            if condition_type == "state_less_than":
-                return _safe_float(current_state.get(key, 0)) < _safe_float(expected)
-            if condition_type in {"application_open", "application_active"}:
-                app_name = precondition.get("parameters", {}).get("app_name") or key or ""
-                suffix = "_open" if condition_type == "application_open" else "_active"
-                return bool(current_state.get(f"{str(app_name).lower()}{suffix}", False))
-            if condition_type in {"ui_element_available", "ui_element_calibrated"}:
-                params = precondition.get("parameters", {})
-                app_name = params.get("app_name") or ""
-                element_name = params.get("element_name") or ""
-                suffix = "_available" if condition_type == "ui_element_available" else "_calibrated"
-                key_name = f"{str(app_name).lower()}_{str(element_name).lower()}{suffix}"
-                return bool(current_state.get(key_name, False))
-            if condition_type == "custom_function":
-                function = precondition.get("function")
-                return bool(function(current_state)) if callable(function) else False
-            if condition_type == "composite_and":
-                return all(self._evaluate_precondition(item, current_state) for item in precondition.get("parameters", {}).get("conditions", []))
-            if condition_type == "composite_or":
-                return any(self._evaluate_precondition(item, current_state) for item in precondition.get("parameters", {}).get("conditions", []))
-            return False
+            # Una sola implementacion de las condiciones tipadas: antes este
+            # modulo tenia la suya y un dato ausente contaba como 0.
+            return evaluate_condition(precondition, current_state)
 
         evaluate = getattr(precondition, "evaluate", None)
         if callable(evaluate):
@@ -753,13 +741,13 @@ class Goal:
             app_name = self._target_value("app_name", self._target_value("name", ""))
             if not app_name:
                 return False
-            return bool(state.get(f"{str(app_name).strip().lower()}_open", False))
+            return bool(state.get(f"{application_state_key(app_name)}_open", False))
 
         if goal_type == "close_application":
             app_name = self._target_value("app_name", self._target_value("name", ""))
             if not app_name:
                 return False
-            return not bool(state.get(f"{str(app_name).strip().lower()}_open", False))
+            return not bool(state.get(f"{application_state_key(app_name)}_open", False))
 
         if goal_type == "search":
             return bool(state.get("search_performed", False))
@@ -813,12 +801,12 @@ class Goal:
 
         if self.type == "open_application":
             app_name = self._target_value("app_name", self._target_value("name", ""))
-            if state.get(f"{str(app_name).lower()}_open", False):
+            if state.get(f"{application_state_key(app_name)}_open", False):
                 return min(2.0, base_cost)
 
         if self.type == "close_application":
             app_name = self._target_value("app_name", self._target_value("name", ""))
-            if not state.get(f"{str(app_name).lower()}_open", False):
+            if not state.get(f"{application_state_key(app_name)}_open", False):
                 return 0.0
 
         complexity_factor = max(0.0, _safe_float(metadata.get("complexity", 1.0), 1.0))
@@ -848,6 +836,20 @@ class Goal:
 
     def mark_executing(self) -> None:
         self._set_status("executing")
+
+    def mark_blocked(self, reason: str, missing: Optional[List[str]] = None) -> None:
+        """El objetivo no puede empezar porque falta una condicion previa.
+
+        No es un fallo: no se ha ejecutado nada. ``missing`` dice que falta.
+        Cuando la condicion se cumple se vuelve a pedir el mismo objetivo y
+        pasa a ``executing``.
+        """
+        self._set_status("blocked")
+        self.metadata["blocked"] = {
+            "reason": str(reason),
+            "missing": [str(item) for item in (missing or [])],
+            "timestamp": time.time(),
+        }
 
     def record_result(
         self,
@@ -881,6 +883,9 @@ class Goal:
         if not isinstance(self.metadata, dict):
             self.metadata = {}
         self.metadata["status"] = status
+        if status != "blocked":
+            # Lo que faltaba deja de valer en cuanto el objetivo sale del bloqueo.
+            self.metadata.pop("blocked", None)
         self.updated_at = time.time()
 
     def to_dict(self) -> Dict[str, Any]:
@@ -916,6 +921,31 @@ class Goal:
 GOAL_REQUIRED_FIELDS = ("id", "type", "target", "description")
 
 
+def constraint_values(constraints: Any) -> Dict[str, str]:
+    """Restricciones ``clave=valor`` de un objetivo como diccionario (claves y valores en minusculas).
+
+    Las que no tienen esa forma se ignoran: son texto libre.
+    """
+    values: Dict[str, str] = {}
+    for item in constraints or []:
+        key, separator, value = str(item).partition("=")
+        if separator and key.strip() and value.strip():
+            values.setdefault(key.strip().lower(), value.strip().lower())
+    return values
+
+
+def contradictory_constraints(constraints: Any) -> List[str]:
+    """Claves a las que las restricciones dan dos valores distintos (``monitor=1`` y ``monitor=2``)."""
+    first = constraint_values(constraints)
+    repeated: List[str] = []
+    for item in constraints or []:
+        key, separator, value = str(item).partition("=")
+        name = key.strip().lower()
+        if separator and name in first and value.strip().lower() != first[name] and value.strip() and name not in repeated:
+            repeated.append(name)
+    return repeated
+
+
 def validate_goal(goal: Any) -> List[str]:
     """
     Valida el contrato de un Goal (4.1.2.2) y devuelve la lista de errores.
@@ -924,7 +954,8 @@ def validate_goal(goal: Any) -> List[str]:
     - ``id``, ``type`` y ``description`` son texto no vacio;
     - ``target`` es texto no vacio o un dict no vacio;
     - ``priority`` es un entero >= 1;
-    - ``constraints`` es una lista de restricciones en texto (4.1.2.3);
+    - ``constraints`` es una lista de restricciones en texto (4.1.2.3) que no
+      da dos valores distintos a la misma clave (15.1.4);
     - ``deadline``, si existe, es un numero finito;
     - ``metadata`` es un dict.
     No comprueba si el objetivo es alcanzable ni si existe metodo HTN: eso lo
@@ -957,6 +988,10 @@ def validate_goal(goal: Any) -> List[str]:
             if not isinstance(item, str) or not item.strip():
                 errors.append("cada restriccion debe ser texto no vacio")
                 break
+        else:
+            repeated = contradictory_constraints(constraints)
+            if repeated:
+                errors.append("restricciones contradictorias: " + ", ".join(repeated))
     deadline = getattr(goal, "deadline", None)
     if deadline is not None and not math.isfinite(_safe_float(deadline, float("nan"))):
         errors.append("deadline debe ser un numero finito")
@@ -1388,4 +1423,7 @@ __all__ = [
     "create_application_node",
     "create_state_node",
     "create_condition_node",
+    "application_state_key",
+    "apply_declared_effects",
+    "atom_state_changes",
 ]

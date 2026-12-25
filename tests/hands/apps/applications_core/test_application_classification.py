@@ -14,6 +14,7 @@ para evitar efectos secundarios.
 
 from __future__ import annotations
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,7 +29,7 @@ from src.hands.apps.applications_core import (
     classify_application,
     get_application_manager,
 )
-from src.hands.apps.application_preflight import PreflightResult
+from src.hands.apps.application_preflight import ApplicationPreflight, PreflightResult
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +164,7 @@ class TestClassifyInstalled:
 
     def test_installed_true_real_executable(self):
         manager = _make_minimal_manager()
-        app = _make_app("InstApp", executable="python")
+        app = _make_app("InstApp", executable=sys.executable)
         manager.applications["instapp"] = app
         with _patch_manager(manager):
             result = classify_application("InstApp")
@@ -239,7 +240,7 @@ class TestClassifyAutomatable:
 
     def test_automatable_true(self):
         manager = _make_minimal_manager()
-        app = _make_app("AutoApp", executable="python")
+        app = _make_app("AutoApp", executable=sys.executable)
         manager.applications["autoapp"] = app
         preflight_result = PreflightResult(
             allowed=True,
@@ -253,14 +254,29 @@ class TestClassifyAutomatable:
         )
         with _patch_manager(manager), patch(
             "src.hands.apps.applications_core.get_application_preflight",
-            return_value=MagicMock(check=MagicMock(return_value=preflight_result)),
+            return_value=MagicMock(check_application=MagicMock(return_value=preflight_result)),
         ):
             result = classify_application("AutoApp")
         assert result.automatable is True
 
+    def test_automatable_con_el_contrato_real_del_preflight(self):
+        """``check`` recibe un diccionario y devuelve otro, no objetos."""
+        manager = _make_minimal_manager()
+        manager.applications["autoapp"] = _make_app("AutoApp", executable=sys.executable)
+        permitido = PreflightResult(allowed=True, reason="ok", confidence="high").to_dict()
+        preflight = ApplicationPreflight()
+        with _patch_manager(manager), patch.object(
+            preflight, "check", return_value=permitido
+        ) as check, patch(
+            "src.hands.apps.applications_core.get_application_preflight", return_value=preflight
+        ):
+            result = classify_application("AutoApp")
+        assert result.automatable is True
+        assert check.call_args.args[0]["name"] == "AutoApp"
+
     def test_automatable_false_preflight_blocked(self):
         manager = _make_minimal_manager()
-        app = _make_app("BlockedApp", executable="python")
+        app = _make_app("BlockedApp", executable=sys.executable)
         manager.applications["blockedapp"] = app
         preflight_result = PreflightResult(
             allowed=False,
@@ -270,14 +286,14 @@ class TestClassifyAutomatable:
         )
         with _patch_manager(manager), patch(
             "src.hands.apps.applications_core.get_application_preflight",
-            return_value=MagicMock(check=MagicMock(return_value=preflight_result)),
+            return_value=MagicMock(check_application=MagicMock(return_value=preflight_result)),
         ):
             result = classify_application("BlockedApp")
         assert result.automatable is False
 
     def test_automatable_false_confidence_unknown(self):
         manager = _make_minimal_manager()
-        app = _make_app("UncertainApp", executable="python")
+        app = _make_app("UncertainApp", executable=sys.executable)
         manager.applications["uncertainapp"] = app
         preflight_result = PreflightResult(
             allowed=True,
@@ -287,7 +303,7 @@ class TestClassifyAutomatable:
         )
         with _patch_manager(manager), patch(
             "src.hands.apps.applications_core.get_application_preflight",
-            return_value=MagicMock(check=MagicMock(return_value=preflight_result)),
+            return_value=MagicMock(check_application=MagicMock(return_value=preflight_result)),
         ):
             result = classify_application("UncertainApp")
         assert result.automatable is False
@@ -304,7 +320,7 @@ class TestClassifyAutomatable:
         )
         with _patch_manager(manager), patch(
             "src.hands.apps.applications_core.get_application_preflight",
-            return_value=MagicMock(check=MagicMock(return_value=preflight_result)),
+            return_value=MagicMock(check_application=MagicMock(return_value=preflight_result)),
         ):
             result = classify_application("NotInstApp")
         assert result.automatable is False
@@ -319,7 +335,7 @@ class TestClassifyCombined:
 
     def test_all_true(self):
         manager = _make_minimal_manager()
-        app = _make_app("AllApp", executable="python")
+        app = _make_app("AllApp", executable=sys.executable)
         manager.applications["allapp"] = app
         preflight_result = PreflightResult(
             allowed=True,
@@ -331,7 +347,7 @@ class TestClassifyCombined:
             "src.hands.apps.applications_core._is_process_running", return_value=True
         ), patch(
             "src.hands.apps.applications_core.get_application_preflight",
-            return_value=MagicMock(check=MagicMock(return_value=preflight_result)),
+            return_value=MagicMock(check_application=MagicMock(return_value=preflight_result)),
         ):
             result = classify_application("AllApp")
         assert result.installed is True
@@ -360,7 +376,7 @@ class TestClassifyCombined:
         ), patch(
             "src.hands.apps.applications_core.get_application_preflight",
             return_value=MagicMock(
-                check=MagicMock(
+                check_application=MagicMock(
                     return_value=PreflightResult(
                         allowed=False,
                         reason="not installed",
@@ -402,7 +418,7 @@ class TestClassifyEdgeCases:
 
     def test_preflight_exception_does_not_crash(self):
         manager = _make_minimal_manager()
-        app = _make_app("CrashApp", executable="python")
+        app = _make_app("CrashApp", executable=sys.executable)
         manager.applications["crashapp"] = app
         with _patch_manager(manager), patch(
             "src.hands.apps.applications_core.get_application_preflight",
@@ -477,8 +493,18 @@ def _patch_preflight(allowed=True, confidence="high"):
     )
     return patch(
         "src.hands.apps.applications_core.get_application_preflight",
-        return_value=MagicMock(check=MagicMock(return_value=result)),
+        return_value=MagicMock(check_application=MagicMock(return_value=result)),
     )
+
+
+@pytest.fixture(autouse=True)
+def _preflight_doble():
+    """Ningun test de este fichero ejecuta el preflight real (PowerShell, registro, inventario del equipo).
+
+    Los tests que ponen su propio preflight lo anidan encima de este.
+    """
+    with _patch_preflight():
+        yield
 
 
 class TestClassifyLocalizable:
@@ -488,7 +514,9 @@ class TestClassifyLocalizable:
         manager = _make_minimal_manager()
         app = _make_app("PathApp", executable="python")
         manager.applications["pathapp"] = app
-        with _patch_manager(manager), _patch_preflight():
+        # "python" puede no estar en el PATH (un venv sin activar): se da por encontrado.
+        with _patch_manager(manager), _patch_preflight(), \
+                patch("src.hands.apps.applications_core.shutil.which", return_value=sys.executable):
             result = classify_application("PathApp")
         assert result.installed is True
         assert result.localizable is True

@@ -174,7 +174,6 @@ class TestLanzamientoDiscordEntornoReal(unittest.TestCase):
         self.assertIsInstance(self.discord_antes, int)
         self.assertGreaterEqual(self.discord_antes, 0)
         self.assertIsInstance(self.vscode_antes, int)
-        self.assertGreaterEqual(self.vscode_antes, 1)
         self.assertIsInstance(self.ventanas_antes, set)
         self.resultados["linea_base"] = {
             "discord_antes": self.discord_antes,

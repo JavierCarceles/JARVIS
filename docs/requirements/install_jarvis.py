@@ -18,14 +18,14 @@ Que hace, segun el sistema operativo detectado:
   5. Instala docs/requirements/requirements.txt (los paquetes de cada SO se filtran por
      marcadores). Si la instalacion conjunta falla, reintenta paquete a
      paquete e informa de cuales fallan.
-  6. Intenta paddlepaddle (opcional; JARVIS usa el motor onnxruntime de
-     PaddleOCR si no hay rueda para la version de Python).
-  7. Comprueba que cada modulo se importa.
-  8. Instala/arranca Ollama y descarga los modelos llama3, qwen3-vl:8b y
+  6. Comprueba que cada modulo se importa. Solo es un error que falte lo que
+     JARVIS necesita para arrancar; de lo demas avisa de lo que se pierde.
+  7. Instala/arranca Ollama y descarga los modelos llama3, qwen3-vl:8b y
      qwen3-vl:8b-instruct.
-  9. Descarga por adelantado el modelo Whisper "medium" y los pesos de
-     OmniParser (icon_detect_v3) para que no se descarguen en el primer uso.
- 10. macOS: indica los permisos de privacidad necesarios.
+  8. Descarga por adelantado el modelo Whisper "medium" y los pesos de
+     OmniParser (icon_detect_v3) para que no se descarguen en el primer uso, y
+     comprueba que el modelo de voz del repositorio es el de verdad (Git LFS).
+  9. macOS: indica los permisos de privacidad necesarios.
 
 Opciones:
   --si            responder si a todas las preguntas (instalar Ollama, etc.)
@@ -55,6 +55,7 @@ OLLAMA_MODELS = ["llama3", "qwen3-vl:8b", "qwen3-vl:8b-instruct"]
 WHISPER_MODEL = "medium"
 OMNIPARSER_REPO = "microsoft/OmniParser-v2.0"
 OMNIPARSER_FILE = "icon_detect_v3/model.pt"
+MODELO_DE_VOZ = ROOT / "models" / "onnx" / "model_fp16.onnx"
 
 # Modulo a importar por cada paquete (nombre pip -> nombre import).
 IMPORTS_COMUNES = {
@@ -80,7 +81,29 @@ IMPORTS_MAC = {
     "pyobjc-framework-Cocoa": "AppKit", "pyobjc-framework-Quartz": "Quartz",
     "pyobjc-framework-ApplicationServices": "ApplicationServices",
     "pyobjc-framework-ScreenCaptureKit": "ScreenCaptureKit",
+    "pyobjc-framework-AVFoundation": "AVFoundation",
 }
+
+# Lo que main.py importa sin condiciones: sin esto JARVIS no arranca.
+OBLIGATORIOS = {"numpy", "Pillow", "psutil", "ollama"}
+OBLIGATORIOS_WINDOWS = {"pyautogui", "pygetwindow"}
+# Lo que se pierde sin cada uno de los demas.
+_OIDO, _VOZ, _VISION = "entender lo que dices", "la voz propia de JARVIS", "reconocer botones por la imagen"
+_VENTANAS = "mover ventanas y pulsar botones"
+PERDIDA = {
+    "faster-whisper": _OIDO, "ctranslate2": _OIDO, "av": _OIDO, "sounddevice": "el microfono",
+    "rapidfuzz": "la correccion rapida de nombres mal oidos (hay otra mas lenta)",
+    "onnxruntime": _VOZ, "soundfile": _VOZ, "pyttsx3": "la voz de respaldo",
+    "torch": _VISION, "huggingface_hub": _VISION, "opencv-python": _VISION, "pydantic": _VISION,
+    "paddleocr": "leer los textos de la pantalla", "mss": "la captura de pantalla de respaldo",
+    "dxcam": "la captura de pantalla rapida", "pyautogui": "la entrada de respaldo",
+    "watchdog": "ver al momento los programas nuevos", "pefile": "leer la version de los programas",
+    "pywin32": _VENTANAS, "comtypes": _VENTANAS, "pywinauto": _VENTANAS,
+    "pyobjc-framework-Cocoa": _VENTANAS, "pyobjc-framework-Quartz": _VENTANAS,
+    "pyobjc-framework-ApplicationServices": _VENTANAS,
+    "pyobjc-framework-AVFoundation": "saber si el microfono tiene permiso",
+}
+SOLO_PRUEBAS = "JARVIS funciona igual, solo lo usan las pruebas o modulos experimentales"
 
 problemas: list[str] = []
 avisos: list[str] = []
@@ -134,7 +157,7 @@ def aplica_a_este_so(req: str) -> bool:
 
 # ------------------------------------------------------------------- 1. python
 def comprobar_python() -> None:
-    titulo("[1/9] Sistema y Python")
+    titulo("[1/8] Sistema y Python")
     print(f"  SO: {platform.system()} {platform.release()} ({platform.machine()})")
     print(f"  Python: {sys.version.split()[0]} en {sys.executable}")
     if sys.version_info < (3, 14):
@@ -154,33 +177,40 @@ def asegurar_venv(args: argparse.Namespace, argv: list[str]) -> None:
     en_venv = sys.prefix != sys.base_prefix
     if not usar_venv or en_venv:
         return
-    titulo("[2/9] Entorno virtual .venv")
-    if not VENV_DIR.exists():
-        import venv
-        print(f"  Creando {VENV_DIR} ...")
-        venv.EnvBuilder(with_pip=True).create(VENV_DIR)
+    titulo("[2/8] Entorno virtual .venv")
     py = VENV_DIR / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+    if not py.exists():
+        import venv
+        # Una creacion cortada a medias deja la carpeta sin Python: se rehace entera.
+        print(f"  Creando {VENV_DIR} ...")
+        venv.EnvBuilder(with_pip=True, clear=VENV_DIR.exists()).create(VENV_DIR)
     print(f"  Continuando la instalacion con {py}")
     sys.exit(subprocess.call([str(py), str(Path(__file__).resolve()), *argv]))
 
 
 # ---------------------------------------------------------------------- 3. pip
 def actualizar_pip() -> None:
-    titulo("[3/9] Actualizando pip")
+    titulo("[3/8] Actualizando pip")
     if pip("install", "--upgrade", "pip", "setuptools", "wheel") != 0:
         problemas.append("No se pudo actualizar pip.")
 
 
 # --------------------------------------------------------------------- 4. torch
-def hay_gpu_nvidia() -> bool:
-    if not shutil.which("nvidia-smi"):
+def termina_bien(orden: list[str], segundos: float) -> bool:
+    """True si la orden acaba con codigo 0 dentro del plazo: una que se cuelga cuenta como un fallo."""
+    try:
+        return subprocess.run(orden, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=segundos).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
         return False
-    return subprocess.call(["nvidia-smi"], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL) == 0
+
+
+def hay_gpu_nvidia() -> bool:
+    return bool(shutil.which("nvidia-smi")) and termina_bien(["nvidia-smi"], 30)
 
 
 def instalar_torch(args: argparse.Namespace) -> None:
-    titulo("[4/9] PyTorch")
+    titulo("[4/8] PyTorch")
     req = next((r for r in leer_requirements() if r.lower().startswith("torch")), "torch")
     if IS_WINDOWS and not args.sin_gpu and hay_gpu_nvidia():
         indice = f"https://download.pytorch.org/whl/{args.cuda}"
@@ -192,12 +222,12 @@ def instalar_torch(args: argparse.Namespace) -> None:
     elif IS_MAC:
         print("  macOS: torch estandar (usa la GPU de Apple via MPS cuando existe).")
     if pip("install", req) != 0:
-        problemas.append("No se pudo instalar torch.")
+        avisos.append("No se pudo instalar torch.")
 
 
 # ------------------------------------------------------------ 5. requirements
 def instalar_requirements() -> None:
-    titulo("[5/9] Dependencias de requirements.txt")
+    titulo("[5/8] Dependencias de requirements.txt")
     print("  Puede tardar varios minutos...")
     if pip("install", "-r", str(REQUIREMENTS)) == 0:
         return
@@ -206,40 +236,36 @@ def instalar_requirements() -> None:
         if not aplica_a_este_so(req):
             continue
         if pip("install", req) != 0:
-            problemas.append(f"No se pudo instalar: {req}")
+            avisos.append(f"No se pudo instalar: {req}")
 
 
-# ------------------------------------------------------------ 6. paddlepaddle
-def instalar_paddle() -> None:
-    titulo("[6/9] paddlepaddle (opcional)")
-    if sys.version_info >= (3, 14):
-        print("  Sin rueda conocida para Python 3.14+: PaddleOCR usara el motor onnxruntime.")
-        return
-    if pip("install", "paddlepaddle") != 0:
-        avisos.append("paddlepaddle no se instalo; PaddleOCR usara el motor onnxruntime.")
-
-
-# ------------------------------------------------------------- 7. verificacion
+# ------------------------------------------------------------- 6. verificacion
 def verificar_imports() -> None:
-    titulo("[7/9] Comprobando que cada modulo se importa")
-    mapa = dict(IMPORTS_COMUNES)
-    mapa.update(IMPORTS_WINDOWS if IS_WINDOWS else {})
-    mapa.update(IMPORTS_MAC if IS_MAC else {})
+    """Un obligatorio que no se importa es un error; de lo demas se dice que se pierde."""
+    titulo("[6/8] Comprobando que cada modulo se importa")
+    mapa = {**IMPORTS_COMUNES, **(IMPORTS_WINDOWS if IS_WINDOWS else {}), **(IMPORTS_MAC if IS_MAC else {})}
+    obligatorios = OBLIGATORIOS | (OBLIGATORIOS_WINDOWS if IS_WINDOWS else set())
     for paquete, modulo in mapa.items():
-        r = subprocess.run([sys.executable, "-c", f"import {modulo}"],
-                           capture_output=True, text=True)
-        if r.returncode == 0:
+        try:
+            r = subprocess.run([sys.executable, "-c", f"import {modulo}"],
+                               capture_output=True, text=True, errors="replace", timeout=300)
+            bien, ultima = r.returncode == 0, (r.stderr.strip().splitlines() or ["?"])[-1]
+        except subprocess.TimeoutExpired:
+            bien, ultima = False, "no termina de cargarse"
+        if bien:
             print(f"  OK    {paquete}")
         else:
-            ultima = (r.stderr.strip().splitlines() or ["?"])[-1]
             print(f"  FALLO {paquete} ({modulo}): {ultima}")
-            problemas.append(f"Import fallido: {paquete} -> {ultima}")
+            if paquete in obligatorios:
+                problemas.append(f"Falta {paquete}, imprescindible para arrancar JARVIS -> {ultima}")
+            else:
+                perdida = f"te quedas sin {PERDIDA[paquete]}" if paquete in PERDIDA else SOLO_PRUEBAS
+                avisos.append(f"Falta {paquete}: {perdida} -> {ultima}")
 
 
-# ------------------------------------------------------------------ 8. ollama
+# ------------------------------------------------------------------ 7. ollama
 def ollama_responde() -> bool:
-    return subprocess.call(["ollama", "list"], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL) == 0
+    return termina_bien(["ollama", "list"], 30)
 
 
 def instalar_ollama(args: argparse.Namespace) -> bool:
@@ -286,7 +312,7 @@ def arrancar_ollama() -> bool:
 
 
 def preparar_ollama(args: argparse.Namespace) -> None:
-    titulo("[8/9] Ollama y modelos de lenguaje/vision")
+    titulo("[7/8] Ollama y modelos de lenguaje/vision")
     if not instalar_ollama(args):
         problemas.append("Ollama no disponible: Brain y Vision no funcionaran.")
         return
@@ -298,9 +324,19 @@ def preparar_ollama(args: argparse.Namespace) -> None:
             problemas.append(f"No se pudo descargar el modelo Ollama {modelo}.")
 
 
-# ------------------------------------------------------------ 9. otros modelos
+# ------------------------------------------------------------ 8. otros modelos
+def comprobar_modelo_de_voz() -> None:
+    """El modelo de voz viaja por Git LFS: sin el, el clon solo trae un puntero de 134 bytes."""
+    sys.path.insert(0, str(ROOT))
+    from src.core.startup_check import voice_model_problem
+
+    problema = voice_model_problem(MODELO_DE_VOZ)
+    if problema:
+        avisos.append(f"Te quedas sin {_VOZ}: {problema}")
+
+
 def precargar_modelos() -> None:
-    titulo("[9/9] Modelos locales (Whisper y OmniParser)")
+    titulo("[8/8] Modelos locales (Whisper y OmniParser)")
     codigo_whisper = (
         "from faster_whisper import WhisperModel;"
         f"WhisperModel('{WHISPER_MODEL}', device='cpu', compute_type='int8');"
@@ -347,8 +383,8 @@ def main() -> None:
     actualizar_pip()
     instalar_torch(args)
     instalar_requirements()
-    instalar_paddle()
     verificar_imports()
+    comprobar_modelo_de_voz()
     if args.sin_modelos:
         print("\n  --sin-modelos: se omiten Ollama y la descarga de modelos.")
     else:
@@ -365,11 +401,10 @@ def main() -> None:
     lanzar = (f"{VENV_DIR / ('Scripts/python.exe' if IS_WINDOWS else 'bin/python')} main.py"
               if en_venv else "python main.py")
     if problemas:
-        print("\n  Instalacion terminada CON ERRORES (ver arriba).")
-    else:
-        print("\n  INSTALACION COMPLETADA.")
+        print("\n  Instalacion terminada CON ERRORES (ver arriba): arreglalos y vuelve a lanzar el instalador.")
+        sys.exit(1)
+    print("\n  INSTALACION COMPLETADA.")
     print(f"  Para arrancar JARVIS desde {ROOT}:\n    {lanzar}")
-    sys.exit(1 if problemas else 0)
 
 
 if __name__ == "__main__":

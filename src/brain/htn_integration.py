@@ -16,7 +16,7 @@ from src.hands.planner.task_executor import get_task_executor, TaskExecutor
 from src.hands.planner.application_integration import (
     get_application_knowledge_integrator,
 )
-from src.memory.storage import get_memory_manager, Entity
+from src.memory.storage import DEFAULT_USER_ID, get_memory_manager
 from src.core.log import get_logger
 
 logger = get_logger(__name__)
@@ -90,8 +90,10 @@ class HTNBrainIntegration:
                 self._record_integration(execution_time, False)
                 # 4.5.3.3: motivo real de la falta de metodo (4.3.2.3).
                 failure = getattr(self.htn_manager, "last_decomposition_failure", None) or {}
-                if callable(getattr(goal, "record_result", None)):
-                    goal.record_result(False, error=failure.get("message") or "Goal decomposition failed")
+                # 11.6: si faltan precondiciones el objetivo queda bloqueado, no fallido.
+                self.htn_manager.record_goal_not_started(
+                    goal, failure, failure.get("message") or "Goal decomposition failed"
+                )
                 return HTNIntegrationResult(
                     success=False,
                     goal_id=goal.id,
@@ -431,6 +433,10 @@ class HTNBrainIntegration:
                 "timestamp": time.time(),
             }
 
+            # Entidad con la que se creo el objetivo (si salio de una): queda en
+            # el historial y se aprende de este resultado observado (5.6.1, 5.6.5).
+            metadata = goal.metadata if isinstance(getattr(goal, "metadata", None), dict) else {}
+            entity_id = metadata.get("entity_id")
             self.memory_manager.add_conversational_memory(
                 message=goal.description,
                 response=(
@@ -439,11 +445,13 @@ class HTNBrainIntegration:
                     else f"Objetivo fallido: {goal.description}"
                 ),
                 intent=goal.type,
-                entities=[],
+                entities=[entity_id] if entity_id else [],
                 context=context,
                 success=success,
                 execution_time=execution_time,
             )
+            if entity_id:
+                self.memory_manager.learn_user_preference(DEFAULT_USER_ID, entity_id, "resolution", success)
         except Exception as exc:
             logger.error("[HTN_INTEGRATION] Error registrando resultado del objetivo: " + str(exc))
 

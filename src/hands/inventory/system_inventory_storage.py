@@ -44,6 +44,7 @@ from typing import Callable, Optional
 
 import psutil
 
+from src.core.atomic_write import write_text_atomic
 from src.core.log import get_logger
 from src.hands.apps.application_preflight import (
     ApplicationPreflight,
@@ -59,10 +60,8 @@ from src.hands.inventory.system_inventory import (
     MetricaRendimiento,
     LimiteRendimiento,
     PoliticaRetencion,
-    ResultadoCaducidad,
     ResultadoLimpieza,
     ResultadoMedicionRendimiento,
-    ResultadoValidacionDestino,
     generate_machine_id,
     esta_caducado,
     validar_destino,
@@ -618,13 +617,27 @@ class SystemInventoryStorage:
         self.db_path = Path(db_path)
         # El directorio padre debe existir antes de crear la base de datos.
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: Optional[sqlite3.Connection] = None
+        self._local = threading.local()
         # Manifiesto JSON ligero junto a la base de datos (3.8.5.1.4.2.10).
         self.manifest_path = self.db_path.parent / "system_inventory_manifest.json"
 
     # ------------------------------------------------------------------ #
     # Conexion
     # ------------------------------------------------------------------ #
+    @property
+    def _conn(self) -> Optional[sqlite3.Connection]:
+        """Conexion del hilo actual.
+
+        Una conexion de sqlite3 solo sirve en el hilo que la abrio y el ejecutor
+        usa un hilo nuevo por accion: con una sola conexion, desde la segunda
+        orden el inventario fallaba y parecia vacio.
+        """
+        return getattr(self._local, "conn", None)
+
+    @_conn.setter
+    def _conn(self, value: Optional[sqlite3.Connection]) -> None:
+        self._local.conn = value
+
     def connect(self) -> sqlite3.Connection:
         """Abre (o reutiliza) la conexion SQLite con WAL e integridad.
 
@@ -1312,6 +1325,36 @@ class SystemInventoryStorage:
         )
         row = cur.fetchone()
         return dict(row) if row is not None else None
+
+    def borrar_escaneos_sin_terminar(self, machine_id: str, volume: str) -> int:
+        """Borra lo que dejaron los escaneos completos de ese volumen que no llegaron a acabar.
+
+        Cerrar JARVIS durante el primer escaneo deja una copia parcial del disco
+        (varios GB), y sin esto cada arranque anadia otra. Los escaneos
+        terminados y los registros de candidatos no se tocan. Por lotes: asi el
+        diario de SQLite no crece tanto como lo que se borra. Devuelve cuantos eran.
+        """
+        if self.has_active_scan(machine_id, volume):
+            return 0
+        conn = self.connect()
+        sin_terminar = [row[0] for row in conn.execute(
+            "SELECT scan_id FROM scan_runs WHERE machine_id = ? AND volume = ? AND mode = ? AND result <> ? "
+            "AND scan_id NOT LIKE ?",
+            (machine_id, volume, SCAN_MODE_FULL, SCAN_RESULT_OK, PREFIJO_SCAN_REGISTRO + "%"),
+        ).fetchall()]
+        for scan_id in sin_terminar:
+            borradas = 1
+            while borradas:
+                borradas = conn.execute(
+                    "DELETE FROM file_entries WHERE rowid IN (SELECT rowid FROM file_entries "
+                    "WHERE machine_id = ? AND volume = ? AND scan_id = ? LIMIT 50000)",
+                    (machine_id, volume, scan_id),
+                ).rowcount
+                conn.commit()
+            conn.execute("DELETE FROM application_candidates WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM scan_runs WHERE scan_id = ?", (scan_id,))
+            conn.commit()
+        return len(sin_terminar)
 
     def limpiar_generaciones_antiguas(
         self, machine_id: str, volume: str, politica: PoliticaRetencion
@@ -4762,12 +4805,7 @@ class SystemInventoryStorage:
             "updated_at": _now_iso(),
         }
 
-        # Escribir el fichero JSON (crear directorio padre si no existe).
-        manifest_path = self.manifest_path
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False, indent=2, default=str)
-
+        write_text_atomic(self.manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, default=str))
         return manifest
 
     def read_manifest(self) -> Optional[dict]:

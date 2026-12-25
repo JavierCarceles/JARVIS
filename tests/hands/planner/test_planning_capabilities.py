@@ -309,3 +309,216 @@ class TestIntegrador:
         assert filtrados[0].metadata["action"] == "open_application"
         assert filtrados[0].metadata["plannable"] is True
         assert "capability" not in filtrados[1].metadata
+
+
+# ---------------------------------------------------------------------------
+# El Planner solo planifica con capacidades que tienen accion real (3.8.7.1)
+# ---------------------------------------------------------------------------
+
+
+def _nodo(capacidad: str) -> Any:
+    return SimpleNamespace(
+        metadata={"source": "application_knowledge", "capability": capacidad, "application": "Bloc de notas"})
+
+
+def _abrir_con_parametros() -> Any:
+    accion = _accion("open_application", "open_application", effects=["application_open"])
+    accion.parameters = {"app_name": {"type": "str", "required": True}}
+    return accion
+
+
+class TestNodosPlanificables:
+    def _separar(self) -> Any:
+        app = _app(capacidades=[_cap("open"), _cap("click", ["boton_guardar"]), _cap("navigate")])
+        servicio = _servicio(app, acciones=[_abrir_con_parametros(), _accion("click_element", "click")])
+        nodos = {
+            "bloc_open": _nodo("open"), "bloc_click": _nodo("click"), "bloc_navigate": _nodo("navigate"),
+            "app_bloc": SimpleNamespace(metadata={"source": "application_knowledge", "type": "application"}),
+        }
+        usables, faltan = _integrador().split_plannable_nodes(nodos, service=servicio)
+        return nodos, usables, faltan
+
+    def test_la_capacidad_sin_accion_registrada_se_queda_fuera_con_su_motivo(self):
+        _, usables, faltan = self._separar()
+        assert sorted(usables) == ["app_bloc", "bloc_click", "bloc_open"]
+        assert [(f["node_id"], f["capability"], f["reason_code"]) for f in faltan] == [
+            ("bloc_navigate", "navigate", REASON_ACTION_MISSING)]
+
+    def test_la_capacidad_con_accion_sale_como_copia_con_la_accion_y_sus_parametros(self):
+        nodos, usables, _ = self._separar()
+        metadata = usables["bloc_open"].metadata
+        assert metadata["plannable"] is True
+        assert metadata["action"] == "open_application"
+        assert metadata["action_parameters"] == {"app_name": "Bloc de notas"}
+        assert "action" not in nodos["bloc_open"].metadata
+
+    def test_lo_que_solo_depende_de_la_ventana_se_conserva_sin_tocar(self):
+        nodos, usables, _ = self._separar()
+        assert usables["bloc_click"] is nodos["bloc_click"]
+
+    @pytest.mark.parametrize("estado, motivo", [
+        (CapabilityStatus.SIN_PERMISO, REASON_PERMISSION_MISSING),
+        (CapabilityStatus.NO_SOPORTADO, REASON_OS_CAPABILITY_UNAVAILABLE),
+    ])
+    def test_sin_permiso_o_sin_soporte_del_so_no_se_planifica(self, estado, motivo):
+        servicio = _servicio(lanzamiento={**LANZAMIENTO_OK, Capability.LAUNCH: estado})
+        usables, faltan = _integrador().split_plannable_nodes({"bloc_open": _nodo("open")}, service=servicio)
+        assert usables == {}
+        assert faltan[0]["reason_code"] == motivo
+
+
+class TestPlannerUsaSoloLoPlanificable:
+    def _planner(self, servicio: Any) -> Any:
+        from src.hands.planner.planner import Planner
+
+        integrador = _integrador()
+        integrador._planning_service = lambda service=None: servicio
+        planner = Planner.__new__(Planner)  # sin __init__: no carga el catalogo real
+        planner.application_integrator = integrador
+        planner.coordinate_manager = None
+        planner.learning_system = None
+        planner.available_nodes = {}
+        return planner
+
+    def _nodo_abrir(self) -> Any:
+        from src.hands.planner.node import Node, NodeType
+
+        return Node(
+            id="bloc_open", type=NodeType.ACTION, name="Open", application="Bloc de notas",
+            parameters={"application": "Bloc de notas", "capability": "open"},
+            metadata={"source": "application_knowledge", "capability": "open", "application": "Bloc de notas"},
+        )
+
+    def test_el_paso_lleva_la_accion_registrada_y_los_parametros_que_acepta(self):
+        from src.hands.planner.planner import Planner
+
+        planner = self._planner(_servicio(acciones=[_abrir_con_parametros()]))
+        nodo = self._nodo_abrir()
+        usables, faltan = planner._nodes_for_planning({"bloc_open": nodo}, own_catalog=True)
+        paso = planner._convert_node_to_execution_node(usables["bloc_open"])
+        assert faltan == []
+        assert paso["parameters"] == {"app_name": "Bloc de notas"}
+        assert Planner._resolve_node_action_name(paso) == "open_application"
+        assert nodo.parameters == {"application": "Bloc de notas", "capability": "open"}
+        assert planner.available_nodes["bloc_open"] is nodo
+
+    def test_los_nodos_que_da_quien_llama_no_se_filtran(self):
+        planner = self._planner(_servicio(acciones=[]))
+        nodo = self._nodo_abrir()
+        usables, faltan = planner._nodes_for_planning({"bloc_open": nodo}, own_catalog=False)
+        assert usables == {"bloc_open": nodo}
+        assert faltan == []
+
+    def test_sin_accion_registrada_la_capacidad_no_entra_en_el_plan_y_se_explica(self):
+        planner = self._planner(_servicio(acciones=[]))
+        usables, faltan = planner._nodes_for_planning({"bloc_open": self._nodo_abrir()}, own_catalog=True)
+        assert usables == {}
+        assert faltan[0]["reason_code"] == REASON_ACTION_MISSING
+        assert planner.explain_missing_capability("Bloc de notas", "open")["reason_code"] == REASON_ACTION_MISSING
+        assert planner.get_plannable_application_capabilities("Bloc de notas") == []
+
+    def test_si_la_comprobacion_falla_no_se_quita_nada(self):
+        planner = self._planner(None)
+        planner.application_integrator = SimpleNamespace()  # sin split_plannable_nodes
+        nodos = {"bloc_open": self._nodo_abrir()}
+        assert planner._plannable_nodes(nodos) == (nodos, [])
+
+
+# ---------------------------------------------------------------------------
+# Aplicacion -> elementos observados -> accion -> resultado esperado (3.8.7.3)
+# ---------------------------------------------------------------------------
+
+
+MAPA = {
+    "states": {
+        "raiz": {"elements": [
+            {"key": "k_ajustes", "name": "Ajustes", "control_type": "listitem", "exploration_allowed": True},
+            {"key": "k_borrar", "name": "Borrar historial", "control_type": "button", "exploration_allowed": False},
+            {"key": "k_campo", "name": "Mensaje", "control_type": "edit"},
+        ]},
+        "ajustes": {"elements": [
+            {"key": "k_avisos", "name": "", "identifier": "tab_avisos", "control_type": "tabitem",
+             "exploration_allowed": True},
+        ]},
+    },
+    "transitions": [{"from_state": "raiz", "to_state": "ajustes", "evidence": {"element_key": "k_ajustes"}}],
+}
+
+
+class TestRelacionDeInterfaz:
+    def _relacion(self, mapa: Any = None, recursos: Any = None, window_id: Any = None) -> Dict[str, Any]:
+        pedidos: List[str] = []
+
+        def cargar(clave: str) -> Any:
+            pedidos.append(clave)
+            return mapa
+
+        servicio = _servicio(
+            _app(capacidades=[_cap("open"), _cap("click")]), recursos=recursos,
+            acciones=[_accion("activar_elemento_aplicacion", "activate_element", effects=["elemento_activado"])],
+        )
+        servicio._map_loader = cargar
+        relacion = servicio.ui_relation("Bloc de notas", window_id)
+        relacion["claves_pedidas"] = pedidos
+        return relacion
+
+    def test_une_los_elementos_del_mapa_con_la_accion_que_los_pulsa_y_a_donde_llevan(self):
+        relacion = self._relacion(MAPA)
+        assert relacion["action"] == "activar_elemento_aplicacion"
+        assert relacion["expected_effects"] == ["elemento_activado"]
+        assert relacion["map_states"] == 2
+        assert relacion["claves_pedidas"] == ["notepad"]
+        assert [(e["name"], e["state_id"], e["leads_to"]) for e in relacion["elements"]] == [
+            ("Ajustes", "raiz", "ajustes"), ("tab_avisos", "ajustes", None)]
+
+    def test_lo_que_la_politica_no_deja_pulsar_no_aparece(self):
+        nombres = [e["name"] for e in self._relacion(MAPA)["elements"]]
+        assert "Borrar historial" not in nombres
+        assert "Mensaje" not in nombres
+
+    def test_con_ventana_suma_los_recursos_calibrados_vigentes(self):
+        relacion = self._relacion(MAPA, recursos=[{"name": "Guardar", "control_type": "button"}], window_id=5)
+        assert relacion["elements"][0] == {
+            "name": "Guardar", "control_type": "button", "source": "calibration", "state_id": None, "leads_to": None}
+        assert len(relacion["elements"]) == 3
+
+    def test_sin_mapa_ni_ventana_no_hay_elementos(self):
+        relacion = self._relacion(None)
+        assert relacion["elements"] == []
+        assert relacion["map_states"] == 0
+
+    def test_aplicacion_fuera_del_catalogo(self):
+        servicio = PlanningCapabilityService(app_manager=_Catalogo(), registry=_Registro())
+        assert servicio.ui_relation("Inventada")["elements"] == []
+
+    def test_el_integrador_devuelve_la_relacion(self):
+        servicio = _servicio(_app(capacidades=[_cap("click")]))
+        servicio._map_loader = lambda clave: MAPA
+        relacion = _integrador().get_ui_relation("Bloc de notas", service=servicio)
+        assert relacion["map_states"] == 2
+
+
+def test_un_permiso_concedido_con_jarvis_en_marcha_cuenta_sin_reiniciar():
+    """El estado del sistema se guarda unos segundos, no para siempre."""
+    escritorio = _Capacidades({Capability.SCREEN_CAPTURE: CapabilityStatus.SIN_PERMISO})
+    lecturas: List[int] = []
+    leer = escritorio.capabilities
+    escritorio.capabilities = lambda: lecturas.append(1) or leer()  # type: ignore[method-assign]
+    ahora = [100.0]
+    servicio = PlanningCapabilityService(
+        registry=_Registro(), desktop=escritorio, app_manager=SimpleNamespace(),
+        launch_adapter=_Capacidades({}), clock=lambda: ahora[0])
+
+    def captura() -> CapabilityStatus:
+        return next(informe.status for informe in servicio._os_statuses().values())
+
+    assert captura() == CapabilityStatus.SIN_PERMISO
+    escritorio.estados[Capability.SCREEN_CAPTURE] = D
+    ahora[0] += 5
+    assert captura() == CapabilityStatus.SIN_PERMISO  # todavia vale lo leido
+    assert len(lecturas) == 1
+    ahora[0] += 60
+    assert captura() == D
+    servicio.refresh()
+    captura()
+    assert len(lecturas) == 3

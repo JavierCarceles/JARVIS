@@ -23,38 +23,39 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-# El proyecto ha usado ambas convenciones de importacion. Se acepta la ruta
-# instalada y la ruta relativa al directorio src para evitar fallos de arranque.
-try:
-    from src.hands.planner.node import Goal, Node, NodeType
-    from src.hands.planner.graph import (
-        AdvancedStateGraph,
-        GraphBuilder,
-        SearchStrategy,
-        StateGraph,
-    )
-    from src.hands.planner.heuristic import Heuristic, HeuristicType
-    from src.hands.planner.application_integration import (
-        get_application_knowledge_integrator,
-    )
-    from src.hands.calibration.coordinate_manager import get_coordinate_manager
-    from src.core.log import get_logger
-except ImportError:  # pragma: no cover - depende del layout del proyecto
-    from src.hands.planner.node import Goal, Node, NodeType
-    from src.hands.planner.graph import (
-        AdvancedStateGraph,
-        GraphBuilder,
-        SearchStrategy,
-        StateGraph,
-    )
-    from src.hands.planner.heuristic import Heuristic, HeuristicType
-    from src.hands.planner.application_integration import (
-        get_application_knowledge_integrator,
-    )
-    from src.hands.calibration.coordinate_manager import get_coordinate_manager
-    from src.core.log import get_logger
+from src.hands.planner.node import (
+    Goal,
+    Node,
+    NodeType,
+    _serialize_value,
+    application_state_key,
+    apply_declared_effects,
+    constraint_values,
+    validate_goal,
+)
+from src.hands.planner.preconditions_effects_types import (
+    as_condition,
+    evaluate_condition,
+    unmet_conditions,
+)
+from src.hands.planner.graph import (
+    GraphBuilder,
+    SearchStrategy,
+    StateGraph,
+)
+from src.hands.planner.heuristic import Heuristic, HeuristicType
+from src.hands.planner.application_integration import (
+    get_application_knowledge_integrator,
+)
+from src.hands.calibration.coordinate_manager import get_coordinate_manager
+from src.core.log import get_logger
 
 logger = get_logger(__name__)
+
+MAX_PLANNING_HISTORY = 200
+
+# Accion registrada que calibra la interfaz de una aplicacion.
+CALIBRATION_ACTION = "calibrate_application_ui"
 
 
 class PlannerStatus(Enum):
@@ -113,6 +114,22 @@ class PlanningResult:
             self.current_state = {}
         self.execution_time = _finite_nonnegative(self.execution_time, 0.0)
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Resultado en tipos de JSON (funciones y objetos pasan a texto)."""
+        goal_to_dict = getattr(self.goal, "to_dict", None)
+        return _serialize_value({
+            "status": self.status.value,
+            "plan": self.plan,
+            "plan_id": self.plan_id,
+            "goal": goal_to_dict() if callable(goal_to_dict) else None,
+            "current_state": self.current_state,
+            "execution_time": self.execution_time,
+            "quality": self.quality.value,
+            "alternatives": self.alternatives,
+            "warnings": self.warnings,
+            "metadata": self.metadata,
+        })
+
 
 class Planner:
     """Planificador central de JARVIS; no ejecuta fisicamente sus planes."""
@@ -124,6 +141,8 @@ class Planner:
         self.state_graph: Optional[StateGraph] = None
         self.heuristic: Optional[Heuristic] = None
         self.use_astar = False
+        # Lo que se dejo fuera del ultimo grafo construido y por que.
+        self.graph_diagnostics: Dict[str, Any] = {}
 
         try:
             self.coordinate_manager = get_coordinate_manager()
@@ -181,6 +200,8 @@ class Planner:
             return {"error": str(exc)}
 
     def get_cost_adjustments(self) -> Dict[str, float]:
+        """Lo que se ha aprendido de mas o de menos en el coste de cada ``accion|aplicacion``."""
+        self._ensure_learning_system()
         if not self.learning_system:
             return {}
         try:
@@ -611,7 +632,6 @@ class Planner:
     def create_graph_from_nodes(self, nodes: Dict[str, Node]) -> StateGraph:
         if not isinstance(nodes, dict):
             raise TypeError("nodes debe ser un diccionario de ID a Node")
-        graph = StateGraph(self.heuristic)
         normalized: Dict[str, Node] = {}
         for key, node in nodes.items():
             if node is None:
@@ -631,8 +651,9 @@ class Planner:
                 )
                 continue
             normalized[node_id] = node
-            graph.add_node(node)
-        self._build_graph_edges(graph, normalized)
+        graph = GraphBuilder.build(
+            normalized, "declared", self.heuristic, self._build_graph_edges
+        )
         self.available_nodes.update(normalized)
         self.set_state_graph(graph)
         return graph
@@ -650,14 +671,16 @@ class Planner:
                 cost = self._calculate_edge_cost_for_graph(source_node, target_node)
                 conditions = self._get_edge_conditions(source_node, target_node)
                 try:
+                    # Las precondiciones del destino ya van como condiciones:
+                    # pasarlas tambien como precondiciones las evaluaba y las
+                    # cobraba dos veces.
                     graph.add_edge(
                         source_id,
                         target_id,
                         cost,
                         conditions,
                         "planning",
-                        list(getattr(target_node, "preconditions", []) or []),
-                        list(getattr(target_node, "effects", []) or []),
+                        effects=list(getattr(target_node, "effects", []) or []),
                     )
                 except TypeError:
                     graph.add_edge(source_id, target_id, cost)
@@ -735,7 +758,12 @@ class Planner:
 
     def _get_edge_conditions(self, source_node: Node, target_node: Node) -> List[Any]:
         del source_node
-        return _as_values(getattr(target_node, "preconditions", []))
+        # Las tipadas van como ``Condition``: el grafo las evalua entonces con
+        # la implementacion unica y no con sus propias reglas de diccionario.
+        return [
+            as_condition(item) if isinstance(item, dict) and "type" in item else item
+            for item in _as_values(getattr(target_node, "preconditions", []))
+        ]
 
     def integrate_graph_with_htn(self, graph: StateGraph, htn_manager: Any) -> None:
         self.set_state_graph(graph)
@@ -771,15 +799,20 @@ class Planner:
             except Exception as exc:
                 errors.append(f"Error validando grafo: {exc}")
         graph_nodes = getattr(self.state_graph, "nodes", {})
-        for node_id in self.available_nodes:
-            if node_id not in graph_nodes:
-                errors.append(f"Nodo no encontrado en grafo: {node_id}")
+        # Lo que se dejo fuera a proposito (sin accion ejecutable) no es un error.
+        absent = set(self.available_nodes) - set(graph_nodes) - self._excluded_node_ids()
+        errors.extend(f"Nodo no encontrado en grafo: {node_id}" for node_id in sorted(absent))
         for method_name in ("add_node", "add_edge"):
             if not callable(getattr(self.state_graph, method_name, None)):
                 errors.append(f"M\u00e9todo requerido no encontrado en grafo: {method_name}")
         if not hasattr(self.state_graph, "edges"):
             errors.append("Propiedad requerida no encontrada en grafo: edges")
         return errors
+
+    def _excluded_node_ids(self) -> set[str]:
+        """Nodos que el ultimo grafo dejo fuera por no poder ejecutarse."""
+        diagnostics = getattr(self, "graph_diagnostics", {})
+        return {str(item.get("node_id")) for item in diagnostics.get("excluded", [])}
 
     def get_graph_integration_status(self) -> Dict[str, Any]:
         errors = self.validate_graph_integration()
@@ -797,6 +830,7 @@ class Planner:
             "integration_valid": not errors,
             "graph_stats": graph_stats,
             "integration_errors": errors,
+            "graph_diagnostics": copy.deepcopy(getattr(self, "graph_diagnostics", {})),
         }
 
     # ==================================================================
@@ -821,19 +855,20 @@ class Planner:
             self.heuristic = Heuristic(HeuristicType.UNIFORM_COST)
 
         try:
-            if graph_type == "navigation" and callable(
-                getattr(GraphBuilder, "build_navigation_graph", None)
-            ):
-                graph = GraphBuilder.build_navigation_graph(self.available_nodes)
-            elif graph_type == "application" and callable(
-                getattr(GraphBuilder, "build_application_graph", None)
-            ):
-                graph = GraphBuilder.build_application_graph(self.available_nodes)
-            else:
-                graph = StateGraph(self.heuristic)
-                for node in self.available_nodes.values():
-                    graph.add_node(node)
-                self._build_graph_edges(graph, self.available_nodes)
+            # Solo entra en el grafo lo que se puede ejecutar: capacidades con
+            # accion real y pasos cuya accion esta registrada.
+            nodes, excluded = self._plannable_nodes(dict(self.available_nodes))
+            graph = GraphBuilder.build(
+                nodes,
+                graph_type,
+                self.heuristic,
+                None if graph_type == "navigation" else self._build_graph_edges,
+            )
+            self.graph_diagnostics = {
+                "graph_type": graph_type,
+                "nodes": len(nodes),
+                "excluded": excluded,
+            }
             self.set_state_graph(graph)
         except Exception as exc:
             logger.exception("[PLANNER] Fallo la construccion del grafo %s", graph_type)
@@ -879,11 +914,19 @@ class Planner:
         if invalid:
             return self._failure_result(invalid, goal, state, started)
         try:
-            self.available_nodes.update(nodes)
+            nodes, missing = self._nodes_for_planning(nodes, available_nodes is None)
             result = self._plan_with_optional_optimization(
                 goal, state, nodes, max_planning_time, use_optimization
             )
+            if (
+                result.status != PlannerStatus.COMPLETED
+                and available_nodes is None
+                and self._htn_fallback_applies(goal, nodes)
+            ):
+                result = self._plan_from_htn(goal, state) or result
+            result.metadata["capabilities_missing"] = missing
             if result.status == PlannerStatus.COMPLETED:
+                result.plan = self._with_constraint_steps(result.plan, goal)
                 ui_validation = self.validate_ui_resources_for_plan(result.plan, state)
                 result.metadata["ui_validation"] = ui_validation
                 if ui_validation["missing_resources"]:
@@ -891,6 +934,7 @@ class Planner:
                     if resolved != result.plan:
                         result.plan = resolved
                         result.metadata["ui_resolved"] = True
+                    result.plan = self._insert_calibration_steps(result.plan)
                 result.metadata["ui_readiness"] = self.check_ui_readiness(
                     goal, state, nodes
                 )
@@ -898,11 +942,13 @@ class Planner:
                     goal
                 )
                 if find_alternatives and self.state_graph is not None and result.plan:
+                    # Solo con nodos de la aplicacion del objetivo: abrir otra no es una alternativa.
                     result.alternatives = self._find_alternative_plans_astar(
-                        goal, state, nodes, result.plan
+                        goal, state, self._nodes_for_goal(goal, nodes), result.plan
                     )
             result.plan_id = result.plan_id or self._new_plan_id()
             result.goal = result.goal or goal
+            self._stamp_steps(result, goal)
             result.current_state = dict(state)
             result.execution_time = time.perf_counter() - started
             self._record_planning_history(goal, state, result, "planner")
@@ -912,6 +958,177 @@ class Planner:
             return self._failure_result(
                 f"Error de planificaci\u00f3n: {exc}", goal, state, started
             )
+
+    # ==================================================================
+    # PLAN DESDE EL METODO HTN Y PASOS DE RESTRICCIONES (15.5)
+    # ==================================================================
+
+    _NAVIGATION_GOAL_TYPES = frozenset({"navigate", "navigate_stream"})
+    # Restriccion del objetivo -> (accion registrada, parametros ademas de app_name).
+    _CONSTRAINT_ACTIONS = (
+        ("monitor", "move_application_to_monitor", lambda value: {"monitor_num": int(value)}),
+        ("window", "maximize_or_restore_application", lambda value: {"maximize": value == "maximized"}),
+    )
+
+    def _htn_fallback_applies(self, goal: Goal, nodes: Dict[str, Node]) -> bool:
+        """El plan por HTN solo vale donde el catalogo de nodos no tiene con que planificar.
+
+        Navegar: nunca hay nodos para una direccion. Abrir o cerrar: la
+        aplicacion esta en el catalogo pero no declara la capacidad que pide el
+        objetivo (las descubiertas en el equipo no declaran ninguna). Si la
+        declara y el plan no sale es que sus precondiciones no se cumplen, y
+        no se rodean; una aplicacion que el catalogo no conoce no se planifica.
+        """
+        goal_type = str(getattr(goal, "type", "")).lower()
+        if goal_type in self._NAVIGATION_GOAL_TYPES:
+            return True
+        application = self._goal_application(goal)
+        if not application or self._goal_catalog_application(goal) is None:
+            return False
+        wanted = {goal_type, goal_type.replace("_application", "")}
+        return not any(
+            self._node_application(node) == application
+            and self._node_type_value(node) == NodeType.ACTION.value
+            and str((getattr(node, "metadata", None) or {}).get("capability") or "").lower() in wanted
+            for node in nodes.values()
+        )
+
+    def _plan_from_htn(self, goal: Goal, state: Dict[str, Any]) -> Optional[PlanningResult]:
+        """Plan con las hojas del metodo HTN del objetivo, o None si no da un plan valido.
+
+        HTN descompone; el plan se valida como cualquier otro y lo ejecuta el
+        ``Executor``: no hay un segundo ejecutor. Cada hoja tiene que llevar
+        una accion registrada.
+        """
+        self.initialize_htn_manager()
+        decompose = getattr(self.htn_manager, "decompose_goal", None)
+        if not callable(decompose):
+            return None
+        # Que la aplicacion esta en el catalogo ya se ha comprobado aqui.
+        known = dict(state, applications_known=True) if self._goal_application(goal) else state
+        tasks = decompose(goal, known)
+        if not isinstance(tasks, list):
+            return None
+        leaves = [
+            task for task in tasks
+            if not getattr(task, "children", None) and not (getattr(task, "metadata", None) or {}).get("logical_container")
+        ]
+        plan = [step for step in (self._step_from_task(task, goal) for task in leaves) if step is not None]
+        if not plan or len(plan) != len(leaves):
+            return None
+        validation = self.validate_plan(plan, goal, state)
+        if not validation["valid"]:
+            logger.info("[PLANNER] El plan HTN de %s no es valido: %s", goal.id, self._validation_messages(validation))
+            return None
+        return PlanningResult(
+            status=PlannerStatus.COMPLETED,
+            plan=plan,
+            goal=goal,
+            current_state=dict(state),
+            quality=self._evaluate_plan_quality(plan, state, goal),
+            metadata={
+                "algorithm": "htn",
+                "htn_used": True,
+                "plan_length": len(plan),
+                "plan_cost": self._plan_cost(plan),
+                "action_verification": self.validate_plan_actions(plan),
+                "plan_validation": validation,
+            },
+        )
+
+    def _step_from_task(self, task: Any, goal: Goal) -> Optional[Dict[str, Any]]:
+        """Paso de plan de una hoja HTN con accion registrada; None si no la tiene."""
+        metadata = getattr(task, "metadata", None)
+        action = str((metadata or {}).get("action") or "") if isinstance(metadata, dict) else ""
+        if not action:
+            return None
+        return self._action_step(
+            step_id=str(task.id),
+            action=action,
+            parameters=dict(metadata.get("parameters") or {}),
+            goal=goal,
+            name=str(getattr(task, "name", action)),
+            dependencies=[str(item) for item in getattr(task, "dependencies", None) or []],
+        )
+
+    def _action_step(
+        self,
+        step_id: str,
+        action: str,
+        parameters: Dict[str, Any],
+        goal: Goal,
+        name: str,
+        dependencies: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Paso de plan que ejecuta una accion registrada; None si no esta registrada."""
+        registry = self._get_action_registry()
+        info = registry.get_action(action) if registry is not None else None
+        if info is None:
+            return None
+        application = self._goal_application(goal)
+        effects = [str(effect) for effect in _as_values(getattr(info, "effects", []))]
+        # El hecho de estado de la aplicacion, con la misma clave que usan los
+        # nodos del catalogo y el ejecutor ("<clave>_open" / "<clave>_closed").
+        suffix = {"open_application": "open", "close_application": "closed"}.get(action)
+        if application and suffix:
+            effects = [f"{application}_{suffix}"]
+        return {
+            "id": step_id,
+            "name": name,
+            "action": action,
+            "description": str(getattr(info, "description", "") or name),
+            "type": NodeType.ACTION.value,
+            "parameters": parameters,
+            "preconditions": [],
+            "effects": effects,
+            "cost": _finite_nonnegative(getattr(info, "cost", 1.0), 1.0),
+            "application": self._goal_catalog_application(goal) if application else None,
+            "ui_element": None,
+            "action_category": getattr(info, "category", None),
+            "dependencies": dependencies,
+            "alternatives": [],
+            "metadata": {"source": "htn", "capability": getattr(info, "capability", None)},
+        }
+
+    def _with_constraint_steps(self, plan: List[Dict[str, Any]], goal: Goal) -> List[Dict[str, Any]]:
+        """El plan mas un paso por cada restriccion del objetivo de abrir una aplicacion.
+
+        ``monitor=N`` mueve la ventana a ese monitor y ``window=maximized`` la
+        maximiza, despues de abrirla (o directamente, si ya estaba abierta).
+        Pasar dos veces el mismo plan no repite los pasos. Una restriccion sin
+        accion registrada no anade nada.
+        """
+        if str(getattr(goal, "type", "")).lower() != "open_application":
+            return plan
+        values = constraint_values(getattr(goal, "constraints", None))
+        target = self._goal_target_string(goal)
+        present = {str(step.get("id")) for step in plan if isinstance(step, dict)}
+        extended = list(plan)
+        for key, action, build in self._CONSTRAINT_ACTIONS:
+            step_id = f"{goal.id}_{key}"
+            if key not in values or step_id in present:
+                continue
+            try:
+                parameters = {"app_name": target, **build(values[key])}
+            except (TypeError, ValueError):
+                logger.warning("[PLANNER] Restriccion %s=%s no valida; se ignora", key, values[key])
+                continue
+            previous = [str(extended[-1].get("id"))] if extended else []
+            step = self._action_step(step_id, action, parameters, goal, action, previous)
+            if step is not None:
+                extended.append(step)
+        return extended
+
+    @staticmethod
+    def _stamp_steps(result: PlanningResult, goal: Goal) -> None:
+        """Anota en cada paso de que plan y objetivo es y que lugar ocupa."""
+        for index, step in enumerate(result.plan):
+            if isinstance(step, dict):
+                step.update({
+                    "step_index": index,
+                    "plan_id": result.plan_id,
+                    "goal_id": getattr(goal, "id", None),
+                })
 
     def _plan_with_optional_optimization(
         self,
@@ -947,6 +1164,20 @@ class Planner:
                         "[PLANNER] Optimizacion no disponible; continua planificacion base: %s",
                         exc,
                     )
+        return self.base_plan(goal, current_state, available_nodes, max_planning_time)
+
+    def base_plan(
+        self,
+        goal: Goal,
+        current_state: Dict[str, Any],
+        available_nodes: Dict[str, Node],
+        max_planning_time: float,
+    ) -> PlanningResult:
+        """Solo la busqueda del plan (A* o determinista), sin lo que ``plan()`` hace despues.
+
+        Es lo que llama el optimizador: con ``plan()`` se repetian la calibracion
+        previa, las alternativas y el historial, y el paso de calibrar salia dos veces.
+        """
         if self.state_graph is not None and self.use_astar:
             return self._create_plan_astar(
                 goal, current_state, available_nodes, max_planning_time
@@ -976,78 +1207,39 @@ class Planner:
                 goal, current_state, available_nodes, max_planning_time
             )
 
+        def fallback(reason: str, **extra: Any) -> PlanningResult:
+            return self._astar_fallback(
+                reason, extra, goal, current_state, available_nodes, max_planning_time
+            )
+
         start_id = self._get_start_node_for_goal(goal, current_state)
         goal_id = self._get_goal_node_for_goal(goal)
         if not start_id or not goal_id:
-            fallback = self._create_plan(
-                goal, current_state, available_nodes, max_planning_time
+            return fallback(
+                f"No se pudieron resolver extremos de A*: start={start_id}, goal={goal_id}"
             )
-            fallback.warnings.insert(
-                0,
-                f"No se pudieron resolver extremos de A*: start={start_id}, goal={goal_id}",
-            )
-            fallback.metadata.setdefault("algorithm_fallback", "deterministic")
-            return fallback
-
-        max_iterations = self._time_budget_to_iterations(max_planning_time)
         try:
-            try:
-                route = self.state_graph.find_route(
-                    start_id,
-                    goal_id,
-                    current_state,
-                    strategy=SearchStrategy.A_STAR,
-                    max_iterations=max_iterations,
-                    find_alternatives=False,
-                )
-                path, total_cost, alternatives, metadata = self._normalize_route_result(
-                    route
-                )
-            except TypeError:
-                raw = self.state_graph.find_path_astar(
-                    start_id,
-                    goal_id,
-                    current_state,
-                    max_iterations=max_iterations,
-                    find_alternatives=False,
-                )
-                path, total_cost, alternatives, metadata = self._normalize_route_result(
-                    raw
-                )
+            route = self._search_route(start_id, goal_id, current_state, max_planning_time)
+            path, total_cost, alternatives, metadata = self._normalize_route_result(route)
         except Exception as exc:
             logger.exception("[PLANNER] Error en A*")
-            fallback = self._create_plan(
-                goal, current_state, available_nodes, max_planning_time
+            return fallback(f"Error en A*: {exc}")
+        if not path or path[-1] != goal_id:
+            return fallback(
+                "No se encontr\u00f3 una ruta con A*", start_node=start_id, goal_node=goal_id
             )
-            fallback.warnings.insert(0, f"Error en A*: {exc}")
-            fallback.metadata.setdefault("algorithm_fallback", "deterministic")
-            return fallback
-
-        if not path:
-            fallback = self._create_plan(
-                goal, current_state, available_nodes, max_planning_time
-            )
-            fallback.warnings.insert(0, "No se encontr\u00f3 una ruta con A*")
-            fallback.metadata.setdefault("algorithm_fallback", "deterministic")
-            fallback.metadata.update({"start_node": start_id, "goal_node": goal_id})
-            return fallback
-
-        plan = self._convert_path_to_plan(path, available_nodes)
-        if not plan and not self._is_goal_achieved(goal, current_state):
-            fallback = self._create_plan(
-                goal, current_state, available_nodes, max_planning_time
-            )
-            fallback.warnings.insert(0, "La ruta no contiene acciones planificables")
-            fallback.metadata.setdefault("algorithm_fallback", "deterministic")
-            return fallback
-        # 3.3.3.2: verificar acciones inexistentes del plan A* (sin filtrar)
+        # El nodo inicial es la situacion de partida, no un paso: ejecutarlo
+        # repetiria una accion que el estado ya da por hecha.
+        plan = self._convert_path_to_plan(path, available_nodes, skip_first=True)
+        if not plan:
+            return fallback("La ruta no contiene acciones planificables")
         verification = self.validate_plan_actions(plan)
-        astar_warnings: List[str] = []
         if verification["nonexistent_actions"]:
-            astar_warnings.append(
-                "Acciones inexistentes en el plan (A*): "
+            return fallback(
+                "La ruta de A* usa acciones no registradas: "
                 + ", ".join(verification["nonexistent_actions"])
             )
+        to_dict = getattr(route, "to_dict", None)
         return PlanningResult(
             status=PlannerStatus.COMPLETED,
             plan=plan,
@@ -1057,17 +1249,79 @@ class Planner:
             alternatives=self._normalize_alternative_plans(
                 alternatives, available_nodes
             ),
-            warnings=astar_warnings,
             metadata={
                 **metadata,
                 "algorithm": "A*",
                 "path": path,
                 "total_cost": total_cost,
+                "plan_cost": self._plan_cost(plan),
                 "start_node": start_id,
                 "goal_node": goal_id,
                 "action_verification": verification,
+                "iterations": getattr(route, "iterations", None),
+                "search_time": getattr(route, "elapsed_time", None),
+                # La ruta completa: saltos con su coste, iteraciones, tiempo y
+                # estado final simulado.
+                "route": to_dict() if callable(to_dict) else None,
             },
         )
+
+    def _search_route(
+        self,
+        start_id: str,
+        goal_id: str,
+        current_state: Dict[str, Any],
+        max_planning_time: float,
+    ) -> Any:
+        """Busca la ruta partiendo del estado actual mas lo que afirma el nodo inicial."""
+        graph = self.state_graph
+        start_node = graph.nodes.get(start_id)
+        state = dict(current_state)
+        if start_node is not None and self._node_type_value(start_node) == "state":
+            # Estar en un nodo de estado da por ciertos sus hechos; lo observado manda.
+            assumed = self._apply_declared_effects({}, getattr(start_node, "effects", []))
+            state = {**assumed, **state}
+        max_iterations = self._time_budget_to_iterations(max_planning_time)
+        try:
+            return graph.find_route(
+                start_id,
+                goal_id,
+                state,
+                strategy=SearchStrategy.A_STAR,
+                max_iterations=max_iterations,
+                find_alternatives=False,
+            )
+        except TypeError:
+            return graph.find_path_astar(
+                start_id,
+                goal_id,
+                state,
+                max_iterations=max_iterations,
+                find_alternatives=False,
+            )
+
+    def _astar_fallback(
+        self,
+        reason: str,
+        extra: Dict[str, Any],
+        goal: Goal,
+        current_state: Dict[str, Any],
+        available_nodes: Dict[str, Node],
+        max_planning_time: float,
+    ) -> PlanningResult:
+        """Plan determinista cuando A* no da una ruta ejecutable, con el motivo anotado."""
+        logger.info("[PLANNER] A* no usable (%s); se planifica en determinista", reason)
+        result = self._create_plan(goal, current_state, available_nodes, max_planning_time)
+        result.warnings.insert(0, reason)
+        result.metadata.setdefault("algorithm_fallback", "deterministic")
+        result.metadata["fallback_reason"] = reason
+        result.metadata.update(extra)
+        return result
+
+    @staticmethod
+    def _plan_cost(plan: List[Dict[str, Any]]) -> float:
+        """Suma de los costes declarados de los pasos (igual en A* y en determinista)."""
+        return sum(_finite_nonnegative(step.get("cost", 1.0), 1.0) for step in plan)
 
     def _create_plan(
         self,
@@ -1093,30 +1347,48 @@ class Planner:
                 },
             )
         required_capabilities = self._safe_required_capabilities(goal)
-        plan = self._build_hierarchical_plan(
+        plan, unresolved = self._build_hierarchical_plan(
             goal, current_state, available_nodes, required_capabilities
         )
-        if not plan:
-            return PlanningResult(
-                status=PlannerStatus.FAILED,
-                goal=goal,
-                current_state=dict(current_state),
-                warnings=["No se pudo construir un plan v\u00e1lido"],
-                metadata={
-                    "algorithm": "deterministic",
-                    "capabilities_requested": required_capabilities,
-                },
-            )
-        # 3.3.3.2: verificar que las acciones del plan existen en el
-        # ActionRegistry.  Se reportan como advertencias pero no se eliminan
-        # (compatibilidad con nodos legacy/UI que el executor resuelve por otros
-        # medios).  La trazabilidad capability -> accion llegara en 3.3.3.3.
         verification = self.validate_plan_actions(plan)
-        warnings: List[str] = []
+        validation = self.validate_plan(plan, goal, current_state)
+        blocked = self._blocked_capabilities(goal, unresolved, available_nodes, plan, current_state)
+        metadata: Dict[str, Any] = {
+            "algorithm": "deterministic",
+            "plan_length": len(plan),
+            "total_cost": self._plan_cost(plan),
+            "plan_cost": self._plan_cost(plan),
+            "capabilities_used": required_capabilities,
+            "capabilities_requested": required_capabilities,
+            # Capacidades pedidas para las que no hay paso ejecutable ahora.
+            "capabilities_unresolved": unresolved,
+            # Y por que: precondiciones de sus nodos que el estado no cumple.
+            "preconditions_unmet": blocked,
+            "action_verification": verification,
+            "plan_validation": validation,
+        }
+        warnings: List[str] = [
+            "Sin paso para {capability}: {node_id} necesita {conditions}".format(
+                capability=item["capability"], node_id=item["node_id"],
+                conditions=", ".join(entry["condition"] for entry in item["unmet"]),
+            )
+            for item in blocked
+        ]
         if verification["nonexistent_actions"]:
             warnings.append(
                 "Acciones inexistentes en el plan: "
                 + ", ".join(verification["nonexistent_actions"])
+            )
+        if not plan or not validation["valid"]:
+            # Un plan vacio o que no demuestra llegar al objetivo no se entrega.
+            warnings.insert(0, "No se pudo construir un plan v\u00e1lido")
+            warnings.extend(self._validation_messages(validation))
+            return PlanningResult(
+                status=PlannerStatus.FAILED,
+                goal=goal,
+                current_state=dict(current_state),
+                warnings=warnings,
+                metadata=metadata,
             )
         return PlanningResult(
             status=PlannerStatus.COMPLETED,
@@ -1125,16 +1397,90 @@ class Planner:
             current_state=dict(current_state),
             quality=self._evaluate_plan_quality(plan, current_state, goal),
             warnings=warnings,
-            metadata={
-                "algorithm": "deterministic",
-                "plan_length": len(plan),
-                "total_cost": sum(
-                    _finite_nonnegative(node.get("cost", 1.0), 1.0) for node in plan
-                ),
-                "capabilities_used": required_capabilities,
-                "action_verification": verification,
-            },
+            metadata=metadata,
         )
+
+    # ==================================================================
+    # VALIDACION DE UN PLAN YA CONSTRUIDO
+    # ==================================================================
+
+    def validate_plan(
+        self,
+        plan: List[Dict[str, Any]],
+        goal: Goal,
+        current_state: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Recorre el plan sobre un estado simulado y dice si se puede ejecutar y cumple el objetivo.
+
+        Devuelve ``valid``, ``errors`` (cada uno con el indice del paso, su
+        ``kind`` y el detalle) y ``goal_reached``. Un paso falla si sus
+        precondiciones no se cumplen cuando le toca, si depende de un paso que
+        no va antes, o si su accion no esta registrada o no acepta sus parametros.
+        """
+        state = copy.deepcopy(current_state)
+        errors: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        effects: List[Any] = []
+        for index, step in enumerate(plan):
+            errors.extend(self._step_errors(index, step, state, seen))
+            seen.add(str(step.get("id")))
+            step_effects = _as_values(step.get("effects", []))
+            effects.extend(step_effects)
+            state = self._apply_declared_effects(state, step_effects)
+        goal_reached = self._is_goal_achieved(goal, state) or self._goal_satisfied_by_effects(effects, goal)
+        return {
+            "valid": not errors and goal_reached,
+            "errors": errors,
+            "goal_reached": goal_reached,
+        }
+
+    def _step_errors(
+        self, index: int, step: Dict[str, Any], state: Dict[str, Any], seen: set[str]
+    ) -> List[Dict[str, Any]]:
+        """Errores de un paso en el estado en que le toca ejecutarse."""
+        errors: List[Dict[str, Any]] = []
+
+        def error(kind: str, detail: Any) -> None:
+            errors.append({"step": index, "id": step.get("id"), "kind": kind, "detail": detail})
+
+        unmet = [
+            str(condition) for condition in _as_values(step.get("preconditions", []))
+            if not self._condition_holds(condition, state)
+        ]
+        if unmet:
+            error("precondition", unmet)
+        missing = [
+            str(item) for item in _as_values(step.get("dependencies", [])) if str(item) not in seen
+        ]
+        if missing:
+            error("dependency", missing)
+        action = self._resolve_node_action_name(step)
+        registry = self._get_action_registry()
+        if action and registry is not None:
+            if registry.get_action(action) is None:
+                error("action", action)
+            elif not registry.validate_action(action, step.get("parameters") or {}):
+                error("parameters", action)
+        return errors
+
+    def _condition_holds(self, condition: Any, state: Dict[str, Any]) -> bool:
+        evaluate = getattr(condition, "evaluate", None)
+        if callable(evaluate):
+            try:
+                return bool(evaluate(state))
+            except Exception:
+                return False
+        return self._evaluate_condition_with_state(condition, state)
+
+    @staticmethod
+    def _validation_messages(validation: Dict[str, Any]) -> List[str]:
+        messages = [
+            f"Paso {item['step']} ({item['id']}): {item['kind']} {item['detail']}"
+            for item in validation["errors"]
+        ]
+        if not validation["goal_reached"]:
+            messages.append("El plan no demuestra que se alcance el objetivo")
+        return messages
 
     # ==================================================================
     # NODOS / RUTAS
@@ -1257,12 +1603,7 @@ class Planner:
             return None
         nodes = self.state_graph.nodes
         goal_type = str(getattr(goal, "type", "")).lower()
-        target = self._goal_target_string(goal)
-        app = (
-            self._normalize_identifier(target)
-            if goal_type in {"open_application", "close_application"}
-            else "chrome"
-        )
+        app = self._goal_application(goal) or "chrome"
 
         # Priorizar estados explicitos del contexto en vez de elegir el primer nodo.
         state_candidates: List[Tuple[int, str]] = []
@@ -1325,13 +1666,16 @@ class Planner:
                 compatibility_candidates.append("chrome.open")
             compatibility_candidates.append("chrome.closed")
         elif goal_type in {"open_application", "close_application"}:
+            # ``app_<clave>`` es el nodo de la aplicacion en el catalogo: de el
+            # salen sus capacidades.
             compatibility_candidates.extend(
-                (f"{app}.closed", f"{app}.open", f"{app}.active")
+                (f"{app}.closed", f"{app}.open", f"{app}.active", f"app_{app}")
             )
         for candidate in compatibility_candidates:
             if candidate in nodes and self._node_type_value(nodes[candidate]) in {
                 "state",
                 "action",
+                "application",
             }:
                 return candidate
         return None
@@ -1342,8 +1686,13 @@ class Planner:
         nodes = self.state_graph.nodes
         goal_type = str(getattr(goal, "type", "")).lower()
         target = self._goal_target_string(goal).lower()
+        goal_app = self._goal_application(goal)
         candidates: List[Tuple[float, str]] = []
         for node_id, node in nodes.items():
+            # Abrir o cerrar una aplicacion solo lo cumple un nodo suyo: antes
+            # valia cualquier nodo con un efecto "open", de la aplicacion que fuera.
+            if goal_app and self._node_application(node) != goal_app:
+                continue
             node_type = self._node_type_value(node)
             if node_type in {
                 "goal",
@@ -1388,7 +1737,10 @@ class Planner:
             candidates.sort(key=lambda item: (-item[0], item[1]))
             return candidates[0][1]
 
-        # Compatibilidad: solo se acepta un ID legacy si existe realmente.
+        # Compatibilidad: solo se acepta un ID legacy si existe realmente (los de
+        # abrir y cerrar son de Chrome y solo valen para Chrome).
+        if goal_app and goal_app != "chrome":
+            return None
         for candidate in {
             "navigate": ("press_enter", "destination.loaded"),
             "navigate_stream": ("press_enter", "destination.loaded"),
@@ -1401,10 +1753,19 @@ class Planner:
         return None
 
     def _convert_path_to_plan(
-        self, path: Sequence[str], available_nodes: Dict[str, Node]
+        self,
+        path: Sequence[str],
+        available_nodes: Dict[str, Node],
+        skip_first: bool = False,
     ) -> List[Dict[str, Any]]:
+        """Pasos de accion de una ruta, en orden, cada uno con el salto que lo origina.
+
+        Con ``skip_first`` el primer nodo es solo el punto de partida.
+        """
         plan: List[Dict[str, Any]] = []
-        for node_id in path:
+        previous: Optional[str] = None
+        for index, node_id in enumerate(path):
+            source, previous = previous, node_id
             node = available_nodes.get(node_id)
             if node is None and self.state_graph is not None:
                 node = self.state_graph.nodes.get(node_id)
@@ -1413,15 +1774,17 @@ class Planner:
                     "[PLANNER] La ruta contiene un nodo ausente: %s", node_id
                 )
                 continue
-            if self._node_type_value(node) not in {"action", "task"}:
+            if (skip_first and index == 0) or self._node_type_value(node) not in {"action", "task"}:
                 continue
-            plan.append(self._convert_node_to_execution_node(node))
+            step = self._convert_node_to_execution_node(node)
+            step["transition"] = {"source": source, "target": node_id}
+            plan.append(step)
         return plan
 
     def _convert_node_to_execution_node(self, node: Node) -> Dict[str, Any]:
         node_id = str(getattr(node, "id", ""))
-        parameters = getattr(node, "parameters", {}) or {}
         metadata = getattr(node, "metadata", {}) or {}
+        parameters = self._step_parameters(node, metadata)
         execution_node: Dict[str, Any] = {
             "id": node_id,
             "name": str(getattr(node, "name", node_id)),
@@ -1436,10 +1799,15 @@ class Planner:
             "cost": _finite_nonnegative(getattr(node, "cost", 1.0), 1.0),
             "application": getattr(node, "application", None),
             "ui_element": getattr(node, "ui_element", None),
+            # Sin la categoria, las alternativas se reconocian por palabras del nombre.
+            "action_category": getattr(node, "action_category", None),
+            "dependencies": [str(item) for item in _as_values(getattr(node, "dependencies", []))],
             "alternatives": [],
         }
         if isinstance(metadata, dict) and metadata:
             execution_node["metadata"] = copy.deepcopy(metadata)
+            if metadata.get("capability") is not None:
+                execution_node["capability"] = str(metadata["capability"])
         if execution_node["ui_element"]:
             resource_id = f"{execution_node['application'] or 'unknown'}.{execution_node['ui_element']}"
             execution_node["ui_resource_id"] = resource_id
@@ -1453,7 +1821,12 @@ class Planner:
                         execution_node["ui_strategy"] = strategy(node_id, resource_id)
                     alternatives = getattr(manager, "get_resource_alternatives", None)
                     if callable(alternatives):
-                        execution_node["ui_alternatives"] = alternatives(resource_id)
+                        # Solo los identificadores: el recurso lleva coordenadas de este equipo
+                        # y el plan se guarda en JSON.
+                        found: Any = alternatives(resource_id)
+                        execution_node["ui_alternatives"] = [
+                            str(getattr(alternative, "id", alternative)) for alternative in found or []
+                        ]
                 except Exception as exc:
                     logger.debug(
                         "[PLANNER] No se pudo resolver estrategia UI %s: %s",
@@ -1472,41 +1845,68 @@ class Planner:
         current_state: Dict[str, Any],
         available_nodes: Dict[str, Node],
         required_capabilities: List[str],
-    ) -> List[Dict[str, Any]]:
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Pasos para las capacidades pedidas y las capacidades que quedan sin paso."""
         plan: List[Dict[str, Any]] = []
+        unresolved: List[str] = []
         simulated_state = copy.deepcopy(current_state)
         used_ids: set[str] = set()
+        nodes = self._nodes_for_goal(goal, available_nodes)
         for capability in required_capabilities:
             candidates = self._find_nodes_for_capability(
-                capability, available_nodes, simulated_state
+                capability, nodes, simulated_state
             )
             best = self._select_best_node(candidates, simulated_state)
             if best is None:
                 # Una capacidad puede ser redundante si el estado actual ya
                 # demuestra su efecto; no se inventa una accion para suplirla.
-                if self._capability_already_satisfied(capability, simulated_state):
-                    continue
+                if not self._capability_already_satisfied(capability, simulated_state):
+                    unresolved.append(capability)
                 continue
             if best.id in used_ids:
                 continue
             item = self._convert_node_to_execution_node(best)
+            # La capacidad que declara el nodo o, si no declara ninguna, la pedida.
+            item.setdefault("capability", capability)
             plan.append(item)
             used_ids.add(best.id)
             simulated_state = self._apply_declared_effects(
                 simulated_state, getattr(best, "effects", [])
             )
+        # Sin paso de relleno: antes, si ninguna capacidad tenia paso ejecutable,
+        # se anadia cualquier nodo relacionado sin mirar sus precondiciones.
+        return self._optimize_plan(plan, current_state), unresolved
 
-        if not plan:
-            related = [
-                node
-                for node in available_nodes.values()
-                if self._node_can_satisfy_goal(node, goal)
-                and self._node_type_value(node) in {"action", "task"}
-            ]
-            best = self._select_best_node(related, current_state)
-            if best is not None:
-                plan.append(self._convert_node_to_execution_node(best))
-        return self._optimize_plan(plan, current_state)
+    def _blocked_capabilities(
+        self,
+        goal: Goal,
+        capabilities: List[str],
+        available_nodes: Dict[str, Node],
+        plan: List[Dict[str, Any]],
+        current_state: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """Por que no hay paso para cada capacidad: precondiciones de sus nodos sin cumplir.
+
+        Se miran contra el estado que deja el plan construido, que es el que
+        vio cada capacidad al buscar su paso. Solo si el objetivo es de una
+        aplicacion: en los demas serian las condiciones de todas las del
+        catalogo ("no puedo buscar gatos: falta cerrar Chrome").
+        """
+        if not capabilities or not self._goal_application(goal):
+            return []
+        state = copy.deepcopy(current_state)
+        for step in plan:
+            state = self._apply_declared_effects(state, _as_values(step.get("effects", [])))
+        blocked: List[Dict[str, Any]] = []
+        for capability in capabilities:
+            for node in self._nodes_for_goal(goal, available_nodes).values():
+                if self._node_type_value(node) not in {"action", "task"} \
+                        or not self._node_provides_capability(node, capability):
+                    continue
+                unmet = unmet_conditions(_as_values(getattr(node, "preconditions", [])), state)
+                if unmet:
+                    blocked.append({"capability": capability, "node_id": str(node.id), "unmet": unmet})
+        return blocked
 
     def _find_nodes_for_capability(
         self,
@@ -1667,7 +2067,8 @@ class Planner:
                     pass
                 continue
             result["missing_resources"] += 1
-            result["resource_status"][resource_id] = "missing"
+            # "unknown": no consta en ningun sitio; "missing": se conoce y falta calibrarlo.
+            result["resource_status"][resource_id] = self._missing_resource_status(app, node["ui_element"])
             try:
                 can_calibrate = bool(
                     manager and manager.can_calibrate_element(app, node["ui_element"])
@@ -1684,6 +2085,14 @@ class Planner:
                     f"Requiere calibraci\u00f3n manual: {resource_id}"
                 )
         return result
+
+    def _missing_resource_status(self, app: str, element: str) -> str:
+        """Estado de un recurso que no se puede usar: ``unknown`` o ``missing``."""
+        status_of = getattr(self.coordinate_manager, "element_status", None)
+        try:
+            return "unknown" if callable(status_of) and status_of(app, element) == "unknown" else "missing"
+        except Exception:
+            return "missing"
 
     def get_optimal_ui_strategy(
         self, action_id: str, resource_id: Optional[str] = None
@@ -1749,7 +2158,8 @@ class Planner:
                 if alternatives:
                     alt = dict(node)
                     alternative = alternatives[0]
-                    alt["ui_element"] = getattr(alternative, "element_type", ui_element)
+                    # El elemento es el nombre del recurso alternativo, no su tipo ("button").
+                    alt["ui_element"] = getattr(alternative, "name", None) or ui_element
                     alt["ui_resource_id"] = getattr(alternative, "id", resource_id)
                     alt["strategy"] = "alternative_resource"
                     resolved.append(alt)
@@ -1768,6 +2178,79 @@ class Planner:
             unresolved["ui_resolution_required"] = True
             resolved.append(unresolved)
         return resolved
+
+    def _insert_calibration_steps(self, plan: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Antepone la calibracion de una aplicacion a su primer paso con un recurso sin calibrar (12.7).
+
+        Solo cuando hace falta y se puede: el paso sigue sin recurso tras
+        buscarle alternativa, la aplicacion esta en el catalogo, le falta
+        calibracion y existe la accion de calibrar. Entonces el paso deja de
+        estar pendiente y depende de la calibracion, una sola por aplicacion.
+        En cualquier otro caso el paso sigue marcado y el ejecutor bloquea el
+        objetivo en vez de pulsar algo sin calibrar. Pasar dos veces el mismo
+        plan no repite la calibracion.
+        """
+        present = {str(step.get("id")) for step in plan if isinstance(step, dict)}
+        inserted: Dict[str, str] = {}
+        result: List[Dict[str, Any]] = []
+        for step in plan:
+            app = str(step.get("application") or "").strip() if isinstance(step, dict) else ""
+            if not app or not step.get("ui_resolution_required"):
+                result.append(step)
+                continue
+            if app not in inserted:
+                calibration = self._calibration_step(app)
+                inserted[app] = str(calibration["id"]) if calibration else ""
+                if calibration and inserted[app] not in present:
+                    result.append(calibration)
+            if inserted[app]:
+                result.append(self._step_after_calibration(step, inserted[app]))
+            else:
+                result.append(step)
+        return result
+
+    @staticmethod
+    def _step_after_calibration(step: Dict[str, Any], calibration_id: str) -> Dict[str, Any]:
+        """Copia del paso que ya no espera su recurso: depende de la calibracion."""
+        ready = dict(step)
+        ready["ui_resolution_required"] = False
+        ready["calibration_step"] = calibration_id
+        dependencies = list(step.get("dependencies") or [])
+        ready["dependencies"] = dependencies if calibration_id in dependencies else dependencies + [calibration_id]
+        return ready
+
+    def _calibration_step(self, app: str) -> Optional[Dict[str, Any]]:
+        """Paso que calibra ``app``, o None si no hace falta o no se puede calibrar."""
+        manager = getattr(getattr(self, "application_integrator", None), "application_manager", None)
+        status_of = getattr(manager, "get_calibration_status", None)
+        if not callable(status_of) or not self.action_exists(CALIBRATION_ACTION):
+            return None
+        try:
+            status = status_of(app)
+        except Exception as exc:
+            logger.warning("[PLANNER] No se pudo consultar la calibracion de %s: %s", app, exc)
+            return None
+        if not isinstance(status, dict) or not status.get("registered") or not status.get("calibration_required"):
+            return None
+        return {
+            "id": f"calibrate_{application_state_key(app)}",
+            "name": f"Calibrar {app}",
+            "action": CALIBRATION_ACTION,
+            "type": "action",
+            # El pipeline abre o reutiliza la aplicacion: no exige que este abierta.
+            "parameters": {"app_name": app},
+            "preconditions": [],
+            "effects": [],
+            "cost": 15.0,
+            "application": app,
+            "ui_element": None,
+            "dependencies": [],
+            "alternatives": [],
+            # Con su capacidad, ningun otro paso de la aplicacion pasa por alternativa suya.
+            "capability": "calibrate_ui",
+            "action_category": "calibration",
+            "metadata": {"inserted_for": "calibration_required", "capability": "calibrate_ui"},
+        }
 
     def get_calibration_requirements(self, goal: Any = None) -> List[str]:
         '''Expone los requisitos de calibracion de un goal al planificador.'''
@@ -1930,10 +2413,11 @@ class Planner:
                 candidate, current_state, original_plan[:position]
             ):
                 continue
+            # Copias: el plan nuevo no comparte pasos con el que fallo.
             alt_plan = (
-                list(original_plan[:position])
+                copy.deepcopy(original_plan[:position])
                 + [self._convert_node_to_execution_node(candidate)]
-                + list(original_plan[position + 1 :])
+                + copy.deepcopy(original_plan[position + 1 :])
             )
             if alt_plan != original_plan:
                 results.append(alt_plan)
@@ -1991,6 +2475,10 @@ class Planner:
     def _evaluate_condition_with_state(
         self, condition: Any, state: Dict[str, Any]
     ) -> bool:
+        if not isinstance(condition, (str, dict)) or (isinstance(condition, dict) and "type" in condition):
+            # ``Condition`` o diccionario tipado: implementacion unica (antes un
+            # ``Condition`` era siempre falso y el tipo del diccionario se ignoraba).
+            return evaluate_condition(condition, state)
         if isinstance(condition, dict):
             key = condition.get(
                 "key", condition.get("state_key", condition.get("name"))
@@ -1999,8 +2487,6 @@ class Planner:
                 return False
             expected = condition.get("value", condition.get("equals", True))
             return state.get(str(key)) == expected
-        if not isinstance(condition, str):
-            return False
         condition = condition.strip()
         if not condition:
             return True
@@ -2037,18 +2523,24 @@ class Planner:
         failed_node_index: int,
     ) -> PlanningResult:
         state = self._normalize_state(current_state)
-        if failed_node_index < 0 or failed_node_index >= len(failed_plan):
+        invalid = self._validate_goal_request(goal, 15.0)
+        if invalid is None and not 0 <= failed_node_index < len(failed_plan):
+            invalid = "\u00cdndice de nodo fallido inv\u00e1lido"
+        if invalid:
             return PlanningResult(
                 status=PlannerStatus.FAILED,
                 goal=goal,
                 current_state=state,
-                warnings=["\u00cdndice de nodo fallido inv\u00e1lido"],
+                warnings=[invalid],
             )
         failed_node = failed_plan[failed_node_index]
+        # Solo valen alternativas que se pueden ejecutar y que son de la
+        # aplicacion del objetivo.
+        nodes, _ = self._plannable_nodes(self._get_available_nodes())
         alternatives = self._find_alternatives_for_node(
             goal,
             state,
-            self._get_available_nodes(),
+            self._nodes_for_goal(goal, nodes),
             failed_plan,
             failed_node,
             failed_node_index,
@@ -2058,7 +2550,7 @@ class Planner:
                 alternatives, state, goal, original_plan=failed_plan
             )
             if best:
-                return PlanningResult(
+                result = PlanningResult(
                     status=PlannerStatus.COMPLETED,
                     plan=best,
                     plan_id=self._new_plan_id(),
@@ -2073,16 +2565,30 @@ class Planner:
                         "partial_replan": True,
                     },
                 )
+                self._stamp_steps(result, goal)
+                return result
         logger.info(
             "[PLANNER] Sin alternativa local; se intenta una planificacion completa"
         )
-        return self.plan(
-            goal,
-            state,
-            self._get_available_nodes(),
-            max_planning_time=15.0,
-            find_alternatives=True,
-        )
+        # Plan entero desde el estado actual: lo ya hecho consta en ese estado.
+        result = self.plan(goal, state, max_planning_time=15.0, find_alternatives=True)
+        result.metadata["partial_replan"] = False
+        result.metadata["replan_from"] = failed_node.get("id")
+        if result.status == PlannerStatus.COMPLETED and self._starts_with_step(result.plan, failed_node):
+            # Empezar por el paso que acaba de fallar, sin nada nuevo antes, es
+            # repetir el fallo. Si el plan trae otro paso delante, el contexto cambia.
+            result.status = PlannerStatus.FAILED
+            result.plan = []
+            result.warnings.insert(0, "El plan nuevo empieza por el paso que fall\u00f3")
+        return result
+
+    def _starts_with_step(self, plan: List[Dict[str, Any]], failed_node: Dict[str, Any]) -> bool:
+        """True si ``plan`` empieza por la misma accion con los mismos parametros que ``failed_node``."""
+        def signature(step: Dict[str, Any]) -> Tuple[Any, Any]:
+            return (self._resolve_node_action_name(step) or step.get("id"), step.get("parameters") or {})
+
+        first = plan[0] if plan else None
+        return isinstance(first, dict) and signature(first) == signature(failed_node)
 
     # ==================================================================
     # CALIDAD / COSTES
@@ -2109,7 +2615,6 @@ class Planner:
         del current_state, goal
         original_length = len(result.plan)
         result.plan = self._remove_redundancies(result.plan)
-        result.plan = self._apply_learned_cost_adjustments(result.plan)
         result.metadata["optimized"] = True
         result.metadata["original_length"] = original_length
         result.metadata["optimized_length"] = len(result.plan)
@@ -2127,35 +2632,31 @@ class Planner:
             previous_key = key
         return result
 
-    def _apply_learned_cost_adjustments(
-        self, plan: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
+    def _ensure_learning_system(self) -> None:
+        """El sistema de aprendizaje es uno por proceso: el que alimenta el registro de acciones."""
+        if self.learning_system is None:
+            from src.hands.planner.learning_system import get_learning_system
+
+            self.learning_system = get_learning_system()
+
+    def _with_learned_costs(self, nodes: Dict[str, Node]) -> Dict[str, Node]:
+        """Los nodos con el coste corregido por lo aprendido; los del catalogo no se tocan."""
         adjustments = self.get_cost_adjustments()
         if not adjustments:
-            return [dict(node) for node in plan]
-        updated: List[Dict[str, Any]] = []
-        for node in plan:
-            item = dict(node)
-            action = str(item.get("action", item.get("id", "")))
-            if action in adjustments:
-                item["cost"] = max(
-                    0.0,
-                    _finite_nonnegative(item.get("cost", 1.0), 1.0)
-                    + adjustments[action],
-                )
-            updated.append(item)
-        return updated
+            return nodes
+        from src.hands.planner.learning_system import learning_key
+
+        result = dict(nodes)
+        for node_id, node in nodes.items():
+            action = (getattr(node, "metadata", None) or {}).get("action")
+            delta = adjustments.get(learning_key(str(action), getattr(node, "application", None))) if action else None
+            if delta:
+                result[node_id] = copy.copy(node)
+                result[node_id].cost = max(0.0, _finite_nonnegative(node.cost, 1.0) + delta)
+        return result
 
     def _ensure_optimization_systems(self) -> None:
-        if self.learning_system is None:
-            try:
-                try:
-                    from src.hands.planner.learning_system import LearningSystem
-                except ImportError:
-                    from src.hands.planner.learning_system import LearningSystem
-                self.learning_system = LearningSystem()
-            except Exception as exc:
-                logger.debug("[PLANNER] LearningSystem no disponible: %s", exc)
+        self._ensure_learning_system()
         if self.optimization_manager is None:
             try:
                 try:
@@ -2169,6 +2670,152 @@ class Planner:
     # ==================================================================
     # APLICACIONES
     # ==================================================================
+
+    @staticmethod
+    def _step_parameters(node: Node, metadata: Any) -> Any:
+        """Parametros del paso: los de la accion registrada si el nodo la lleva."""
+        if isinstance(metadata, dict) and metadata.get("plannable") is True and metadata.get("action"):
+            return metadata.get("action_parameters") or {}
+        return getattr(node, "parameters", {}) or {}
+
+    def _nodes_for_planning(
+        self, nodes: Dict[str, Node], own_catalog: bool
+    ) -> Tuple[Dict[str, Node], List[Dict[str, Any]]]:
+        """Registra ``nodes`` en el catalogo y devuelve con cuales se planifica.
+
+        Con el catalogo propio solo valen las capacidades con accion real
+        (3.8.7.1); los nodos que da quien llama se usan tal cual.
+        """
+        self.available_nodes.update(nodes)
+        return self._plannable_nodes(nodes) if own_catalog else (nodes, [])
+
+    def _plannable_nodes(
+        self, nodes: Dict[str, Node]
+    ) -> Tuple[Dict[str, Node], List[Dict[str, Any]]]:
+        """Quita las capacidades de aplicacion sin accion real o sin soporte del SO (3.8.7.1).
+
+        Devuelve los nodos con los que se planifica y las capacidades que se
+        quedan fuera con su motivo. Si no se puede comprobar, no se quita nada.
+        """
+        integrator = self.application_integrator
+        usable: Dict[str, Node] = nodes
+        missing: List[Dict[str, Any]] = []
+        if integrator is not None:
+            try:
+                plannable, unsupported = integrator.split_plannable_nodes(nodes)
+                usable, missing = dict(plannable), list(unsupported)
+            except Exception as exc:
+                logger.warning(
+                    "[PLANNER] No se pudieron comprobar las capacidades planificables: %s", exc
+                )
+                return nodes, []
+        usable, without_action = self._drop_unregistered(usable)
+        return self._with_learned_costs(usable), missing + without_action
+
+    def _drop_unregistered(
+        self, nodes: Dict[str, Node]
+    ) -> Tuple[Dict[str, Node], List[Dict[str, Any]]]:
+        """Quita los pasos propios cuya accion no esta registrada.
+
+        Un paso asi no se puede ejecutar: dejarlo hacia que A* y el plan
+        determinista lo eligieran (``chrome.activate`` ganaba a la apertura
+        real). Las capacidades de aplicacion las decide ``_plannable_nodes``; un
+        nodo con su propia funcion se conserva. Sin registro no se quita nada.
+        """
+        if self._get_action_registry() is None:
+            return nodes, []
+        kept: Dict[str, Node] = {}
+        dropped: List[Dict[str, Any]] = []
+        for node_id, node in nodes.items():
+            action = self._unregistered_action(node)
+            if action is None:
+                kept[node_id] = node
+            else:
+                dropped.append({"node_id": node_id, "action": action, "reason_code": "action_missing"})
+        return kept, dropped
+
+    def _unregistered_action(self, node: Node) -> Optional[str]:
+        """Nombre de la accion que le falta a un paso propio, o None si se puede ejecutar."""
+        metadata = getattr(node, "metadata", None)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if self._node_type_value(node) not in {"action", "task"} \
+                or metadata.get("source") == "application_knowledge":
+            return None
+        node_id = str(getattr(node, "id", ""))
+        action = self._resolve_node_action_name({
+            "id": node_id,
+            "action": node_id,
+            "metadata": metadata,
+            "execute_callback": getattr(node, "execute_callback", None),
+        })
+        return action if action and not self.action_exists(action) else None
+
+    def _goal_application(self, goal: Goal) -> str:
+        """Clave de estado de la aplicacion de un objetivo de abrir o cerrar ("" si es otro).
+
+        El destino se resuelve en el catalogo: "Google Chrome" y "chrome" son la
+        misma aplicacion y dan la clave que usan sus nodos y el ejecutor.
+        """
+        if str(getattr(goal, "type", "")).lower() not in {"open_application", "close_application"}:
+            return ""
+        return application_state_key(
+            self._goal_catalog_application(goal) or self._goal_target_string(goal)
+        )
+
+    def _goal_catalog_application(self, goal: Goal) -> Optional[str]:
+        """Nombre en el catalogo de la aplicacion que nombra el objetivo, o None."""
+        target = self._goal_target_string(goal)
+        manager = getattr(getattr(self, "application_integrator", None), "application_manager", None)
+        try:
+            application = manager.get_application(target) if manager is not None and target else None
+        except Exception as exc:
+            logger.debug("[PLANNER] No se pudo resolver la aplicacion %s: %s", target, exc)
+            application = None
+        name = getattr(application, "name", None)
+        return str(name) if name else None
+
+    def _nodes_for_goal(self, goal: Goal, nodes: Dict[str, Node]) -> Dict[str, Node]:
+        """Nodos con los que se puede cumplir el objetivo.
+
+        Abrir o cerrar una aplicacion solo usa sus nodos y los que no son de
+        ninguna: antes entraba el paso mas barato de cualquier aplicacion.
+        """
+        application = self._goal_application(goal)
+        if not application:
+            return nodes
+        return {
+            node_id: node
+            for node_id, node in nodes.items()
+            if self._node_application(node) in ("", application)
+        }
+
+    @staticmethod
+    def _node_application(node: Any) -> str:
+        """Clave de estado de la aplicacion de un nodo ("" si no es de ninguna)."""
+        metadata = getattr(node, "metadata", None)
+        declared = metadata.get("application") if isinstance(metadata, dict) else None
+        return application_state_key(getattr(node, "application", None) or declared)
+
+    def get_plannable_application_capabilities(
+        self, app_name: str, window_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Capacidades de ``app_name`` con accion real, SO disponible y recursos vigentes."""
+        integrator = self.application_integrator
+        return [] if integrator is None else list(integrator.get_plannable_capabilities(app_name, window_id))
+
+    def explain_missing_capability(
+        self, app_name: str, capability: str, window_id: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Que falta para usar ``capability`` en ``app_name`` (``None`` si nada falta)."""
+        integrator = self.application_integrator
+        return None if integrator is None else integrator.explain_missing_capability(app_name, capability, window_id)
+
+    def get_application_ui_relation(
+        self, app_name: str, window_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Elementos observados de ``app_name``, la accion que los pulsa y a donde llevan (3.8.7.3)."""
+        integrator = self.application_integrator
+        return {} if integrator is None else integrator.get_ui_relation(app_name, window_id)
 
     def load_application_knowledge(self) -> None:
         integrator = self.application_integrator
@@ -2369,6 +3016,9 @@ class Planner:
 
     def find_application_for_goal(self, goal: Goal) -> Optional[str]:
         goal_type = str(getattr(goal, "type", "")).lower()
+        if goal_type in {"open_application", "close_application"}:
+            # La aplicacion es la que nombra el objetivo, no la primera de su tipo.
+            return self._goal_catalog_application(goal)
         type_mapping = {
             "navigate": ["browser"],
             "navigate_stream": ["browser", "streaming"],
@@ -2429,9 +3079,11 @@ class Planner:
         }
         if not nodes:
             nodes = self._get_available_nodes()
+        nodes, missing = self._plannable_nodes(nodes)
         result = self._create_plan(
             goal, self._normalize_state(current_state), nodes, 30.0
         )
+        result.metadata["capabilities_missing"] = missing
         result.metadata["application_used"] = target_app
         result.metadata["application_capabilities"] = (
             self.get_application_capabilities_as_list(target_app)
@@ -2450,11 +3102,8 @@ class Planner:
         caso esta disponible, devuelve ``None`` para que los llamadores
         preserven el plan sin filtrar (modo paso seguro).
         """
-        registry = (
-            getattr(self.executor, "action_registry", None)
-            if self.executor
-            else None
-        )
+        executor = getattr(self, "executor", None)
+        registry = getattr(executor, "action_registry", None) if executor else None
         if registry is not None:
             return registry
         try:
@@ -2861,6 +3510,7 @@ class Planner:
             "plan_id": result.plan_id,
         }
         self.planning_history.append(record)
+        del self.planning_history[:-MAX_PLANNING_HISTORY]  # cada uno lleva una copia del estado
         # Importante: no se llama a record_plan_execution aqui. Que exista un plan
         # no demuestra que haya sido ejecutado ni que sus acciones hayan tenido exito.
 
@@ -2907,8 +3557,13 @@ class Planner:
                 return False
         return False
 
-    @staticmethod
-    def _is_goal_achieved(goal: Goal, current_state: Dict[str, Any]) -> bool:
+    def _is_goal_achieved(self, goal: Goal, current_state: Dict[str, Any]) -> bool:
+        application = self._goal_application(goal)
+        if application:
+            # Con la clave del catalogo: el destino "Google Chrome" y el estado
+            # "chrome_open" hablan de la misma aplicacion.
+            is_open = bool(current_state.get(f"{application}_open", False))
+            return is_open if str(getattr(goal, "type", "")).lower() == "open_application" else not is_open
         method = getattr(goal, "is_achieved", None)
         if callable(method):
             try:
@@ -2996,9 +3651,7 @@ class Planner:
     def _goal_satisfied_by_effects(self, effects: Any, goal: Goal) -> bool:
         goal_type = str(getattr(goal, "type", "")).lower()
         target = self._goal_target_string(goal).lower()
-        values = [
-            str(getattr(item, "value", item)).lower() for item in _as_values(effects)
-        ]
+        values = [self._effect_name(item).lower() for item in _as_values(effects)]
         if goal_type in {"navigate", "navigate_stream", "navigate_to_entity"}:
             return any(
                 any(
@@ -3204,6 +3857,9 @@ class Planner:
     ) -> Optional[str]:
         if goal is None or not str(getattr(goal, "id", "") or "").strip():
             return "Objetivo inv\u00e1lido: falta un ID"
+        contract_errors = validate_goal(goal)
+        if contract_errors:
+            return "Objetivo inv\u00e1lido: " + "; ".join(contract_errors)
         try:
             budget = float(max_planning_time)
             if not math.isfinite(budget) or budget <= 0:
@@ -3212,6 +3868,8 @@ class Planner:
             return "max_planning_time no es v\u00e1lido"
         if self._is_goal_expired(goal):
             return "El objetivo ha expirado"
+        if str(getattr(goal, "status", "")).lower() == "aborted":
+            return "El objetivo fue abortado"
         return None
 
     def _failure_result(
@@ -3260,7 +3918,7 @@ class Planner:
 
     def _node_effect_facts(self, node: Any) -> set[str]:
         facts = {
-            str(getattr(effect, "value", effect)).strip().lower()
+            self._effect_name(effect).strip().lower()
             for effect in _as_values(getattr(node, "effects", []))
         }
         facts.update(self._node_state_facts(node))
@@ -3342,7 +4000,7 @@ class Planner:
     ) -> List[List[Dict[str, Any]]]:
         result = []
         for path in _normalize_alternative_paths(alternatives):
-            plan = self._convert_path_to_plan(path, nodes)
+            plan = self._convert_path_to_plan(path, nodes, skip_first=True)
             if plan and plan not in result:
                 result.append(plan)
             if len(result) >= 3:
@@ -3357,8 +4015,7 @@ class Planner:
     ) -> bool:
         state = copy.deepcopy(current_state)
         for step in preceding_plan:
-            for effect in _as_values(step.get("effects", [])):
-                state[str(getattr(effect, "value", effect))] = True
+            state = self._apply_declared_effects(state, _as_values(step.get("effects", [])))
         preconditions = _as_values(getattr(node, "preconditions", []))
         # Si no existe una representacion de estado suficiente, no descartamos
         # automaticamente la alternativa: el executor/precondition manager puede
@@ -3417,17 +4074,16 @@ class Planner:
     def _apply_declared_effects(
         state: Dict[str, Any], effects: Iterable[Any]
     ) -> Dict[str, Any]:
-        result = copy.deepcopy(state)
-        for effect in effects or []:
-            if isinstance(effect, dict):
-                key = effect.get("key", effect.get("state_key", effect.get("name")))
-                if key is not None:
-                    result[str(key)] = effect.get("value", effect.get("equals", True))
-            else:
-                key = str(getattr(effect, "value", effect)).strip()
-                if key:
-                    result[key] = True
-        return result
+        return apply_declared_effects(state, effects)
+
+    @staticmethod
+    def _effect_name(effect: Any) -> str:
+        """Nombre del hecho que deja un efecto (texto, Enum, diccionario o ``Effect``)."""
+        if isinstance(effect, dict):
+            return str(effect.get("key", effect.get("state_key", effect.get("name", ""))) or "")
+        if callable(getattr(effect, "apply", None)):
+            return str(getattr(effect, "key", "") or "")
+        return str(getattr(effect, "value", effect) or "")
 
     @staticmethod
     def _calculate_goal_complexity(goal: Goal, current_state: Dict[str, Any]) -> int:

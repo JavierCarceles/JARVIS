@@ -572,7 +572,12 @@ class TestCreateUIElementNode:
         assert node.type == NodeType.RESOURCE
         assert node.metadata["known"] is False
 
-    def test_uncalibrated_element_no_calibration_precondition(self):
+    def test_uncalibrated_element_no_calibration_precondition(self, monkeypatch):
+        # Sin las coordenadas que pueda tener guardadas este equipo.
+        monkeypatch.setattr(
+            "src.hands.calibration.coordinate_manager.get_coordinate_manager",
+            lambda: MagicMock(has_resource=lambda clave: False),
+        )
         integrator = _make_integrator_with_manager(get_application_manager())
         app = get_application_manager().get_application("chrome")
         cap_def = app.capabilities[1]
@@ -628,6 +633,34 @@ class TestIsElementCalibrated:
     def test_dict_no_keys(self):
         elem = {}
         assert ApplicationKnowledgeIntegrator._is_element_calibrated(elem) is False
+
+    def test_sin_coordenadas_propias_decide_el_gestor_de_coordenadas(self, monkeypatch):
+        """El conocimiento no guarda coordenadas: se pregunta por ``<aplicacion>.<elemento>`` (13.2)."""
+        consultas = []
+
+        def has_resource(clave):
+            consultas.append(clave)
+            return clave == "Chrome.address_bar"
+
+        monkeypatch.setattr(
+            "src.hands.calibration.coordinate_manager.get_coordinate_manager",
+            lambda: MagicMock(has_resource=has_resource),
+        )
+        barra = UIElement(name="address_bar", type="input")
+        otro = UIElement(name="otro", type="button")
+
+        assert ApplicationKnowledgeIntegrator._is_element_calibrated(barra, "Chrome") is True
+        assert ApplicationKnowledgeIntegrator._is_element_calibrated(otro, "Chrome") is False
+        assert consultas == ["Chrome.address_bar", "Chrome.otro"]
+
+    def test_sin_aplicacion_no_se_consulta_nada(self, monkeypatch):
+        def no_debe_llamarse():
+            raise AssertionError("sin aplicacion no hay clave que consultar")
+
+        monkeypatch.setattr(
+            "src.hands.calibration.coordinate_manager.get_coordinate_manager", no_debe_llamarse)
+
+        assert ApplicationKnowledgeIntegrator._is_element_calibrated(UIElement(name="btn", type="button")) is False
 
 
 # ---------------------------------------------------------------------------
@@ -865,11 +898,11 @@ class TestQueryIsApplicationCapable:
         integrator = _make_integrator_with_manager(get_application_manager())
         assert integrator.is_application_capable("chrome", ApplicationCapability.LOGIN) is False
 
-    def test_string_capability_not_supported_by_app(self):
-        """ApplicationKnowledge.is_capable doesn't normalize strings,
-        so the integrator returns False for string capabilities."""
+    def test_string_capability(self):
+        """El nombre de la capacidad vale lo mismo que la capacidad."""
         integrator = _make_integrator_with_manager(get_application_manager())
-        assert integrator.is_application_capable("chrome", "open") is False
+        assert integrator.is_application_capable("chrome", "open") is True
+        assert integrator.is_application_capable("chrome", "login") is False
 
 
 # ---------------------------------------------------------------------------

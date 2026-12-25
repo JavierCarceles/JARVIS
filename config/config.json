@@ -7,7 +7,7 @@
   },
 
   "voice": {
-    "default_voice_id": "af_eric",
+    "default_voice_id": "am_eric",
     "model_dir": "models",
     "onnx_model_file": "model_fp16.onnx",
     "voice_styles_dir": "models/voices",
@@ -45,7 +45,7 @@
   },
 
   "timeout": {
-    "ollama_call": 30.0,
+    "ollama_call": 120.0,
     "screen_capture": 5.0,
     "click_delay": 1.5,
     "typing_interval": 0.005
@@ -54,7 +54,7 @@
   "predictive": {
     "enabled": true,
     "learning_rate": 0.1,
-    "prediction_threshold": 0.7,
+    "prediction_threshold": 0.8,
     "max_predictions": 3,
     "min_usage_count": 3,
     "pattern_analysis_window": 50,

@@ -17,6 +17,7 @@ temporales; no tocan datos de produccion ni rutas de usuario.
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -24,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+import src.hands.inventory.system_inventory as inventario_mod
 from src.hands.inventory.system_inventory import (
     AlcanceInventario,
     ConfigRefresco,
@@ -52,6 +54,8 @@ from src.hands.inventory.system_inventory import (
     VolumeInfo,
     VolumeType,
     generate_machine_id,
+    is_excluded_mount,
+    is_excluded_path,
     validar_destino,
 )
 from src.hands.inventory.system_inventory import escanear_ruta, escanear_volumen, reconstruir_catalogo
@@ -96,6 +100,13 @@ def _limpiar_bloqueos_prueba():
 # ---------------------------------------------------------------------------
 # Volumen de prueba (directorio temporal REAL en el volumen del sistema)
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _los_temporales_se_pueden_escanear(monkeypatch):
+    """En macOS ``tmp_path`` cuelga de /private/var/folders, que no se escanea por defecto."""
+    sin_temporales = [ruta for ruta in inventario_mod.DEFAULT_EXCLUDED_MOUNT_PATTERNS if "var/folders" not in ruta]
+    monkeypatch.setattr(inventario_mod, "DEFAULT_EXCLUDED_MOUNT_PATTERNS", sin_temporales)
+
 
 def _volumen_temporal(tmp_path: Path, nombre: str = "volumen_prueba") -> VolumeInfo:
     """Crea un directorio temporal REAL con archivos y devuelve su VolumeInfo."""
@@ -2445,3 +2456,130 @@ class TestJunctionsWindowsEntornoReal:
             assert resultado.resultado == SCAN_RESULT_OK
         finally:
             os.rmdir(junction)  # elimina solo la junction, no el destino
+
+
+class TestAlcancePorDefecto:
+    """El escaneo automatico solo mira discos locales y no repite carpetas."""
+
+    def test_los_discos_de_red_y_extraibles_no_se_escanean_solos(self, storage, tmp_path, monkeypatch):
+        gestor = GestorPrimerInventario(MACHINE_ID, storage)
+        volumenes = [
+            VolumeInfo(letra="", ruta_raiz=str(tmp_path / tipo.value), tipo=tipo, disponible=True)
+            for tipo in (VolumeType.FIXED, VolumeType.REMOTE, VolumeType.REMOVABLE, VolumeType.VIRTUAL)
+        ]
+        monkeypatch.setattr(gestor, "_volumenes_reales", lambda sistema: volumenes)
+
+        alcance = gestor.reportar_alcance()
+
+        assert [v.tipo for v in alcance.volumenes_a_escanear] == [VolumeType.FIXED]
+        assert len(alcance.volumenes_excluidos) == 3
+
+    @pytest.mark.parametrize("ruta, excluida", [
+        ("/dev/null", True), ("/Users/ana/dev/proyecto/app.py", False), ("/home/ana/run/x", False),
+        ("/System/Volumes/Data/Users/ana", True), ("/System/Library/CoreServices", False),
+        ("C:\\$Recycle.Bin\\x", True),
+    ])
+    def test_las_carpetas_del_sistema_se_excluyen_desde_la_raiz(self, ruta, excluida):
+        assert is_excluded_path(ruta) is excluida
+
+    @pytest.mark.parametrize("montaje, excluido", [
+        ("/dev", True), ("/Volumes/Development", False), ("/System/Volumes/Preboot", True), ("/", False)])
+    def test_los_montajes_del_sistema_se_excluyen_y_los_del_usuario_no(self, montaje, excluido):
+        assert is_excluded_mount(montaje) is excluido
+
+
+class TestEscaneoQueNoAcaba:
+    def _lanzar(self, storage, tmp_path, monkeypatch, recorrer):
+        monkeypatch.setattr(inventario_mod.RecorridoVolumen, "recorrer", recorrer)
+        gestor = GestorPrimerInventario(MACHINE_ID, storage)
+        ejecucion = gestor.ejecutar_primera_vez(volumenes=[_volumen_temporal(tmp_path)])
+        assert ejecucion.esperar(timeout=60.0) is True
+        return gestor, ejecucion
+
+    def test_un_error_cierra_la_ejecucion_y_deja_volver_a_escanear(self, storage, tmp_path, monkeypatch):
+        def falla(self):
+            raise OSError("disco desconectado")
+
+        gestor, ejecucion = self._lanzar(storage, tmp_path, monkeypatch, falla)
+
+        assert ejecucion.progreso.estado == EstadoPrimerInventario.INTERRUMPIDO
+        assert storage.get_latest_scan(MACHINE_ID)["result"] == "error"
+        monkeypatch.undo()
+        otra = gestor.ejecutar_primera_vez(volumenes=[_volumen_temporal(tmp_path)])
+        assert otra.esperar(timeout=60.0) is True
+        assert storage.get_latest_scan(MACHINE_ID)["result"] == SCAN_RESULT_OK
+
+    def test_lo_que_dejo_un_arranque_a_medias_se_borra_antes_de_repetirlo(self, storage, tmp_path, monkeypatch):
+        """Cada copia parcial de un disco son varios GB."""
+        volumen = _volumen_temporal(tmp_path)
+        raiz = volumen.ruta_raiz
+        for scan_id in ("primero-viejo", "registro-candidatos"):
+            storage.begin_scan_run(scan_id, MACHINE_ID, raiz, SCAN_MODE_FULL)
+            storage.insert_file_entries(scan_id, MACHINE_ID, raiz, [{
+                "entry_id": f"e-{scan_id}", "absolute_path": f"{raiz}/{scan_id}", "relative_path": scan_id,
+                "name": scan_id, "extension": "", "entry_type": "file", "size_bytes": 1,
+                "last_checked_at": "2026-12-25T00:00:00", "source": "prueba"}])
+            storage.end_scan_run(scan_id, result=SCAN_RESULT_INTERRUPTED)
+
+        ejecucion = GestorPrimerInventario(MACHINE_ID, storage).ejecutar_primera_vez(volumenes=[volumen])
+        assert ejecucion.esperar(timeout=60.0) is True
+
+        assert storage.get_scan_run("primero-viejo") is None
+        assert storage.obtener_entradas_escaneo("primero-viejo") == []
+        # El registro de candidatos no es un escaneo del disco: se queda.
+        assert storage.get_scan_run("registro-candidatos") is not None
+        assert storage.get_latest_scan(MACHINE_ID)["result"] == SCAN_RESULT_OK
+
+    def test_un_recorrido_cortado_no_consta_como_completo(self, storage, tmp_path, monkeypatch):
+        def cortado(self):
+            self._progreso.interrumpido = True
+            return iter(())
+
+        self._lanzar(storage, tmp_path, monkeypatch, cortado)
+        assert storage.get_latest_scan(MACHINE_ID)["result"] == SCAN_RESULT_INTERRUPTED
+
+
+class TestIdentificadorDelEquipo:
+    def test_se_conserva_aunque_cambie_el_nombre_del_equipo(self, tmp_path, monkeypatch):
+        """En macOS el nombre cambia con la red: el inventario quedaba como de otro equipo."""
+        monkeypatch.setattr(inventario_mod, "MACHINE_ID_FILE", tmp_path / "data" / "machine_id")
+        monkeypatch.setattr(inventario_mod.platform, "node", lambda: "mac-de-ana.local")
+        primero = inventario_mod.generate_machine_id()
+        monkeypatch.setattr(inventario_mod.platform, "node", lambda: "mac-de-ana.oficina")
+        assert inventario_mod.generate_machine_id() == primero
+
+    def test_dos_equipos_tienen_identificadores_distintos(self, tmp_path, monkeypatch):
+        ids = []
+        for nombre in ("uno", "otro"):
+            monkeypatch.setattr(inventario_mod, "MACHINE_ID_FILE", tmp_path / nombre)
+            monkeypatch.setattr(inventario_mod.platform, "node", lambda nombre=nombre: nombre)
+            ids.append(inventario_mod.generate_machine_id())
+        assert ids[0] != ids[1]
+
+    def test_un_fichero_estropeado_se_rehace(self, tmp_path, monkeypatch):
+        fichero = tmp_path / "machine_id"
+        fichero.write_text("no es un identificador", encoding="utf-8")
+        monkeypatch.setattr(inventario_mod, "MACHINE_ID_FILE", fichero)
+        assert fichero.read_text(encoding="utf-8").strip() != inventario_mod.generate_machine_id()
+        assert fichero.read_text(encoding="utf-8").strip() == inventario_mod.generate_machine_id()
+
+
+def test_el_inventario_se_puede_consultar_desde_otro_hilo(storage):
+    """El ejecutor usa un hilo nuevo por accion: desde la segunda, el inventario parecia vacio."""
+    storage.record_machine(MACHINE_ID)
+    resultados = []
+
+    def consultar():
+        try:
+            resultados.append(storage.count(MACHINE_ID))
+        except Exception as exc:  # lo comprueba el assert
+            resultados.append(exc)
+        finally:
+            storage.close()
+
+    for _ in range(2):
+        hilo = threading.Thread(target=consultar)
+        hilo.start()
+        hilo.join(30)
+    assert resultados == [0, 0]
+    assert storage.count(MACHINE_ID) == 0  # la conexion de este hilo sigue abierta

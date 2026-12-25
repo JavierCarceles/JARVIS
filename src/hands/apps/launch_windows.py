@@ -29,6 +29,7 @@ permitidas y al inventario existente filtrado por ``machine_id``.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -71,6 +72,23 @@ _LAUNCH_TYPE_TO_TARGET = {
 }
 
 _APPS_FOLDER_PREFIX = "shell:appsfolder\\"
+
+# Instalador de Discord, Slack y otras: su acceso directo es "Update.exe --processStart Discord.exe".
+_SQUIRREL_STUB = "update.exe"
+# Paginas instaladas como aplicacion: las abre el navegador, que es de quien es el proceso.
+_BROWSER_PROXIES = frozenset({"chrome_proxy.exe", "msedge_proxy.exe"})
+
+
+def _shortcut_process_names(name: str, executable: str) -> List[str]:
+    """Proceso de la aplicacion ``name`` cuyo acceso directo lleva a ``executable``.
+
+    Vacio si no se puede saber por el nombre: se reconocera por la ventana nueva.
+    """
+    process = os.path.basename(executable.replace("\\", "/"))
+    if process.casefold() == _SQUIRREL_STUB:
+        own = re.sub(r"[^A-Za-z0-9]", "", name)
+        return ["%s.exe" % own] if own else []
+    return [] if process.casefold() in _BROWSER_PROXIES else [process]
 
 
 _ruta_windows_normalizada = ruta_windows_normalizada
@@ -398,6 +416,8 @@ class WindowsLaunchAdapter(ApplicationLaunchAdapter):
         target_value = aumid if target_type == TARGET_AUMID else destination
         if not target_value:
             return None
+        # Del inventario llegan con la extension ("Discord.lnk"), que no sale en ninguna ventana ni proceso.
+        spoken = re.sub(r"(?i)\.lnk$", "", str(getattr(candidate, "name", "") or ""))
         process_names: List[str] = []
         if target_type == TARGET_EXE:
             process_names = [os.path.basename(destination.replace("\\", "/"))]
@@ -407,7 +427,7 @@ class WindowsLaunchAdapter(ApplicationLaunchAdapter):
 
                 resolved = resolver_target_acceso_directo(destination)
                 if resolved:
-                    process_names = [os.path.basename(resolved.replace("\\", "/"))]
+                    process_names = _shortcut_process_names(spoken, resolved)
             except Exception as exc:
                 logger.debug("No se pudo resolver el destino del .lnk: %s", exc)
         identity = ""
@@ -417,7 +437,7 @@ class WindowsLaunchAdapter(ApplicationLaunchAdapter):
             identity = calcular_identidad_estable(candidate).entity_id
         except Exception as exc:
             logger.debug("No se pudo calcular la identidad estable: %s", exc)
-        name = str(getattr(candidate, "nombre_comercial", None) or getattr(candidate, "name", "") or "")
+        name = str(getattr(candidate, "nombre_comercial", None) or spoken)
         return LaunchTarget(
             identity=identity or "candidato:%s" % getattr(candidate, "candidate_id", name),
             display_name=name,
@@ -434,6 +454,7 @@ class WindowsLaunchAdapter(ApplicationLaunchAdapter):
                 "launch_type": launch_type,
                 "launch_subtype": getattr(candidate, "launch_subtype", ""),
                 "preflight_destino": decision,
+                "version": getattr(candidate, "version", None),
             },
         )
 

@@ -154,12 +154,12 @@ class TestApplicationKnowledgeIntegratorAvailability(unittest.TestCase):
 
     def test_is_capability_available_false_when_app_not_installed(self):
         """is_capability_available retorna False para Chrome cuando no esta
-        instalado en esta maquina (declarado pero no disponible en runtime)."""
+        instalado (declarado pero no disponible en runtime)."""
         integrator = _make_integrator_with_manager(get_application_manager())
-        result = integrator.is_capability_available("chrome", ApplicationCapability.OPEN)
-        self.assertFalse(result,
-            "Chrome no est\u00e1 instalado en esta m\u00e1quina de prueba, por lo que "
-            "is_capability_available debe retornar False aunque est\u00e9 declarado")
+        # Como si este equipo no lo tuviera: el resultado no puede depender de quien ejecute la prueba.
+        with patch("src.hands.apps.applications_core._check_application_available", return_value=False):
+            result = integrator.is_capability_available("chrome", ApplicationCapability.OPEN)
+        self.assertFalse(result, "Chrome esta declarado, pero sin instalar no se puede abrir")
 
     def test_is_capability_available_false_for_unknown_app(self):
         """is_capability_available retorna False para aplicacion inexistente."""

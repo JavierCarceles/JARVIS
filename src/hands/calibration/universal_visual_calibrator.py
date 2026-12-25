@@ -254,15 +254,13 @@ class CalibrationState:
         element = self._normalize_element(element_name)
 
         if monitor_number is not None:
-            screen = f"s{int(monitor_number)}"
-            capability = (
+            # Las coordenadas son absolutas: las de otro monitor no sirven en este.
+            return (
                 self.calibrated_elements_by_screen
                 .get(app, {})
-                .get(screen, {})
+                .get(f"s{int(monitor_number)}", {})
                 .get(element)
             )
-            if capability is not None:
-                return capability
 
         return self.calibrated_elements.get(app, {}).get(element)
 

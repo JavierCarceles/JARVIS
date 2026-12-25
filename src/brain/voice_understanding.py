@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from src.brain.clarification import (
+    OUTCOME_MESSAGES,
     ClarificationChannel,
     ClarificationRequest,
     get_clarification_channel,
@@ -32,6 +33,7 @@ from src.ear.asr_config import VoiceUnderstandingConfig, load_voice_understandin
 from src.ear.correction import (
     SOURCE_DETERMINISTIC,
     CorrectionCandidate,
+    apply_replacements,
     correct_transcript,
     normalize_text,
 )
@@ -68,11 +70,6 @@ class UnderstandingResult:
             "correction": self.correction,
             "request": self.request.to_dict() if self.request else None,
         }
-
-
-def _replace_span(tokens: Sequence[str], span: Sequence[int], value: str) -> str:
-    start, end = int(span[0]), int(span[1])
-    return " ".join(list(tokens[:start]) + [value] + list(tokens[end:]))
 
 
 class VoiceUnderstanding:
@@ -132,14 +129,11 @@ class VoiceUnderstanding:
             logger.warning("Correcciones aprendidas no disponibles: %s", exc)
             learned = {}
 
-        correction = correct_transcript(
-            original, vocabulary, learned=learned,
-            candidate_min_score=self.config.candidate_min_score,
-            accept_score=self.config.accept_score,
-            ambiguity_gap=self.config.ambiguity_gap,
-        )
-        tokens = correction.corrected_text.split()
-        working_tokens = list(tokens)
+        correction = self._correct(original, vocabulary, learned)
+        # Las sustituciones se aplican siempre sobre la frase original (indices
+        # del texto normalizado): asi no se desalinean entre si ni se pierde la
+        # forma de lo que no se corrige.
+        replacements = dict(correction.replacements)
         sources: List[str] = [SOURCE_DETERMINISTIC] if correction.changed else []
         confidence = getattr(record, "confidence", None) if record is not None else None
         app_names = sorted({c.canonical for c in correction.candidates if c.kind == KIND_APPLICATION})
@@ -162,13 +156,13 @@ class VoiceUnderstanding:
             llm_status = outcome["status"]
             chosen = outcome.get("result")
             if chosen is not None and chosen.entity != UNKNOWN_ENTITY:
-                working_tokens = _replace_span(working_tokens, group[0].span, chosen.entity).split()
+                replacements[group[0].span[0]] = (group[0].span[1], chosen.entity)
                 pending = pending[1:]
                 sources.append(SOURCE_LLM)
             else:
                 logger.info("Desambiguacion LLM sin resultado (%s): se mantiene la correccion determinista", llm_status)
 
-        proposed = " ".join(working_tokens)
+        proposed = apply_replacements(original, replacements)
         result = UnderstandingResult(
             DECISION_CONTINUE, original, original, record=record, reasons=reasons,
             llm_status=llm_status, correction=correction.to_dict(),
@@ -178,7 +172,7 @@ class VoiceUnderstanding:
         if pending:
             group: List[CorrectionCandidate] = pending[0]
             names = [c.canonical for c in group][:3]
-            resume = {"tokens": working_tokens, "span": list(group[0].span), "heard": group[0].heard,
+            resume = {"replacements": replacements, "span": list(group[0].span), "heard": group[0].heard,
                       "original_text": original}
             if len(names) > 1:
                 request = ClarificationRequest(
@@ -195,8 +189,7 @@ class VoiceUnderstanding:
 
         high, low = self.config.high_confidence, self.config.low_confidence
         if confidence is not None and high is not None and low is not None and confidence < high:
-            changed = proposed != correction.normalized_text
-            if confidence < low or changed:
+            if confidence < low or replacements:
                 label = proposed if confidence < low else ", ".join(
                     c.canonical for c in correction.applied if c.method != "exact"
                 ) or proposed
@@ -244,36 +237,68 @@ class VoiceUnderstanding:
         request = outcome.request
         original = str(text or "")
         if outcome.status in ("no_pending", "replaced_by_new_request"):
-            return None
+            # "No, abre Chrome": la orden nueva va sin el rechazo de delante.
+            return self.process(outcome.correction) if outcome.correction else None
         if outcome.status == "reask":
             return UnderstandingResult(DECISION_CLARIFY, "", original, reply=outcome.question, request=request)
-        if outcome.status != "resolved":
-            messages = {
-                "rejected": "De acuerdo, no hago nada.",
-                "cancelled": "Cancelado.",
-                "exhausted": "No te he entendido; no hago nada.",
-                "expired": "La pregunta ha caducado; repite la orden, por favor.",
-            }
-            return UnderstandingResult(DECISION_DROPPED, "", original, reply=messages.get(outcome.status, "No hago nada."))
         resume = outcome.resume or {}
-        choice = outcome.choice or resume.get("choice")
-        if "tokens" in resume and choice:
-            final_text = _replace_span(resume["tokens"], resume["span"], choice)
-            heard = resume.get("heard")
-            if heard:
-                try:
-                    self._learned_store().record(heard, choice)
-                except Exception as exc:
-                    logger.warning("No se pudo guardar la correccion aprendida: %s", exc)
+        dropped = UnderstandingResult(
+            DECISION_DROPPED, "", original, reply=OUTCOME_MESSAGES.get(outcome.status, "No hago nada."))
+        if outcome.status == "corrected":
+            # "No, Spotify": solo vale si corrige un fragmento y lo dicho es
+            # exactamente una aplicacion conocida; si no, es un rechazo.
+            choice = self._corrected_application(outcome.correction) if "span" in resume else None
+            if choice is None:
+                return dropped
+        elif outcome.status == "resolved":
+            choice = outcome.choice or resume.get("choice")
         else:
-            final_text = str(resume.get("text") or "")
+            return dropped
+        final_text = self._resumed_text(resume, choice)
         if not final_text:
-            return UnderstandingResult(DECISION_DROPPED, "", original, reply="No hago nada.")
+            return dropped
         logger.info("Orden reanudada tras %s: %s", request.kind if request else "respuesta", final_text)
-        return UnderstandingResult(
-            DECISION_CONTINUE, final_text, str(resume.get("original_text") or original),
-            reasons=[SOURCE_USER],
+        # La frase reanudada pasa otra vez por la cadena: si quedaba otra duda
+        # se pregunta ahora en vez de seguir con ella sin resolver.
+        result = self.process(final_text)
+        result.original_text = str(resume.get("original_text") or original)
+        result.reasons = [SOURCE_USER] + [reason for reason in result.reasons if reason != SOURCE_USER]
+        return result
+
+    def _correct(self, text: Optional[str], vocabulary: Sequence[VocabularyEntry], learned: Dict[str, str]) -> Any:
+        return correct_transcript(
+            text, vocabulary, learned=learned,
+            candidate_min_score=self.config.candidate_min_score,
+            accept_score=self.config.accept_score,
+            ambiguity_gap=self.config.ambiguity_gap,
         )
+
+    def _corrected_application(self, said: Optional[str]) -> Optional[str]:
+        """La aplicacion que nombra ``said`` si es exactamente una y sin dudas; si no, None."""
+        try:
+            correction = self._correct(said, list(self._vocabulary_provider()), {})
+        except Exception as exc:
+            logger.warning("No se pudo interpretar la correccion del usuario: %s", exc)
+            return None
+        applications = {c.canonical for c in correction.applied if c.kind == KIND_APPLICATION}
+        return applications.pop() if len(applications) == 1 and not correction.ambiguous else None
+
+    def _resumed_text(self, resume: Dict[str, Any], choice: Optional[str]) -> str:
+        """Frase con la que seguir tras la respuesta; aprende la forma oida si hubo eleccion."""
+        if "span" not in resume:
+            return str(resume.get("text") or "")
+        if not choice:
+            return ""
+        replacements = dict(resume.get("replacements") or {})
+        start, end = resume["span"]
+        replacements[int(start)] = (int(end), choice)
+        heard = resume.get("heard")
+        if heard:
+            try:
+                self._learned_store().record(heard, choice)
+            except Exception as exc:
+                logger.warning("No se pudo guardar la correccion aprendida: %s", exc)
+        return apply_replacements(resume.get("original_text"), replacements)
 
 
 _instance: Optional[VoiceUnderstanding] = None

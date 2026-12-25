@@ -166,8 +166,8 @@ def build_initial_prompt(
 def collect_vocabulary(usage: Optional[Mapping[str, Any]] = None) -> List[VocabularyEntry]:
     """
     Vocabulario del equipo: catalogo de ``ApplicationManager`` (carga perezosa;
-    si no esta disponible se usan solo monitores y verbos) y, si se pasa, el
-    perfil de uso.
+    si no esta disponible se usan solo monitores y verbos), con lo que mas se
+    usa delante. ``usage`` sustituye al perfil de uso de este equipo.
     """
     applications: List[Any] = []
     try:
@@ -178,7 +178,20 @@ def collect_vocabulary(usage: Optional[Mapping[str, Any]] = None) -> List[Vocabu
         applications = list(catalog.values()) if isinstance(catalog, dict) else list(catalog)
     except Exception as exc:
         logger.warning("Catalogo de aplicaciones no disponible para el vocabulario: %s", exc)
-    return build_vocabulary(applications, usage=usage)
+    return build_vocabulary(applications, usage=_usage_by_name(applications) if usage is None else usage)
+
+
+def _usage_by_name(applications: Iterable[Any]) -> Dict[str, float]:
+    """Perfil de uso de este equipo por nombre de aplicacion (vacio mientras no haya muestras)."""
+    from src.memory.application_usage import get_usage_profile
+
+    weights = get_usage_profile().weights()
+    found = {}
+    for app in applications if weights else ():
+        weight = weights.get(str((getattr(app, "metadata", None) or {}).get("entity_id") or getattr(app, "name", "")))
+        if weight:
+            found[str(app.name)] = weight
+    return found
 
 
 __all__ = [

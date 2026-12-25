@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from src.core.log import get_logger
 from src.ear.vocabulary import KIND_APPLICATION, KIND_COMMAND, VocabularyEntry
@@ -136,6 +136,9 @@ class CorrectionResult:
     # Fragmentos con varios candidatos cercanos o sin puntuacion suficiente.
     ambiguous: List[List[CorrectionCandidate]] = field(default_factory=list)
     candidates: List[CorrectionCandidate] = field(default_factory=list)
+    # Sustituciones aplicadas: token inicial -> (token final, forma canonica),
+    # con indices del texto normalizado (``apply_replacements``).
+    replacements: Dict[int, Tuple[int, str]] = field(default_factory=dict)
 
     @property
     def changed(self) -> bool:
@@ -158,6 +161,34 @@ class CorrectionResult:
             "ambiguous": [[c.to_dict() for c in group] for group in self.ambiguous],
             "conclusive": self.conclusive,
         }
+
+
+def apply_replacements(text: Optional[str], replacements: Mapping[int, Tuple[int, str]]) -> str:
+    """``text`` con cada tramo ``inicio: (fin, forma)`` sustituido por su forma.
+
+    Los indices son tokens del texto normalizado. Las palabras que no se tocan
+    conservan su forma original: una direccion web o un numero de la misma frase
+    no pasan por la normalizacion.
+    """
+    words = str(text or "").split()
+    owners: List[int] = []  # token normalizado -> palabra original que lo contiene
+    for index, word in enumerate(words):
+        owners.extend([index] * len(normalize_text(word).split()))
+    by_word: Dict[int, Tuple[int, str]] = {}
+    for start, (end, form) in replacements.items():
+        if 0 <= start < end <= len(owners):
+            by_word[owners[start]] = (owners[end - 1], form)
+    output: List[str] = []
+    index = 0
+    while index < len(words):
+        if index in by_word:
+            last, form = by_word[index]
+            output.append(form)
+            index = last + 1
+        else:
+            output.append(words[index])
+            index += 1
+    return " ".join(output)
 
 
 def _score_form(heard: str, form_norm: str, form_key: str) -> Tuple[float, str]:
@@ -261,17 +292,8 @@ def correct_transcript(
             replacements[start] = (end, best.canonical)
 
     if replacements:
-        output: List[str] = []
-        index = 0
-        while index < len(tokens):
-            if index in replacements:
-                end, canonical = replacements[index]
-                output.append(canonical)
-                index = end
-            else:
-                output.append(tokens[index])
-                index += 1
-        result.corrected_text = " ".join(output)
+        result.replacements = replacements
+        result.corrected_text = apply_replacements(result.normalized_text, replacements)
     if result.changed or result.ambiguous:
         logger.info(
             "Correccion determinista: '%s' -> '%s' (aplicadas=%s, ambiguas=%s)",
@@ -287,6 +309,7 @@ __all__ = [
     "CorrectionResult",
     "SOURCE_DETERMINISTIC",
     "SOURCE_LEARNED",
+    "apply_replacements",
     "correct_transcript",
     "normalize_text",
     "phonetic_key",

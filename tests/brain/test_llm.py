@@ -6,10 +6,11 @@ deteccion de acciones directas, ejecucion de goals, generacion de respuestas,
 interpretacion de intenciones e integracion con HTN.
 """
 
+import time
 import unittest
 from unittest.mock import Mock, patch, MagicMock
 
-from src.brain.llm import Brain, get_jarvis_context
+from src.brain.llm import WEEKDAYS, Brain, get_jarvis_context
 from src.brain.htn_integration import HTNBrainIntegration
 
 
@@ -43,6 +44,15 @@ class TestBrainInit(unittest.TestCase):
     def test_2_8_13_5_9_preconditions_effects_asignado(self):
         """El gestor de precondiciones/efectos debe estar inicializado."""
         self.assertIsNotNone(self.brain.preconditions_effects_manager)
+
+    def test_las_instrucciones_dicen_que_hora_es(self):
+        """Sin ella, a "que hora es" el modelo contesta una inventada."""
+        ahora = time.struct_time((2026, 12, 25, 9, 5, 0, 4, 359, 0))
+        with patch("src.brain.llm.time.localtime", return_value=ahora):
+            instrucciones = self.brain._build_system_instruction()
+
+        self.assertIn("Ahora es viernes 25/12/2026, 09:05.", instrucciones)
+        self.assertEqual(len(WEEKDAYS), 7)
 
 
 class TestBrainActionAliases(unittest.TestCase):
@@ -266,11 +276,44 @@ class TestDetectDirectAction(unittest.TestCase):
         self.assertEqual(result["action"]["action"], "calibrar_aplicacion_profunda")
         self.assertEqual(result["action"]["parameters"]["app_name"], "notepad")
 
+    def test_deep_calibration_sin_nivel_usa_el_de_por_defecto(self):
+        result = self.brain._detect_direct_action("calibra chrome a fondo")
+        self.assertEqual(result["action"]["parameters"], {"app_name": "chrome"})
+
+    def test_deep_calibration_quita_el_articulo_del_nombre(self):
+        """Ni el catalogo ni la busqueda en el equipo encuentran "la calculadora"."""
+        casos = {
+            "calibra la calculadora a fondo": "calculadora",
+            "calibra el programa Spotify a fondo": "spotify",
+            "calibra la aplicaci\u00f3n Notas a fondo": "notas",
+            "calibra las notas r\u00e1pidas a fondo": "notas r\u00e1pidas",
+            "calibra la app de Spotify a fondo": "spotify",
+            "calibra la App Store a fondo": "app store",
+        }
+        for frase, nombre in casos.items():
+            with self.subTest(frase=frase):
+                result = self.brain._detect_direct_action(frase)
+                self.assertEqual(result["action"]["parameters"], {"app_name": nombre})
+
+    def test_deep_calibration_con_el_nivel_que_pide_el_usuario(self):
+        """Lo que va detras de "a fondo" elige hasta donde se explora (3.8.6.16.1)."""
+        casos = {
+            "calibra spotify a fondo en modo amplio": "amplia",
+            "calibra spotify a fondo navegando": "navegacion",
+            "calibra spotify a fondo de forma segura": "segura",
+        }
+        for frase, nivel in casos.items():
+            with self.subTest(frase=frase):
+                result = self.brain._detect_direct_action(frase)
+                self.assertEqual(result["action"]["parameters"], {"app_name": "spotify", "level": nivel})
+
     def test_2_8_13_5_14_deep_calibration_no_es_global(self):
         """'calibrar aplicaciones a fondo' no es deep (termino global excluido)."""
-        result = self.brain._detect_direct_action("calibrar aplicaciones a fondo")
-        if result is not None:
-            self.assertNotEqual(result["action"]["action"], "calibrar_aplicacion_profunda")
+        for frase in ("calibrar aplicaciones a fondo", "calibra todas las aplicaciones a fondo", "calibra las apps a fondo"):
+            with self.subTest(frase=frase):
+                result = self.brain._detect_direct_action(frase)
+                if result is not None:
+                    self.assertNotEqual(result["action"]["action"], "calibrar_aplicacion_profunda")
 
     def test_2_8_13_5_14_sin_a_fondo_no_es_deep(self):
         """'calibrar Chrome' (sin 'a fondo') no es calibracion en profundidad."""
@@ -400,6 +443,12 @@ class TestBrainLLMInteraction(unittest.TestCase):
     def setUpClass(cls):
         cls.brain = Brain(model="llama3")
 
+    def setUp(self):
+        # El canal de aclaracion es unico: una pregunta que dejo otro test se tomaria como la frase.
+        from src.brain.clarification import get_clarification_channel
+
+        get_clarification_channel().cancel_pending("inicio de test")
+
     def test_2_8_13_5_17_generate_response_empty_prompt(self):
         """generate_response con prompt vacio debe retornar cadena vacia."""
         self.assertEqual(self.brain.generate_response(""), "")
@@ -424,10 +473,10 @@ class TestBrainLLMInteraction(unittest.TestCase):
 
     @patch("src.brain.llm.ollama.chat")
     def test_2_8_13_5_17_think_con_goal(self, mock_chat):
-        """think con goal debe registrar objetivo y retornar confirmacion."""
+        """think con un goal de navegacion devuelve el comando que abre su direccion."""
         mock_chat.return_value = {"message": {"content": '{"type": "goal", "goal": {"type": "navigate", "target": "https://example.com", "description": "test"}}'}}
         result = self.brain.think("navega a example.com")
-        self.assertIn("Objetivo registrado", result)
+        self.assertTrue(result.startswith("[CMD: navigate_to_url("), result)
 
     @patch("src.brain.llm.ollama.chat")
     def test_2_8_13_5_17_interpret_intent_action(self, mock_chat):

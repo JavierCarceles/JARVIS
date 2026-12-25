@@ -21,6 +21,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import time
 import webbrowser
 from ctypes import wintypes
@@ -28,12 +29,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from src.hands.calibration.calibration_manager import SW_RESTORE, SW_MAXIMIZE, USER32
+from src.hands.calibration.calibration_manager import SW_RESTORE, USER32
 
 from src.hands.actions.action_registry import ActionType, get_action_registry, register_action
 from src.hands.apps.application_preflight import ApplicationPreflight, get_application_preflight
 from src.hands.calibration.calibration_manager import get_calibration_manager
-from src.memory.storage import Entity, get_memory_manager
+from src.memory.storage import Entity, get_memory_manager, valid_http_url
 from src.desktop.screen_manager import get_screen_manager
 
 logger = get_logger(__name__)
@@ -298,7 +299,11 @@ class ApplicationKnowledge:
         que la aplicacion este disponible en tiempo de ejecucion. Para esa
         distincion, usar :meth:`is_capability_available`.
         """
-        return any(capability_def.capability == capability for capability_def in self.capabilities)
+        wanted = getattr(capability, "value", capability)
+        return any(
+            getattr(definition.capability, "value", definition.capability) == wanted
+            for definition in self.capabilities
+        )
 
     def is_available(self) -> bool:
         """Comprueba si la aplicacion esta disponible en tiempo de ejecucion.
@@ -392,11 +397,62 @@ def _serialize_ui_element(element: "UIElement") -> Dict[str, Any]:
     return result
 
 
+def _declarative_ui_element(element: "UIElement") -> Dict[str, Any]:
+    """Conocimiento del elemento sin sus datos de calibracion.
+
+    Es lo que se guarda en el catalogo: las coordenadas son de un equipo y de
+    una pantalla, y el catalogo es comun a todos.
+    """
+    return {
+        key: value
+        for key, value in _serialize_ui_element(element).items()
+        if key not in ("coordinates", "screen", "calibration_data")
+    }
+
+
+def _ui_element_from_item(item: Any) -> Optional["UIElement"]:
+    """``UIElement`` de un elemento guardado; None si no es un objeto con ``name`` y ``type``."""
+    if not isinstance(item, dict) or not item.get("name") or not item.get("type"):
+        return None
+    required_capability: Optional[ApplicationCapability] = None
+    cap_raw = item.get("required_capability")
+    if cap_raw is not None:
+        try:
+            required_capability = ApplicationCapability(str(cap_raw).strip().lower())
+        except ValueError:
+            logger.info(f"Capability UI desconocida omitida: '{cap_raw}'")
+    return UIElement(
+        name=item["name"],
+        type=item["type"],
+        description=item.get("description", ""),
+        required_capability=required_capability,
+        coordinates=item.get("coordinates"),
+        screen=item.get("screen", 0),
+        calibration_data=item.get("calibration_data"),
+    )
+
+
 def _app_aliases(app: ApplicationKnowledge) -> List[str]:
     """Aliases dinamicos de ``metadata['aliases']`` como lista de cadenas."""
     if app.metadata and isinstance(app.metadata, dict):
         return [str(a) for a in (app.metadata.get("aliases") or [])]
     return []
+
+
+# Listas de ApplicationKnowledge que solo se guardan cuando tienen contenido.
+_OPTIONAL_LISTS = ("calibration_policy", "preflight_requirements")
+
+
+def _text_list(value: Any) -> List[str]:
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def _merged_aliases(first: Optional[List[str]], second: Optional[List[str]]) -> List[str]:
+    """Aliases de las dos listas, sin repetidos (sin distinguir mayusculas) y en orden."""
+    merged: Dict[str, str] = {}
+    for alias in [*(first or []), *(second or [])]:
+        merged.setdefault(str(alias).casefold(), str(alias))
+    return list(merged.values())
 
 
 def _same_persisted_content(entity: Entity, entity_data: Dict[str, Any]) -> bool:
@@ -620,9 +676,30 @@ class ApplicationManager:
                 nuevos.append(alias)
         return nuevos
 
+    def _persist_aliases_of_existing_entity(self, key: str, app: ApplicationKnowledge) -> bool:
+        """Una aplicacion cargada de una entidad con otro id (legacy ``youtube``,
+        descubierta ``paquete:...``) guarda sus aliases en ESA entidad, sin
+        cambiar su formato. Devuelve False si la aplicacion no viene de una.
+
+        Guardarla como ``app_<clave>`` creaba un registro duplicado que el
+        siguiente arranque descartaba, y el alias nuevo se perdia.
+        """
+        metadata = app.metadata if isinstance(app.metadata, dict) else {}
+        entity_id = metadata.get("entity_id")
+        previa = self._persisted_app_entity(entity_id) if entity_id and entity_id != f"app_{key}" else None
+        if previa is None:
+            return False
+        aliases = _app_aliases(app)
+        if list(previa.aliases or []) != aliases:
+            previa.aliases = aliases
+            self.memory_manager.save_entity(previa)
+        return True
+
     def _persist_application(self, key: str, app: ApplicationKnowledge) -> None:
         """Guarda ``app_<clave>`` en memoria conservando ``created_at`` y sin
         reescribir ``entities.json`` si el contenido guardado ya es el mismo."""
+        if self._persist_aliases_of_existing_entity(key, app):
+            return
         entity_data = {
             "id": f"app_{key}",
             "type": "application",
@@ -633,14 +710,23 @@ class ApplicationManager:
                 "url": app.url,
                 "login_required": app.login_required,
                 "capabilities": [cap.capability.value for cap in app.capabilities],
-                "ui_elements": [_serialize_ui_element(e) for e in app.ui_elements],
+                "ui_elements": [_declarative_ui_element(e) for e in app.ui_elements],
                 "states": [s.value for s in app.states],
             },
             "aliases": _app_aliases(app),
             "confidence": 1.0,
             "tags": [],
         }
+        for name in _OPTIONAL_LISTS:
+            if getattr(app, name):
+                entity_data["properties"][name] = list(getattr(app, name))
         previa = self._persisted_app_entity(entity_data["id"])
+        if previa is not None:
+            # Chrome y Spotify se registran en cada arranque: lo que el usuario les
+            # ha ensenado (aliases) y lo que otros modulos han anotado no se pisa.
+            saved = previa.properties if isinstance(previa.properties, dict) else {}
+            entity_data["properties"] = {**saved, **entity_data["properties"]}
+            entity_data["aliases"] = _merged_aliases(previa.aliases, entity_data["aliases"])
         if previa is not None and _same_persisted_content(previa, entity_data):
             return
         if previa is not None and previa.created_at:
@@ -1114,43 +1200,30 @@ class ApplicationManager:
     def _reconstruct_ui_elements(elements_data: Any) -> List[UIElement]:
         """Reconstruye la lista de :class:`UIElement` desde ``properties``.
 
-        Cada item debe ser un dict con al menos ``name`` y ``type``.
-        Items invalidos o incompletos se omiten sin error. El
-        ``required_capability`` se resuelve a ``ApplicationCapability``;
-        si el valor no es valido se deja a ``None``.
+        Cada item debe ser un dict con al menos ``name`` y ``type``. Lo que
+        no lo es se omite y queda un aviso en el log (otro formato, como el
+        diccionario por nombre de ``applications.json``, se convierte con
+        ``ui_elements_from_any``). El ``required_capability`` se resuelve a
+        ``ApplicationCapability``; si el valor no es valido se deja a ``None``.
         """
         result: List[UIElement] = []
         if not isinstance(elements_data, list):
+            if elements_data is not None:
+                logger.warning(
+                    "ui_elements con formato %s no admitido (se espera una lista): se ignoran",
+                    type(elements_data).__name__,
+                )
             return result
 
         for item in elements_data:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("name")
-            elem_type = item.get("type")
-            if not name or not elem_type:
-                continue
-
-            required_capability: Optional[ApplicationCapability] = None
-            cap_raw = item.get("required_capability")
-            if cap_raw is not None:
-                try:
-                    required_capability = ApplicationCapability(str(cap_raw).strip().lower())
-                except ValueError:
-                    logger.info(f"Capability UI desconocida omitida: '{cap_raw}' "
-                        "")
-
-            result.append(
-                UIElement(
-                    name=name,
-                    type=elem_type,
-                    description=item.get("description", ""),
-                    required_capability=required_capability,
-                    coordinates=item.get("coordinates"),
-                    screen=item.get("screen", 0),
-                    calibration_data=item.get("calibration_data"),
+            element = _ui_element_from_item(item)
+            if element is None:
+                logger.warning(
+                    "Elemento UI descartado: hace falta un objeto con name y type (llego %s)",
+                    type(item).__name__,
                 )
-            )
+            else:
+                result.append(element)
         return result
 
     @staticmethod
@@ -1207,7 +1280,7 @@ class ApplicationManager:
         """
         try:
             name = entity.name or entity.id
-            if not name:
+            if not name or not isinstance(name, str):
                 return None
 
             properties = entity.properties
@@ -1226,7 +1299,7 @@ class ApplicationManager:
 
             app = ApplicationKnowledge(
                 name=name,
-                type=app_type,
+                type=str(app_type),
                 executable=properties.get("executable"),
                 url=properties.get("url"),
                 capabilities=capabilities,
@@ -1234,6 +1307,8 @@ class ApplicationManager:
                 states=self._reconstruct_states(properties.get("states")),
                 login_required=bool(properties.get("login_required", False)),
                 metadata=_reconstruct_metadata(entity),
+                calibration_policy=_text_list(properties.get("calibration_policy")),
+                preflight_requirements=_text_list(properties.get("preflight_requirements")),
             )
             return app
         except Exception as exc:
@@ -1247,8 +1322,8 @@ class ApplicationManager:
 
         Lee todas las entities de tipo ``"application"`` y materializa
         ``ApplicationKnowledge`` mediante :meth:`_reconstruct_application`.
-        Las aplicaciones ya registradas (p.ej. Chrome, Spotify) se omiten
-        para evitar duplicados.
+        De las aplicaciones ya registradas (p.ej. Chrome, Spotify) solo se
+        toman los aliases guardados, para no duplicarlas.
         """
         try:
             entities = self.memory_manager.get_entities_by_type("application")
@@ -1263,6 +1338,12 @@ class ApplicationManager:
                     continue
                 key = self._normalize_name(app.name)
                 if key in self.applications:
+                    existing = self.applications[key]
+                    if not isinstance(existing.metadata, dict):
+                        existing.metadata = {}
+                    aliases = _merged_aliases(_app_aliases(existing), _app_aliases(app))
+                    if aliases:
+                        existing.metadata["aliases"] = aliases
                     logger.info(f"Aplicacion '{key}' ya registrada, se omite "
                         "")
                     continue
@@ -1455,7 +1536,7 @@ def _app_knowledge_to_preflight_dict(app: ApplicationKnowledge) -> Dict[str, Any
     """Convierte un ApplicationKnowledge a un dict compatible con ApplicationPreflight.check().
 
     Incluye los campos que el preflight evalua: nombre, app_id, login_required,
-    logged_in, resources_available y url. Los campos app_id, logged_in y
+    logged_in, resources_available, url y executable. Los campos app_id, logged_in y
     resources_available se leen de metadata cuando existen; de lo contrario se
     dejan en sus valores por defecto (cadena vacia / None).
     """
@@ -1467,6 +1548,7 @@ def _app_knowledge_to_preflight_dict(app: ApplicationKnowledge) -> Dict[str, Any
         "logged_in": metadata.get("logged_in", None),
         "resources_available": metadata.get("resources_available", None),
         "url": app.url,
+        "executable": app.executable,
     }
 
 
@@ -1484,19 +1566,60 @@ def _open_application_url(url: str) -> bool:
     return bool(webbrowser.open(url))
 
 
+# Servicio de apertura vigente, con el catalogo y el preflight con los que se creo.
+_launch_service_cache: Any = None
+
+
 def _launch_service_for_open() -> Any:
-    """Servicio unico de apertura con las dependencias de este modulo."""
+    """Servicio unico de apertura con las dependencias de este modulo.
+
+    Se conserva mientras el catalogo y el preflight sean los mismos: asi el
+    destino local de cada aplicacion se resuelve una vez por sesion y no en
+    cada consulta de sus ventanas, y el servicio recuerda lo que ha abierto.
+    """
+    global _launch_service_cache
     from src.hands.apps.platform_launch import ApplicationLaunchService
 
     app_manager = get_application_manager()
-    return ApplicationLaunchService(
+    preflight = get_application_preflight()
+    cached = _launch_service_cache
+    if cached is not None and cached[1] is app_manager and cached[2] is preflight:
+        return cached[0]
+
+    # Las funciones de este modulo se buscan al usarlas, no al crear el servicio.
+    def spawn(argv: List[str]) -> Any:
+        return _spawn_application_process(argv)
+
+    def open_url(url: str) -> bool:
+        return _open_application_url(url)
+
+    def available(app: Any) -> bool:
+        return _check_application_available(app)
+
+    service = ApplicationLaunchService(
         app_manager=app_manager,
-        preflight=get_application_preflight(),
-        process_spawner=_spawn_application_process,
-        url_opener=_open_application_url,
-        availability_checker=_check_application_available,
+        preflight=preflight,
+        process_spawner=spawn,
+        url_opener=open_url,
+        availability_checker=available,
         is_open_checker=lambda name, _app: app_manager.is_application_open(name),
     )
+    _launch_service_cache = (service, app_manager, preflight)
+    return service
+
+
+def has_application_window(app_name: str) -> bool:
+    """True si el servicio de lanzamiento identifica alguna ventana visible de la aplicacion.
+
+    Para las aplicaciones cuyo proceso no se encuentra por el ejecutable del
+    catalogo (paquetes de Windows, aplicaciones descubiertas en el equipo).
+    Solo lectura: no abre nada.
+    """
+    try:
+        return bool(_launch_service_for_open().windows_of(app_name))
+    except Exception as exc:
+        logger.debug("No se pudieron consultar las ventanas de %s: %s", app_name, exc)
+        return False
 
 
 @register_action(
@@ -1512,7 +1635,10 @@ def _launch_service_for_open() -> Any:
             "description": "Nombre de la aplicaci\u00f3n a abrir",
         }
     },
-    preconditions=["application_exists"],
+    # Sin precondicion de estado: la propia accion resuelve si la aplicacion
+    # existe y devuelve not_found. "application_exists" no lo escribia nadie y
+    # la hoja HTN se rechazaba antes de ejecutar.
+    preconditions=[],
     effects=["application_open"],
     cost=10.0,
     capability="open_application",
@@ -1524,10 +1650,10 @@ def open_application(app_name: str) -> str:
     Delega en ``ApplicationLaunchService.open`` (``platform_launch``):
     catalogo global -> (si no esta o no tiene destino) resolucion local por
     ``machine_id`` y fuentes de descubrimiento con auto-registro ->
-    ``ApplicationPreflight`` obligatorio -> reutilizacion si ya esta abierta
-    (salvo que el contrato de la capacidad OPEN exija cerrarla) -> lanzamiento
-    con argv estructurado -> verificacion de proceso/ventana. Una apertura con
-    exito no se repite mientras el proceso siga vivo.
+    ``ApplicationPreflight`` obligatorio -> si ya tiene una ventana, se trae al
+    frente -> si no, lanzamiento con argv estructurado -> verificacion de
+    proceso/ventana. Una apertura con exito no se repite mientras el proceso
+    siga vivo.
 
     Errores: ``ValueError`` si la aplicacion no existe en el catalogo ni en
     este equipo (codigo ``not_found``); ``RuntimeError`` con el mensaje estructurado (preflight,
@@ -1542,6 +1668,7 @@ def open_application(app_name: str) -> str:
     display = outcome.app_name or str(app_name)
     if outcome.success:
         if outcome.reused_existing:
+            _bring_to_front(service, outcome.window)
             return f"Aplicacion {display} ya esta abierta; se reutilizo la instancia existente"
         if outcome.window_verified:
             return f"Aplicaci\u00f3n {display} abierta exitosamente (ventana verificada)"
@@ -1559,6 +1686,32 @@ def open_application(app_name: str) -> str:
     raise exc
 
 
+def _bring_to_front(service: Any, window: Any) -> None:
+    """Trae al frente la ventana que se reutiliza, aunque este minimizada. Si el sistema no deja, sigue abierta."""
+    try:
+        desktop = service.adapter._get_desktop() if window is not None else None
+        result = desktop.activate_window(int(window.window_id)) if desktop is not None else None
+        if result is not None and not result.ok:
+            logger.info("La ventana reutilizada no quedo en primer plano: %s", result.error)
+    except Exception as exc:
+        logger.debug("No se pudo traer al frente la ventana reutilizada: %s", exc)
+
+
+# Procesos que son el propio escritorio: siempre estan en marcha, y terminarlos lo quita.
+_SHELL_PROCESSES = frozenset({"explorer", "finder"})
+
+
+def _process_key(name: Any) -> str:
+    """Nombre de un proceso sin carpeta ni ``.exe``, en minusculas."""
+    return os.path.basename(str(name or "").replace("\\", "/")).strip().lower().removesuffix(".exe")
+
+
+def _never_terminated(process_name: str) -> bool:
+    """True si terminar ese proceso quitaria el escritorio o apagaria al propio JARVIS."""
+    key = _process_key(process_name)
+    return key in _SHELL_PROCESSES or key.startswith("python") or key == _process_key(sys.executable)
+
+
 def _is_process_running(process_name: str) -> bool:
     """Comprueba si un proceso con el nombre dado sigue en ejecucion.
 
@@ -1572,32 +1725,88 @@ def _is_process_running(process_name: str) -> bool:
         return False
     try:
         if platform.system() == "Windows":
+            # tasklist filtra por el nombre de imagen completo: "chrome" no casa con chrome.exe.
+            if "." not in name:
+                name += ".exe"
             result = subprocess.run(
                 ["tasklist", "/FI", f"IMAGENAME eq {name}"],
                 capture_output=True,
                 text=True,
+                errors="replace",  # contesta en cp850: una tilde no deja sin leer el nombre
                 check=False,
+                timeout=_PROCESS_QUERY_SECONDS,
                 creationflags=_SIN_VENTANA,
             )
             output = result.stdout or ""
             return name.lower() in output.lower()
-        unix_name = name[:-4] if name.lower().endswith(".exe") else name
-        result = subprocess.run(
-            ["pgrep", "-x", unix_name],
-            capture_output=True,
-            check=False,
+        return any(
+            subprocess.run(["pgrep", *query], capture_output=True, check=False,
+                           timeout=_PROCESS_QUERY_SECONDS).returncode == 0
+            for query in _unix_process_queries(name)
         )
-        return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
+_PROCESS_QUERY_SECONDS = 10.0
+
+
+def _unix_process_queries(process_name: str) -> List[List[str]]:
+    """Argumentos de ``pgrep``/``pkill`` para un programa: por su nombre y, en macOS, por su bundle.
+
+    Sin distinguir mayusculas. En macOS el proceso de ``chrome`` se llama
+    "Google Chrome" y solo se reconoce por la ruta ``.../Google Chrome.app/Contents/MacOS/``.
+    """
+    name = process_name[:-4] if process_name.lower().endswith(".exe") else process_name
+    queries = [["-ix", name]]
+    if platform.system() == "Darwin":
+        literal = "".join("\\" + char if char in ".^$*+?()[]{}|\\" else char for char in name)
+        queries.append(["-if", rf"[/ ]{literal}\.app/Contents/MacOS/"])
+    return queries
+
+
+# Segundos que se espera a que las ventanas desaparezcan tras pedirles el cierre.
+_CLOSE_WAIT_SECONDS = 3.0
+
+
+def _wait_until(condition: Any) -> bool:
+    """Sondea ``condition`` hasta ``_CLOSE_WAIT_SECONDS``; True en cuanto se cumple."""
+    deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+def _close_windows_orderly(target: str) -> Optional[bool]:
+    """Cierre ordenado de las ventanas de la aplicacion por el contrato de escritorio.
+
+    True: tenia ventanas y ya no queda ninguna. False: alguna sigue abierta
+    (la aplicacion puede estar preguntando si guarda). None: no se le
+    identifico ninguna ventana y no se ha tocado nada.
+    """
+    service = _launch_service_for_open()
+    # Tambien las que no se ven: sin ellas, el proceso se terminaria con su documento sin guardar.
+    if not service.windows_of(target, include_hidden=True):
+        return None
+    service.close(target, only_owned=False)
+    deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
+    while service.windows_of(target, include_hidden=True):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
 @register_action(
     name="close_application",
-    description="Cierra una aplicaci\u00f3n gen\u00e9rica",
+    description="Cerrar una aplicaci\u00f3n",
     action_type=ActionType.APPLICATION,
     category="aplicacion",
-    tags=["aplicacion", "close", "reusable"],
+    # "destructive": se puede perder lo que no este guardado, asi que el flujo
+    # de voz pide confirmacion antes.
+    tags=["aplicacion", "close", "reusable", "destructive"],
     parameters={
         "app_name": {
             "type": "str",
@@ -1605,33 +1814,69 @@ def _is_process_running(process_name: str) -> bool:
             "description": "Nombre de la aplicaci\u00f3n a cerrar",
         }
     },
-    preconditions=["application_open"],
+    # Sin "application_open": ninguna accion escribe ese hecho generico y, con
+    # estado, la accion quedaba bloqueada siempre. Cada paso del plan lleva
+    # la precondicion de su aplicacion ("<app>_open").
+    preconditions=[],
     effects=["application_closed"],
     cost=5.0,
     capability="close_application",
     planner_enabled=True,
 )
 def close_application(app_name: str) -> str:
-    """Cierra una aplicacion por proceso sin tocar otras aplicaciones."""
+    """Cierra una aplicacion sin tocar otras aplicaciones.
+
+    Primero pide a sus ventanas que se cierren, como haria el usuario: si
+    alguna sigue abierta (la aplicacion pregunta si guarda) no se fuerza nada
+    y la accion falla. Su proceso se termina por nombre cuando no se le
+    identifica ninguna ventana o cuando, cerradas sus ventanas, sigue vivo
+    (se queda en la bandeja; en macOS cerrar la ventana no sale de la
+    aplicacion). Una pagina del catalogo que vive en el navegador nunca
+    termina el proceso del navegador, y el del escritorio (Explorador, Finder)
+    y el de JARVIS no se terminan nunca.
+    """
     target = str(app_name or "").strip()
     if not target:
         raise ValueError("El nombre de la aplicacion no puede estar vacio")
 
-    # Identificar el proceso correcto a partir del conocimiento real de la
-    # aplicacion (ejecutable declarado), sin asumir que el nombre comercial
-    # coincide con el nombre del proceso. Si no hay aplicacion registrada o
-    # no declara ejecutable, se conserva el comportamiento previo basado en
-    # el nombre indicado.
+    orderly = _close_windows_orderly(target)
+    if orderly is False:
+        # Alguna ventana sigue abierta (la aplicacion pregunta si guarda): no se fuerza nada.
+        raise RuntimeError(f"Aplicaci\u00f3n {target} no pudo confirmarse cerrada: alguna ventana sigue abierta")
+    # Tras cerrar sus ventanas se le da un momento para salir sola antes de mirar su proceso.
+    if orderly and _wait_until(lambda: not is_application_open(target)):
+        return f"Aplicaci\u00f3n {target} cerrada exitosamente"
+
+    # Sin ventana identificada, o con sus ventanas ya cerradas y el proceso
+    # todavia vivo (aplicaciones que se quedan en la bandeja; en macOS, casi
+    # todas): se termina su proceso. Se identifica por el ejecutable declarado,
+    # sin asumir que el nombre comercial coincide con el del proceso; si no
+    # hay aplicacion registrada o no declara ejecutable, por el nombre indicado.
     process_name = target
     try:
         app = get_application_manager().get_application(target)
     except Exception:
         app = None
+    from src.hands.apps.platform_launch import hosted_in_browser
+
+    if hosted_in_browser(app):
+        if orderly:
+            return f"Aplicaci\u00f3n {target} cerrada exitosamente"
+        # Su proceso es el del navegador entero: terminarlo cerraria todo lo demas.
+        raise RuntimeError(
+            f"{target} es una p\u00e1gina del navegador y no encuentro su ventana: cierra la pesta\u00f1a o el navegador"
+        )
     if app is not None and getattr(app, "executable", None):
         process_name = str(app.executable).strip()
     process_name = os.path.basename(process_name.replace("\\", "/"))
     if not process_name:
         process_name = target
+    if _never_terminated(process_name):
+        if orderly:
+            return f"Aplicaci\u00f3n {target} cerrada exitosamente"
+        raise RuntimeError(
+            f"{target} no tiene ninguna ventana que cerrar, y su proceso no lo termino: es del sistema o del propio JARVIS"
+        )
     if not process_name.lower().endswith(".exe"):
         process_name = f"{process_name}.exe"
 
@@ -1641,27 +1886,19 @@ def close_application(app_name: str) -> str:
                 ["taskkill", "/f", "/im", process_name],
                 check=False,
                 capture_output=True,
-                text=True,
                 creationflags=_SIN_VENTANA,
             )
-        elif platform.system() == "Darwin":
-            unix_process_name = process_name
-            if unix_process_name.lower().endswith(".exe"):
-                unix_process_name = unix_process_name[:-4]
-            subprocess.run(["pkill", "-x", unix_process_name.lower()], check=False)
         else:
-            unix_process_name = process_name
-            if unix_process_name.lower().endswith(".exe"):
-                unix_process_name = unix_process_name[:-4]
-            subprocess.run(["pkill", "-x", unix_process_name.lower()], check=False)
+            for query in _unix_process_queries(process_name):
+                subprocess.run(["pkill", *query], check=False)
 
         # Verificacion de estado posterior: confirmar que el proceso ya no esta
-        # en ejecucion tras enviarle la senal de cierre. Si el proceso persiste,
-        # se informa que no se pudo confirmar el cierre en lugar de asumirlo.
-        cerrado = not _is_process_running(process_name)
-        if cerrado:
-            return f"Aplicaci\u00f3n {target} cerrada exitosamente"
-        return f"Aplicaci\u00f3n {target} no pudo confirmarse cerrada"
+        # en ejecucion tras enviarle la senal de cierre. Si persiste, la accion
+        # falla: un texto devuelto contaria como exito.
+        # Una aplicacion que cierra con orden tarda un momento en desaparecer.
+        if not _wait_until(lambda: not _is_process_running(process_name)):
+            raise RuntimeError(f"Aplicaci\u00f3n {target} no pudo confirmarse cerrada")
+        return f"Aplicaci\u00f3n {target} cerrada exitosamente"
     except Exception as exc:
         logger.info(f"Error cerrando aplicacion: {str(exc)}")
         raise
@@ -1682,7 +1919,7 @@ def close_application(app_name: str) -> str:
         "target_state": {
             "type": "str",
             "required": True,
-            "description": "Estado objetivo (active, ready, etc.)",
+            "description": "Estado objetivo: open, closed, ready (con ventana) o active (en primer plano)",
         },
         "timeout": {
             "type": "int",
@@ -1691,30 +1928,105 @@ def close_application(app_name: str) -> str:
             "description": "Tiempo m\u00e1ximo de espera en segundos",
         },
     },
-    preconditions=["application_open"],
+    # Sin "application_open": ninguna accion escribe ese hecho generico y, con
+    # estado, la accion quedaba bloqueada siempre. Cada paso del plan lleva
+    # la precondicion de su aplicacion ("<app>_open").
+    preconditions=[],
     effects=["application_state_changed"],
     cost=2.0,
     capability="wait_for_state",
     planner_enabled=True,
 )
-def wait_for_application_state(app_name: str, target_state: str, timeout: int = 30) -> str:
-    """Espera un estado de aplicacion conocido."""
-    timeout = max(0, int(timeout))
+def wait_for_application_state(
+    app_name: str,
+    target_state: str,
+    timeout: int = 30,
+    poll: float = 0.25,
+    sleep: Any = time.sleep,
+    clock: Any = time.monotonic,
+) -> str:
+    """Espera hasta que la aplicacion este en ``target_state``, mirando el sistema.
+
+    Estados: ``open`` (tiene un proceso), ``closed`` (no lo tiene), ``ready``
+    (tiene una ventana) y ``active`` (su ventana esta en primer plano). Se
+    comprueba antes de esperar: si ya lo esta, no se duerme. Antes daba por
+    bueno ``active``/``ready`` tras un segundo sin mirar nada. ``poll``,
+    ``sleep`` y ``clock`` solo se cambian en las pruebas.
+    """
+    limit = max(0, int(timeout))
     target = str(target_state or "").strip().lower()
     if not target:
         raise ValueError("El estado objetivo no puede estar vacio")
 
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        time.sleep(1)
-        # La comprobacion real de estado aun pertenece a los adaptadores de
-        # cada aplicacion. Se mantienen los estados basicos para compatibilidad.
-        if target in {"active", "ready"}:
+    started = clock()
+    if limit > 0 and target not in _WAITABLE_STATES:
+        raise RuntimeError(f"Estado no reconocido para {app_name}: {target}")
+    service = _launch_service_for_open() if limit > 0 else None
+    while service is not None:
+        if _application_in_state(service, app_name, target):
             return f"Aplicaci\u00f3n {app_name} est\u00e1 en estado {target}"
+        if clock() - started >= limit:
+            break
+        sleep(max(0.01, float(poll)))
 
     raise RuntimeError(
         f"Tiempo de espera agotado para {app_name} alcanzar estado {target}"
     )
+
+
+_WAITABLE_STATES = ("open", "closed", "ready", "active")
+
+
+def _application_in_state(service: Any, app_name: str, state: str) -> bool:
+    """True si el sistema muestra ahora la aplicacion en ``state``."""
+    if state in ("open", "closed"):
+        # Proceso del ejecutable del catalogo o, si no lo declara, alguna ventana suya.
+        is_open = is_application_open(app_name) or bool(service.windows_of(app_name))
+        return is_open if state == "open" else not is_open
+    window = service.window_of(app_name)
+    if window is None or state == "ready":
+        return window is not None
+    desktop = service.adapter._get_desktop()
+    return bool(desktop is not None and desktop.is_foreground(int(window.window_id)))
+
+
+@register_action(
+    name="activate_application",
+    description="Trae al frente la ventana de una aplicaci\u00f3n abierta",
+    action_type=ActionType.APPLICATION,
+    category="aplicacion",
+    tags=["aplicacion", "activate", "reusable"],
+    parameters={
+        "app_name": {
+            "type": "str",
+            "required": True,
+            "description": "Nombre de la aplicaci\u00f3n que se trae al frente",
+        }
+    },
+    preconditions=[],
+    effects=["application_active"],
+    cost=2.0,
+    capability="activate_window",
+    planner_enabled=True,
+)
+def activate_application(app_name: str) -> str:
+    """Trae al frente la ventana de una aplicacion ya abierta y comprueba que quedo delante.
+
+    No abre nada: si no se identifica ninguna ventana suya falla sin tocar el
+    escritorio (nunca se activa otra ventana por parecerse el titulo).
+    """
+    target = str(app_name or "").strip()
+    if not target:
+        raise ValueError("El nombre de la aplicacion no puede estar vacio")
+    service = _launch_service_for_open()
+    window = service.window_of(target)
+    desktop = service.adapter._get_desktop()
+    if window is None or desktop is None:
+        raise RuntimeError(f"No se encontr\u00f3 ninguna ventana de {target}")
+    result = desktop.activate_window(int(window.window_id))
+    if not result.ok:
+        raise RuntimeError(f"No se pudo traer {target} al frente: {result.error}")
+    return f"Aplicaci\u00f3n {target} en primer plano"
 
 
 @register_action(
@@ -1738,11 +2050,14 @@ def wait_for_application_state(app_name: str, target_state: str, timeout: int = 
         "screen": {
             "type": "int",
             "required": False,
-            "default": 1,
-            "description": "N\u00famero de monitor cuando el calibrador espec\u00edfico lo requiera",
+            "default": None,
+            "description": "Monitor destino (monitor_id). Sin indicarlo lo decide la pol\u00edtica: la aplicaci\u00f3n abierta se queda en su monitor",
         },
     },
-    preconditions=["application_open"],
+    # Sin "application_open": ninguna accion escribe ese hecho generico y, con
+    # estado, la accion quedaba bloqueada siempre. Cada paso del plan lleva
+    # la precondicion de su aplicacion ("<app>_open").
+    preconditions=[],
     effects=["ui_calibrated"],
     cost=15.0,
     capability="calibrate_ui",
@@ -1751,18 +2066,20 @@ def wait_for_application_state(app_name: str, target_state: str, timeout: int = 
 def calibrate_application_ui(
     app_name: str,
     elements: Optional[List[str]] = None,
-    screen: int = 1,
+    screen: Optional[int] = None,
 ) -> str:
-    """Calibra una aplicacion especifica mediante CalibrationManager."""
+    """Calibra una aplicacion especifica mediante CalibrationManager.
+
+    Devuelve el texto de exito solo si la calibracion se hizo; cualquier otro
+    caso lanza, porque quien ejecuta la accion da por bueno un texto devuelto.
+    """
     app_manager = get_application_manager()
     app = app_manager.get_application(app_name)
     if not app:
         raise ValueError(f"Aplicacion no encontrada: {app_name}")
 
-    if not app.calibration_policy:
-        raise RuntimeError(f"La aplicacion {app.name} no permite calibracion automatica")
-
-    requested_elements = list(elements) if elements is not None else list(app.calibration_policy)
+    # Sin elementos declarados (casi todas las aplicaciones) se calibra lo que se vea en ella.
+    requested_elements = list(elements) if elements is not None else list(app.calibration_policy or [])
     valid_elements = []
     for element_name in requested_elements:
         element = app.get_ui_element(element_name)
@@ -1781,8 +2098,9 @@ def calibrate_application_ui(
             continue
         valid_elements.append(element_name)
 
-    if not valid_elements:
-        return "No se encontraron elementos calibrables"
+    if requested_elements and not valid_elements:
+        # Antes se devolvia este texto y contaba como calibracion hecha.
+        raise RuntimeError(f"No se encontraron elementos calibrables en {app.name}")
 
     calibration_manager = get_calibration_manager()
 
@@ -1793,17 +2111,21 @@ def calibrate_application_ui(
     if not hasattr(calibration_manager, "calibrate_application"):
         raise RuntimeError("CalibrationManager no expone calibrate_application()")
 
-    result = calibration_manager.calibrate_application(app.name, int(screen))
+    # Sin monitor indicado no se impone el 1: moveria la ventana del usuario.
+    result = calibration_manager.calibrate_application(app.name, None if screen is None else int(screen))
     success = bool(getattr(result, "success", False))
     count = int(getattr(result, "elements_count", 0) or 0)
 
     if not success:
-        error_message = getattr(result, "error_message", None) or "Error desconocido"
+        # ``CalibrationResult`` guarda el motivo en ``error``.
+        error_message = getattr(result, "error", None) or "Error desconocido"
         raise RuntimeError(f"Error calibrando {app.name}: {error_message}")
 
-    effective_count = min(count, len(valid_elements)) if count > 0 else len(valid_elements)
-    logger.info(f"Calibrados {effective_count}/{len(valid_elements)} elementos solicitados")
-    return f"Calibraci\u00f3n de {app.name} completada en pantalla {screen}: {effective_count} elementos"
+    effective_count = min(count, len(valid_elements)) if count > 0 and valid_elements else count or len(valid_elements)
+    logger.info(f"Calibrados {effective_count} elementos ({len(valid_elements)} solicitados)")
+    used_screen = screen if screen is not None else getattr(result, "screen_number", None)
+    where = f" en pantalla {used_screen}" if isinstance(used_screen, int) and not isinstance(used_screen, bool) else ""
+    return f"Calibraci\u00f3n de {app.name} completada{where}: {effective_count} elementos"
 
 
 @register_action(
@@ -1899,6 +2221,12 @@ def calibrate_applications(force: bool = False) -> Dict[str, Any]:
             "default": None,
             "description": "Monitor destino (monitor_id de ScreenManager).",
         },
+        "level": {
+            "type": "str",
+            "required": False,
+            "default": None,
+            "description": "Hasta donde explora: 'segura' (menus y pestanas, por defecto), 'navegacion' (y listas de navegacion) o 'amplia' (y botones y enlaces). Solo si el usuario lo pide.",
+        },
     },
     preconditions=[],
     effects=["aplicacion_explorada_profundamente"],
@@ -1910,6 +2238,7 @@ def calibrar_aplicacion_profunda(
     app_name: str,
     branch_ref: Optional[str] = None,
     screen_number: Optional[int] = None,
+    level: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Calibracion en profundidad de una aplicacion.
 
@@ -1923,6 +2252,7 @@ def calibrar_aplicacion_profunda(
         application={"name": app_name},
         screen_number=screen_number,
         branch_ref=branch_ref,
+        exploration_level=level,
     )
     return {
         "success": bool(result.success),
@@ -1933,6 +2263,62 @@ def calibrar_aplicacion_profunda(
         "depth": "branch" if branch_ref else "deep",
         "calibration_data": result.calibration_data,
     }
+
+
+@register_action(
+    name="activar_elemento_aplicacion",
+    description="Pulsa un elemento (pestana, boton, enlace, elemento de una lista) de una aplicacion calibrada a fondo: abre la aplicacion si hace falta, lo localiza en la interfaz actual o navegando por el mapa y hace clic verificado. No pulsa acciones con efecto (enviar, borrar, pagar) ni escribe sin permiso.",
+    action_type=ActionType.APPLICATION,
+    category="aplicaciones",
+    tags=["aplicacion", "interfaz", "navegacion", "clic"],
+    parameters={
+        "app_name": {
+            "type": "str",
+            "required": True,
+            "description": "Nombre de la aplicacion.",
+        },
+        "element": {
+            "type": "str",
+            "required": True,
+            "description": "Texto del elemento que hay que pulsar, como lo dice el usuario.",
+        },
+        "choice": {
+            "type": "int",
+            "required": False,
+            "default": None,
+            "description": "Numero (desde 1) del candidato elegido cuando la accion pregunto cual.",
+        },
+        "allow_text": {
+            "type": "bool",
+            "required": False,
+            "default": False,
+            "description": "Permiso del usuario para escribir el texto en el buscador de la aplicacion si el elemento no esta a la vista.",
+        },
+    },
+    preconditions=[],
+    effects=["elemento_de_aplicacion_activado"],
+    cost=8.0,
+    capability="activate_element",
+    planner_enabled=True,
+)
+def activar_elemento_aplicacion(
+    app_name: str,
+    element: str,
+    choice: Optional[int] = None,
+    allow_text: bool = False,
+) -> Dict[str, Any]:
+    """Pulsa ``element`` en ``app_name`` con el mapa de la calibracion a fondo.
+
+    Ejecuta ``CalibrationManager.activate_application_element``. El resultado
+    dice si hace falta aclarar (``question``), calibrar (``needs_calibration``)
+    o dar permiso para escribir (``needs_text_permission``).
+    """
+    result = get_calibration_manager().activate_application_element(
+        {"name": app_name}, element, choice=choice, allow_text=allow_text,
+    )
+    data = result.to_dict()
+    data["error"] = None if result.success else (result.reason or result.status)
+    return data
 
 
 # ============================================================================
@@ -1965,15 +2351,28 @@ def _call_calibrate_all_applications(manager: Any, force: bool = False) -> Any:
     return method()
 
 
+def is_web_page(app: Any) -> bool:
+    """True si la entrada del catalogo (o la que tenga ese nombre) es una pagina web, como YouTube."""
+    from src.hands.apps.platform_launch import hosted_in_browser
+
+    return hosted_in_browser(get_application_manager().get_application(app) if isinstance(app, str) else app)
+
+
 def _proceso_de_aplicacion_activo(app: ApplicationKnowledge, app_name: str) -> bool:
     """Devuelve True si el proceso de la aplicacion esta en ejecucion en el SO.
 
     Consulta el nombre del ejecutable de la aplicacion registrada mediante
     ``_is_process_running`` (lectura sola del sistema operativo). Si la app no
-    declara ejecutable (p. ej. solo URL), consulta por el nombre de la
-    aplicacion. Nunca lanza nada.
+    declara ejecutable, consulta por el nombre de la aplicacion. Una pagina web
+    no tiene proceso propio (el del navegador no dice nada de ella): False.
+    Nunca lanza nada.
     """
+    if is_web_page(app):
+        return False
     ejecutable = str(getattr(app, "executable", None) or "").strip()
+    if _process_key(ejecutable) in _SHELL_PROCESSES:
+        # El Explorador es el escritorio y siempre esta en marcha: abierto es que haya una carpeta a la vista.
+        return has_application_window(app_name)
     if ejecutable:
         nombre = os.path.basename(ejecutable.replace("\\", "/"))
         if _is_process_running(nombre):
@@ -1993,9 +2392,27 @@ def _check_application_available(app: ApplicationKnowledge) -> bool:
     try:
         if os.path.isabs(executable) or any(sep in executable for sep in ("/", "\\")):
             return os.path.isfile(executable)
-        return shutil.which(executable) is not None
+        return shutil.which(executable) is not None or _installed_outside_path(executable)
     except OSError:
         return False
+
+
+def _installed_outside_path(command: str) -> bool:
+    """Programa instalado que no esta en PATH: App Paths en Windows, bundles .app en macOS.
+
+    Es lo normal en los navegadores: mirando solo PATH, Chrome nunca constaba
+    como instalado.
+    """
+    if platform.system() == "Windows":
+        return ApplicationPreflight._resolve_from_app_paths(command) is not None
+    if platform.system() != "Darwin":
+        return False
+    from src.hands.apps.launch_macos import MacLaunchBoundary
+
+    wanted = command.casefold()
+    names = [os.path.basename(path)[:-len(".app")].casefold() for path in MacLaunchBoundary().list_application_bundles()]
+    # "chrome" es "Google Chrome.app".
+    return any(name == wanted or name.endswith(" " + wanted) for name in names)
 
 
 def _executable_target_is_localizable(app: Optional[ApplicationKnowledge]) -> bool:
@@ -2148,11 +2565,39 @@ def get_available_commands() -> List[str]:
     return get_action_registry().list_actions()
 
 
+@register_action(
+    name="navigate_to_url",
+    description="Abre una direcci\u00f3n web en el navegador predeterminado",
+    action_type=ActionType.NAVIGATION,
+    category="navegacion",
+    tags=["navegador", "url", "reusable"],
+    parameters={
+        "url": {
+            "type": "str",
+            "required": True,
+            "description": "Direcci\u00f3n http o https que se abre",
+        }
+    },
+    preconditions=[],
+    effects=["url_changed"],
+    cost=3.0,
+    # "open_url" y no "navigate": con "navigate" quedaria atada a la capacidad
+    # NAVIGATE de las aplicaciones, que exige la barra de direcciones calibrada.
+    capability="open_url",
+    planner_enabled=True,
+)
 def navigate_to_url(url: str) -> str:
-    """Abre una URL en el navegador predeterminado."""
+    """Abre una URL http o https en el navegador predeterminado.
+
+    Solo pide la apertura: no comprueba que la pagina haya cargado (nadie
+    observa todavia la direccion del navegador). Cualquier otro esquema
+    (``file:``, ``javascript:``...) se rechaza sin abrir nada.
+    """
     target_url = str(url or "").strip()
     if not target_url:
         raise ValueError("La URL no puede estar vacia")
+    if valid_http_url(target_url) is None:
+        raise ValueError(f"URL no admitida (solo http o https con dominio): {target_url}")
 
     try:
         opened = webbrowser.open(target_url)
@@ -2298,15 +2743,14 @@ def classify_application(app_name: str) -> ApplicationClassification:
     if app is not None and installed:
         try:
             preflight = get_application_preflight()
-            preflight_result = preflight.check(app)
+            preflight_result = preflight.check_application(_app_knowledge_to_preflight_dict(app))
             automatable = bool(
                 preflight_result.allowed
                 and preflight_result.confidence != "unknown"
                 and installed
             )
-        except Exception:
-            preflight_result = None
-            automatable = False
+        except Exception as exc:
+            logger.warning("classify_application: preflight de %s no concluyente: %s", target, exc)
 
     details: Dict[str, Any] = {
         "app_name": target,
@@ -2414,16 +2858,8 @@ def register_custom_application(app_config: Dict[str, Any]) -> bool:
 
         app = ApplicationKnowledge(**data)
         manager = get_application_manager()
-        ok = manager.register_application(app)
-        # register_application evita duplicados: si la clave ya existe en
-        # memoria (p. ej. cargada desde entities.json), su rama de duplicado
-        # no sobrescribe self.applications[key] con el app nuevo, por lo que
-        # los campos del config (preflight_requirements, calibration_policy,
-        # nombres de capabilities...) se perderian al recuperar la app.
-        # Asegurar que la app registrada refleje el config recibido.
-        key = manager._normalize_name(app.name)
-        manager.applications[key] = app
-        return ok
+        # False: ya habia una aplicacion con ese nombre y se queda la que estaba.
+        return manager.register_application(app)
     except Exception as exc:
         logger.debug("register_custom_application: %s", exc)
         return False
@@ -2547,6 +2983,90 @@ def verify_target_monitor(monitor_num: int) -> Dict[str, Any]:
     }
 
 
+def _window_actions_by_contract() -> bool:
+    """True si mover y maximizar van por el contrato de escritorio (todo sistema salvo Windows).
+
+    shortcut: en Windows siguen por ``CalibrationManager`` (Win32), que es lo
+    que fijan sus tests; unificar las dos ramas en el contrato cuando esos
+    tests se migren.
+    """
+    return platform.system() != "Windows"
+
+
+def _contract_window(target: str) -> Any:
+    """(adaptador de escritorio, ventana de la aplicacion) por el servicio de lanzamiento."""
+    service = _launch_service_for_open()
+    return service.adapter._get_desktop(), service.window_of(target)
+
+
+def _move_by_contract(target: str, monitor_num: Any) -> Dict[str, Any]:
+    """``move_application_to_monitor`` por el contrato de escritorio.
+
+    El monitor N es el N-esimo en orden visual (de izquierda a derecha), como
+    en el resto del contrato.
+    """
+    desktop, window = _contract_window(target)
+    result: Dict[str, Any] = {
+        "moved": False, "verified": False, "monitor": None,
+        "window_identified": window is not None and desktop is not None, "error": None,
+    }
+    if not result["window_identified"]:
+        result["error"] = f"No se encontro ventana identificable para {target}"
+        return result
+    try:
+        from src.desktop.monitor_topology import get_current_topology, resolve_monitor_reference
+
+        number = int(monitor_num)
+        if number < 1:
+            # "pantalla -1" se leeria como "pantalla 1".
+            raise ValueError(f"Numero de monitor invalido: {number} (debe ser >= 1)")
+        reference = resolve_monitor_reference(f"pantalla {number}", get_current_topology(desktop))
+    except Exception as exc:
+        result["error"] = f"Error verificando monitor {monitor_num}: {exc}"
+        return result
+    display = reference.display if reference.resolved else None
+    if display is None:
+        result["error"] = f"Monitor {monitor_num} no encontrado: {reference.reason}"
+        return result
+    result["monitor"] = display.to_dict()
+    moved = desktop.move_window_to_display(int(window.window_id), display.display_id)
+    result["moved"] = bool(moved.ok)
+    result["verified"] = bool(moved.ok and getattr(moved.value, "display_id", None) == display.display_id)
+    if not moved.ok:
+        result["error"] = f"No se pudo mover {target} al monitor {monitor_num}: {moved.error}"
+    return result
+
+
+def _maximize_by_contract(target: str, maximize: bool) -> Dict[str, Any]:
+    """``maximize_or_restore_application`` por el contrato de escritorio."""
+    desktop, window = _contract_window(target)
+    result: Dict[str, Any] = {
+        "maximized": False, "restored": False, "verified": False,
+        "window_identified": window is not None and desktop is not None,
+        "already_in_target_state": False, "error": None,
+    }
+    if not result["window_identified"]:
+        result["error"] = f"No se encontro ventana identificable para {target}"
+        return result
+    wanted = bool(maximize)
+    if bool(getattr(window, "is_maximized", False)) == wanted:
+        result.update(maximized=wanted, restored=not wanted, verified=True, already_in_target_state=True)
+        return result
+    window_id = int(window.window_id)
+    changed = desktop.maximize_window(window_id) if wanted else desktop.restore_window(window_id)
+    if not changed.ok:
+        result["error"] = f"No se pudo {'maximizar' if wanted else 'restaurar'} la ventana de {target}: {changed.error}"
+        return result
+    # Lo que dice el sistema, no lo que se pidio: una ventana de tamano fijo
+    # (la Calculadora en macOS) se da por atendida sin quedar maximizada.
+    is_maximized = bool(getattr(changed.value, "is_maximized", False))
+    if wanted and (changed.details or {}).get("resizable") is False:
+        result["error"] = f"La ventana de {target} es de tama\u00f1o fijo y no se puede maximizar"
+        return result
+    result.update(maximized=is_maximized, restored=not is_maximized, verified=is_maximized == wanted)
+    return result
+
+
 @register_action(
     name="move_application_to_monitor",
     description="Mueve una aplicacion al monitor objetivo de forma segura",
@@ -2596,6 +3116,8 @@ def move_application_to_monitor(app_name: str, monitor_num: int) -> Dict[str, An
     target = str(app_name or "").strip()
     if not target:
         raise ValueError("El nombre de la aplicacion no puede estar vacio")
+    if _window_actions_by_contract():
+        return _move_by_contract(target, monitor_num)
 
     monitor_check = verify_target_monitor(monitor_num)
     if not monitor_check.get("verified"):
@@ -2757,6 +3279,8 @@ def maximize_or_restore_application(app_name: str, maximize: bool = True) -> Dic
     target = str(app_name or "").strip()
     if not target:
         raise ValueError("El nombre de la aplicacion no puede estar vacio")
+    if _window_actions_by_contract():
+        return _maximize_by_contract(target, maximize)
 
     try:
         calibration_manager = get_calibration_manager()

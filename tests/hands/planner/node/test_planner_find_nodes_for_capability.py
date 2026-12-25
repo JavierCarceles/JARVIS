@@ -30,7 +30,7 @@ logging.disable(logging.CRITICAL)
 import pytest  # noqa: E402
 
 from src.hands.planner.planner import Planner  # noqa: E402
-from src.hands.planner.node import Node, NodeType  # noqa: E402
+from src.hands.planner.node import Goal, Node, NodeType  # noqa: E402
 
 
 # Capacidades canonicas que expone Chrome (verificado contra el modelo real).
@@ -139,7 +139,7 @@ class TestFindNodesForCapabilityMultipleCapabilities:
         ]
 
         # open se resuelve al nodo ejecutable chrome.open (no a chrome_open,
-        # cuyas precondiciones declarativas son contradictorias y no se cumplen).
+        # que exige chrome_closed y en este estado Chrome esta abierto).
         assert open_nodes == ["chrome.open"]
         # navigate se resuelve al nodo de conocimiento chrome_navigate.
         assert navigate_nodes == ["chrome_navigate"]
@@ -173,6 +173,17 @@ class TestFindNodesForCapabilityMultipleCapabilities:
         assert result == ["chrome.open"]
         # Proveedor documentado por la trazabilidad pero no ejecutable: excluido.
         assert "chrome_open" not in result
+
+
+def test_un_objetivo_sin_aplicacion_no_enumera_lo_que_les_falta_a_todas():
+    """A "busca gatos" contestaba que faltaba cerrar Chrome y Spotify."""
+    planner = _planner()
+    nodos = planner._get_available_nodes()
+    buscar = Goal(id="b1", type="search", target="gatos", description="Buscar gatos")
+    abrir = Goal(id="a1", type="open_application", target="Chrome", description="Abrir Chrome")
+
+    assert planner._blocked_capabilities(buscar, ["search"], nodos, [], {}) == []
+    assert planner._blocked_capabilities(abrir, ["open_application"], nodos, [], {}) != []
 
 
 # ---------------------------------------------------------------------------
