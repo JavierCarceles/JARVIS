@@ -14,7 +14,7 @@
     "escala": 2.25,
     "monitor": "\\\\?\\DISPLAY#SAM1018#5&7920914&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
     "punteros_verificados": 36,
-    "segundos": 8.027,
+    "segundos": 8.223,
     "validados": 36,
     "validados_por_fuente": {
       "opencv": 36,
@@ -36,12 +36,12 @@
     "elementos": 32,
     "escala": 2.25,
     "monitor": "\\\\?\\DISPLAY#SAM1018#5&7920914&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
-    "punteros_verificados": 28,
-    "segundos": 4.213,
-    "validados": 28,
+    "punteros_verificados": 29,
+    "segundos": 3.694,
+    "validados": 29,
     "validados_por_fuente": {
-      "opencv": 28,
-      "uia": 34
+      "opencv": 29,
+      "uia": 35
     },
     "validados_sin_accesibilidad": 0
   }
