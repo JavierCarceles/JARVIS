@@ -5,7 +5,7 @@ Una orden dicha por una persona: que oye JARVIS y que entiende.
 Uso (desde la raiz del proyecto): ``python scripts/probar_microfono.py abre la calculadora``
 
 Pide que se diga esa frase, la escucha por el microfono y la pasa por lo mismo que una orden de
-verdad, sin ejecutarla. No guarda el sonido, solo escribe lo que ha entendido. Codigo 0 si es
+verdad, sin ejecutarla. No guarda el sonido, y si oye otra cosa no la escribe. Codigo 0 si es
 justo lo que se ha pedido, 1 si no lo es y 2 si no ha hablado nadie. Lo lanza la prueba global.
 """
 
@@ -79,9 +79,9 @@ def main(argumentos: Optional[Sequence[str]] = None) -> int:
                 print("RESUMEN: no puedo usar el microfono: %s %s" % (estado.get("detail"), estado.get("instructions")))
                 return 1
     except KeyboardInterrupt:
-        if not oido:
-            print("RESUMEN: no ha hablado nadie")
-            return 2
+        # Lo oido no se escribe: puede ser una conversacion de la habitacion, y esta salida se publica.
+        print("RESUMEN: %s" % ("he oido hablar, pero no la frase pedida" if oido else "no ha hablado nadie"))
+        return 1 if oido else 2
     entendido, segura = _entender(oido, orejas.last_transcription)
     bien = segura and _llano(entendido) == _llano(frase)
     print(PARA_TI + "He oido:      " + oido)

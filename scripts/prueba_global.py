@@ -733,7 +733,8 @@ def paso_tu_voz(prueba: Prueba) -> Veredicto:
     """Lo unico que se le pide a quien la pasa: una orden en voz alta, una vez."""
     decir("\a   AHORA TE TOCA A TI, y solo esta vez. Cuando ponga DI AHORA, di en voz alta, como se lo dirias a JARVIS:\n\n"
           "        %s\n\n"
-          "   No se guarda el sonido, pero lo que entienda se escribe en el resultado, que es publico.\n"
+          "   No se guarda el sonido. Lo que entienda de esa frase se escribe en el resultado, que es publico; si oye\n"
+          "   otra cosa, no la escribe.\n"
           "   Si no hay nadie, sigo yo en un par de minutos. Preparo el oido de JARVIS...\n" % ORDEN_HABLADA)
     codigo = ejecutar(prueba, "03_tu_voz", python("scripts/probar_microfono.py", ORDEN_HABLADA), 6 * MINUTO)
     estados: Dict[Optional[int], str] = {0: OK, 2: SALTADO}  # 2: no ha hablado nadie

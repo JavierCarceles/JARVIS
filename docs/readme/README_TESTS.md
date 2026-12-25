@@ -635,7 +635,7 @@ Doble clic en `prueba_global.bat` (Windows) o `prueba_global.command` (macOS) y 
 | 1 | Este ordenador | Apunta el sistema y la version |
 | 2 | Lo que JARVIS necesita: paquetes, Ollama y modelos | Lo que falte lo instala (`install_jarvis.py --si`). Si Ollama esta cerrado lo abre, y lo cierra al acabar el paso: despues tiene que abrirlo JARVIS |
 | 3 | Permisos (solo macOS) | Dice cuales faltan y sigue |
-| 4 | Tu voz: pide que se diga una orden por el microfono | La oye por el mismo camino que JARVIS y apunta que ha oido y que ha entendido (`scripts/probar_microfono.py`). No la ejecuta ni guarda el sonido |
+| 4 | Tu voz: pide que se diga una orden por el microfono | La oye por el mismo camino que JARVIS y apunta que ha oido y que ha entendido (`scripts/probar_microfono.py`). No la ejecuta ni guarda el sonido, y si oye otra cosa no la escribe |
 | 5 | Todas las pruebas que no abren nada, carpeta a carpeta | pytest |
 | 6 | Las que abren ventanas de verdad, fichero a fichero | pytest |
 | 7 | Ordenes escritas: arranca JARVIS y le escribe trece | Mira que ventanas hay antes y despues de cada una, y lo que contesta (`_ordenes`) |

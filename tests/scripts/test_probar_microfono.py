@@ -87,6 +87,14 @@ def test_un_ruido_o_la_tele_no_cuentan_como_la_orden(probar):
     assert codigo == 0 and "Gracias" not in salida
 
 
+def test_lo_que_no_es_la_frase_no_se_escribe_nunca(probar):
+    """La salida acaba en un repositorio publico, y puede ser una conversacion de quien este cerca."""
+    codigo, salida = probar(["Le he dicho a Ana que venga", "", "Mi clave es 1234"])
+    assert codigo == 1
+    assert "RESUMEN: he oido hablar, pero no la frase pedida" in salida
+    assert not [privado for privado in ("Ana", "clave", "1234") if privado in salida]
+
+
 def test_sin_microfono_se_dice_el_motivo(probar):
     codigo, salida = probar([], microfono=False)
     assert codigo == 1 and "sin permiso concedelo" in salida
